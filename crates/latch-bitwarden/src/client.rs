@@ -255,6 +255,9 @@ impl BitwardenClient {
 
         let mut org_keys: HashMap<String, SymmetricKey> = HashMap::new();
         for org in &sync.profile.organizations {
+            if org.key.is_empty() {
+                continue;
+            }
             let parsed = EncString::parse(&org.key)?;
             let raw_key = match parsed {
                 EncString::Rsa2048OaepSha1 { .. } | EncString::Rsa2048OaepSha256 { .. } => {
@@ -680,5 +683,6 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
             body,
         });
     }
-    Ok(resp.json::<T>().await?)
+    let bytes = resp.bytes().await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }

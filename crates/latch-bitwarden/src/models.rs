@@ -1,8 +1,16 @@
 //! Bitwarden/Vaultwarden API wire models and decrypted vault item types.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KdfType {
@@ -75,11 +83,11 @@ impl fmt::Debug for TokenResponse {
 #[serde(rename_all = "camelCase")]
 pub struct SyncResponse {
     pub profile: SyncProfile,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub folders: Vec<SyncFolder>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub collections: Vec<SyncCollection>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub ciphers: Vec<SyncCipher>,
 }
 
@@ -91,7 +99,7 @@ pub struct SyncProfile {
     pub key: String,
     #[serde(default)]
     pub private_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub organizations: Vec<SyncOrganization>,
 }
 
@@ -99,7 +107,9 @@ pub struct SyncProfile {
 #[serde(rename_all = "camelCase")]
 pub struct SyncOrganization {
     pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key: String,
 }
 
@@ -108,6 +118,7 @@ pub struct SyncOrganization {
 pub struct SyncFolder {
     pub id: String,
     pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub revision_date: String,
 }
 
@@ -125,6 +136,7 @@ pub struct SyncCipher {
     pub id: String,
     #[serde(rename = "type")]
     pub cipher_type: u8,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub revision_date: String,
     #[serde(default)]
     pub deleted_date: Option<String>,
@@ -132,7 +144,7 @@ pub struct SyncCipher {
     pub organization_id: Option<String>,
     #[serde(default)]
     pub folder_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub collection_ids: Vec<String>,
     /// Optional per-item symmetric key (v1 Type 2 or v2 Type 7).
     #[serde(default)]
@@ -147,7 +159,7 @@ pub struct SyncCipher {
     pub notes: Option<String>,
     #[serde(default)]
     pub login: Option<CipherLogin>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fields: Vec<CipherField>,
 }
 
@@ -160,9 +172,9 @@ pub struct CipherLogin {
     pub password: Option<String>,
     #[serde(default)]
     pub totp: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub uris: Vec<CipherLoginUri>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fido2_credentials: Vec<CipherFido2Credential>,
 }
 
@@ -182,19 +194,26 @@ pub struct CipherField {
     pub name: Option<String>,
     #[serde(default)]
     pub value: Option<String>,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default, deserialize_with = "null_as_default")]
     pub field_type: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CipherFido2Credential {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub credential_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key_type: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key_algorithm: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key_curve: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub key_value: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub rp_id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub user_handle: String,
     #[serde(default)]
     pub counter: Option<String>,
@@ -368,4 +387,50 @@ pub struct SyncReport {
     pub items_skipped_out_of_scope: usize,
     pub items_skipped_deleted: usize,
     pub items_pruned: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_response_accepts_null_arrays_from_bitwarden_cloud() {
+        let json = r#"{
+            "profile": {
+                "id": "u1",
+                "email": "u@example.invalid",
+                "key": "2.a|b|c",
+                "privateKey": null,
+                "organizations": null
+            },
+            "folders": null,
+            "collections": null,
+            "ciphers": [
+                {
+                    "id": "c1",
+                    "type": 1,
+                    "revisionDate": "2026-12-11T00:00:00Z",
+                    "collectionIds": null,
+                    "fields": null,
+                    "login": {
+                        "username": null,
+                        "password": null,
+                        "totp": null,
+                        "uris": null,
+                        "fido2Credentials": null
+                    }
+                }
+            ]
+        }"#;
+        let parsed: Result<SyncResponse, _> = serde_json::from_str(json);
+        assert!(
+            parsed.is_ok(),
+            "expected null-array Bitwarden Cloud sync JSON to parse: {parsed:?}"
+        );
+        if let Ok(sync) = parsed {
+            assert_eq!(sync.ciphers.len(), 1);
+            assert!(sync.folders.is_empty());
+            assert!(sync.collections.is_empty());
+        }
+    }
 }
