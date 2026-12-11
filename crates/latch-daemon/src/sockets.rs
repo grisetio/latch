@@ -144,7 +144,56 @@ async fn serve_ndjson_connection(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct AgentRevokeThreadEnvelope {
+    v: u32,
+    id: String,
+    op: String,
+    thread_id: String,
+}
+
+#[derive(serde::Serialize)]
+struct RevokeThreadReply {
+    v: u32,
+    id: String,
+    ok: bool,
+    revoked: usize,
+}
+
 async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
+    if let Ok(rev) = decode_ndjson_line::<AgentRevokeThreadEnvelope>(line)
+        && rev.v == 1
+        && rev.op == "revoke_thread"
+    {
+        let revoked = state
+            .cap_table
+            .lock()
+            .map(|mut t| t.revoke_thread(&rev.thread_id))
+            .unwrap_or(0);
+        state.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: rev.thread_id.clone(),
+            caller_uid: peer.uid,
+            session_id: rev.thread_id,
+            cap_id: "agent.revoke_thread".to_owned(),
+            dest_host: None,
+            method: Some("revoke_thread".to_owned()),
+            path_template: None,
+            header_slot: None,
+            decision: DecisionCode::LeaseRevoked,
+            lease_id: None,
+            approving_key_id: None,
+        });
+        let reply = RevokeThreadReply {
+            v: 1,
+            id: rev.id,
+            ok: true,
+            revoked,
+        };
+        return encode_ndjson_line(&reply).unwrap_or_else(|_| "{}\n".to_owned());
+    }
+
     let env: AgentEnvelope = match decode_ndjson_line(line) {
         Ok(e) => e,
         Err(e) => {
