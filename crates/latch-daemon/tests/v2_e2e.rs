@@ -399,7 +399,7 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
             obs[0].capability.target,
             "https://my.samsonite.com (item: MY SAMSONITE, via samsonite.com)"
         );
-        assert_eq!(obs[0].capability.max_uses, 1);
+        assert_eq!(obs[0].capability.max_uses, 5);
     }
 
     // Retry with same `(origin, item_id, nonce)` immediately succeeds and returns canonical `page_origin`!
@@ -417,16 +417,14 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         ResolveFillResponse::Err(e) => return Err(format!("expected ok retry, got {e:?}").into()),
     }
 
-    // Third attempt with the SAME nonce must FAIL because the 1-use lease is exhausted!
+    // Third attempt with the SAME nonce reuses the 5-use lease without another approval!
     let third: ResolveFillResponse = rpc_betake(
         daemon.betake_socket_path(),
         &BetakeRequest::ResolveFill(fill_req),
     )
     .await?;
-    assert!(matches!(
-        third,
-        ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::Denied
-    ));
+    assert!(matches!(third, ResolveFillResponse::Ok(_)));
+    assert_eq!(observed_payloads.lock().await.len(), 1);
 
     // Item with `latch.approval_tier = auto` works immediately without approval!
     let auto_list: ListForOriginResponse = rpc_betake(
@@ -469,6 +467,238 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         ResolveFillResponse::Err(e) => {
             return Err(format!("expected auto fill ok, got {e:?}").into());
         }
+    }
+
+    let _ = relay_shutdown.send(());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+async fn fill_as(
+    sock: &Path,
+    session_id: &str,
+    origin: &str,
+    item_id: &str,
+    fields: &[&str],
+    nonce_byte: u8,
+) -> Result<ResolveFillResponse, Box<dyn std::error::Error>> {
+    rpc_betake(
+        sock,
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: format!("rf-{session_id}-{item_id}-{nonce_byte}"),
+            origin: origin.to_owned(),
+            frame_origin: origin.to_owned(),
+            form_action_origin: origin.to_owned(),
+            item_id: item_id.to_owned(),
+            fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+            purpose: "sign in".to_owned(),
+            session_id: session_id.to_owned(),
+            tab_id: "tab-multi".to_owned(),
+            nonce: b64::encode(&[nonce_byte; 32]),
+        }),
+    )
+    .await
+}
+
+fn expect_needs_approval(resp: ResolveFillResponse, what: &str) -> Result<String, String> {
+    match resp {
+        ResolveFillResponse::Err(e) if e.code == FillFailureCode::NeedsApproval => e
+            .request_id
+            .ok_or_else(|| format!("{what}: NeedsApproval without request_id")),
+        other @ (ResolveFillResponse::Ok(_) | ResolveFillResponse::Err(_)) => {
+            Err(format!("{what}: expected NeedsApproval, got {other:?}"))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dynamic_browser_fill_approval_covers_five_fills_on_one_binding() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let t3_sock = tmp.path().join("elevation.sock");
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_shutdown = spawn_mock_t3_relay(&t3_sock, sk, kid, Arc::clone(&observed)).await?;
+
+    let mut daemon_sec = base_daemon_section(tmp.path(), &keys_dir, None);
+    daemon_sec.allow_vault_browser_fill = true;
+    daemon_sec.t3_elevation_socket = Some(t3_sock);
+    let mut static_cap = static_browser_cap(
+        "betake.static.three",
+        "item-static",
+        Some("https://static.example"),
+        ApprovalTier::SignedApproval,
+    );
+    static_cap.default_max_uses = Some(3);
+    let cfg = DaemonConfig {
+        daemon: daemon_sec,
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: vec![static_cap],
+    };
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+    for item in [
+        fill_test_item(
+            "item-a",
+            "https://example.com",
+            Some("alice@example.com"),
+            Some("alice-pw"),
+            Some("JBSWY3DPEHPK3PXP"),
+            None,
+            &[],
+            false,
+        ),
+        fill_test_item(
+            "item-b",
+            "https://example.com",
+            Some("bob@example.com"),
+            Some("bob-pw"),
+            None,
+            None,
+            &[],
+            false,
+        ),
+        fill_test_item(
+            "item-static",
+            "https://static.example",
+            Some("static@example.com"),
+            Some("static-pw"),
+            None,
+            None,
+            &[],
+            false,
+        ),
+    ] {
+        daemon.state().store_vault_item(&item)?;
+    }
+    let sock = daemon.betake_socket_path();
+    let login = "https://login.example.com";
+
+    let req_id = expect_needs_approval(
+        fill_as(sock, "sess-a", login, "item-a", &["username"], 0x61).await?,
+        "first fill",
+    )?;
+    let _ = daemon.state().wait_for_approval(&req_id, 10).await;
+    {
+        let obs = observed.lock().await;
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].capability.id.as_str(), "betake.vault.item-a");
+        assert_eq!(obs[0].capability.max_uses, 5);
+    }
+
+    let username = fill_as(sock, "sess-a", login, "item-a", &["username"], 0x61).await?;
+    assert!(matches!(
+        username,
+        ResolveFillResponse::Ok(ref ok) if ok.values.username.as_deref() == Some("alice@example.com")
+            && ok.values.password.is_none()
+    ));
+    let password = fill_as(sock, "sess-a", login, "item-a", &["password"], 0x61).await?;
+    assert!(matches!(
+        password,
+        ResolveFillResponse::Ok(ref ok) if ok.values.password.as_deref() == Some("alice-pw")
+            && ok.values.username.is_none()
+    ));
+    assert_eq!(observed.lock().await.len(), 1);
+
+    let other_origin = expect_needs_approval(
+        fill_as(
+            sock,
+            "sess-a",
+            "https://www.example.com",
+            "item-a",
+            &["password"],
+            0x61,
+        )
+        .await?,
+        "different origin",
+    )?;
+    let other_item = expect_needs_approval(
+        fill_as(sock, "sess-a", login, "item-b", &["password"], 0x61).await?,
+        "different item",
+    )?;
+    let other_session = expect_needs_approval(
+        fill_as(sock, "sess-b", login, "item-a", &["password"], 0x61).await?,
+        "different session",
+    )?;
+    let other_nonce = expect_needs_approval(
+        fill_as(sock, "sess-a", login, "item-a", &["password"], 0x62).await?,
+        "different nonce",
+    )?;
+    let fresh_ids: HashSet<&String> = [
+        &req_id,
+        &other_origin,
+        &other_item,
+        &other_session,
+        &other_nonce,
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(fresh_ids.len(), 5);
+    for id in [&other_origin, &other_item, &other_session, &other_nonce] {
+        let _ = daemon.state().wait_for_approval(id, 10).await;
+    }
+    assert_eq!(observed.lock().await.len(), 5);
+
+    let totp = fill_as(sock, "sess-a", login, "item-a", &["totp"], 0x61).await?;
+    assert!(matches!(
+        totp,
+        ResolveFillResponse::Ok(ref ok) if ok.values.totp.as_deref().is_some_and(|c| c.len() == 6)
+    ));
+    for fields in [&["username", "password"][..], &["password"][..]] {
+        let retry = fill_as(sock, "sess-a", login, "item-a", fields, 0x61).await?;
+        assert!(
+            matches!(retry, ResolveFillResponse::Ok(_)),
+            "fill {fields:?} should reuse the lease, got {retry:?}"
+        );
+    }
+    assert_eq!(observed.lock().await.len(), 5);
+
+    let sixth = expect_needs_approval(
+        fill_as(sock, "sess-a", login, "item-a", &["password"], 0x61).await?,
+        "sixth fill",
+    )?;
+    assert!(!fresh_ids.contains(&sixth));
+    let _ = daemon.state().wait_for_approval(&sixth, 10).await;
+    {
+        let obs = observed.lock().await;
+        assert_eq!(obs.len(), 6);
+        assert_eq!(obs[5].capability.id.as_str(), "betake.vault.item-a");
+        assert_eq!(obs[5].capability.max_uses, 5);
+    }
+    let renewed = fill_as(sock, "sess-a", login, "item-a", &["password"], 0x61).await?;
+    assert!(matches!(
+        renewed,
+        ResolveFillResponse::Ok(ref ok) if ok.values.password.as_deref() == Some("alice-pw")
+    ));
+
+    let static_req = expect_needs_approval(
+        fill_as(
+            sock,
+            "sess-a",
+            "https://static.example",
+            "item-static",
+            &["password"],
+            0x63,
+        )
+        .await?,
+        "static fill",
+    )?;
+    let _ = daemon.state().wait_for_approval(&static_req, 10).await;
+    {
+        let obs = observed.lock().await;
+        let last = obs.last().ok_or("missing static payload")?;
+        assert_eq!(last.capability.id.as_str(), "betake.static.three");
+        assert_eq!(last.capability.max_uses, 3);
     }
 
     let _ = relay_shutdown.send(());

@@ -68,6 +68,7 @@ use zeroize::{Zeroize as _, ZeroizeOnDrop};
 const SEALED_BW_CREDS_META_KEY: &str = "bitwarden_sync_creds_v1";
 const SEALED_BW_AUTO_SYNC_KEY: &str = "bitwarden_auto_sync_v2";
 const SEALED_OAUTH_META_PREFIX: &str = "oauth_tokens_v1:";
+const DYNAMIC_BROWSER_FILL_MAX_USES: u32 = 5;
 
 /// Cached Bitwarden auto-sync credentials sealed in `vault_meta` (NEVER stores master password).
 #[derive(Clone, serde::Serialize, serde::Deserialize, zeroize::Zeroize, ZeroizeOnDrop)]
@@ -2310,7 +2311,7 @@ impl DaemonState {
             approval_tier: tier,
             state: PendingState::Active,
             default_ttl_secs: 300,
-            default_max_uses: Some(1),
+            default_max_uses: Some(DYNAMIC_BROWSER_FILL_MAX_USES),
         });
         Ok(cid)
     }
@@ -2692,7 +2693,11 @@ impl DaemonState {
         let lease_id_used =
             match self.authorize_browser_fill_or_auto(&req.session_id, &cid, &binding) {
                 Ok(summary) => summary.map(|s| s.summary.lease_id),
-                Err(PolicyError::NeedsApproval(_)) => {
+                Err(
+                    PolicyError::NeedsApproval(_)
+                    | PolicyError::UsesExhausted(_)
+                    | PolicyError::LeaseExpired(_),
+                ) => {
                     let approval_target = format_browser_fill_target(&origin_match, &item.name);
                     let req_id_opt = match self.request_capability_with_target_display(
                         caller_uid,
@@ -2702,7 +2707,7 @@ impl DaemonState {
                         Some(origin_match.page_origin.clone()),
                         None,
                         None,
-                        Some(1),
+                        None,
                         Some(binding),
                         Some(approval_target),
                     ) {
@@ -2969,7 +2974,11 @@ impl DaemonState {
         let lease_id_used =
             match self.authorize_browser_fill_or_auto(&req.session_id, &cid, &binding) {
                 Ok(s) => s.map(|l| l.summary.lease_id),
-                Err(PolicyError::NeedsApproval(_)) => {
+                Err(
+                    PolicyError::NeedsApproval(_)
+                    | PolicyError::UsesExhausted(_)
+                    | PolicyError::LeaseExpired(_),
+                ) => {
                     let approval_target = format_browser_fill_target(&origin_match, &item.name);
                     let req_id_opt = match self.request_capability_with_target_display(
                         caller_uid,
@@ -2979,7 +2988,7 @@ impl DaemonState {
                         Some(origin_match.page_origin.clone()),
                         None,
                         None,
-                        Some(1),
+                        None,
                         Some(binding),
                         Some(approval_target),
                     ) {
