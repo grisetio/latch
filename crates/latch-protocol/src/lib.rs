@@ -8,6 +8,7 @@ pub mod rpc;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_NDJSON_LINE_BYTES: usize = 65_536;
+pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub use approval::{
     ApprovalResponse, AttestationSummary, CapabilityApprovalPayload, CapabilityApprovalSpec,
@@ -30,5 +31,6 @@ pub use rpc::{
     AgentResponse, AgentResponsePayload, BackupMaterial, BitwardenSyncCredentials, DecisionCode,
     DestructiveAction, HandoverBackupTargetSummary, HandoverManifest, ProtocolError,
     RedactedExecEnv, UnlockMaterial, VaultItemKind, VaultItemSummary, decode_ndjson_line,
-    encode_ndjson_line, format_latch_error,
+    decode_ndjson_line_with_limit, encode_ndjson_line, encode_ndjson_line_with_limit,
+    format_latch_error,
 };

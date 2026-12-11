@@ -22,13 +22,21 @@ pub enum ProtocolError {
 
 /// Encode a single compact NDJSON line, enforcing the 65536-byte wire limit.
 pub fn encode_ndjson_line<T: Serialize>(value: &T) -> Result<String, ProtocolError> {
+    encode_ndjson_line_with_limit(value, MAX_NDJSON_LINE_BYTES)
+}
+
+/// Encode a single compact NDJSON line with an explicit byte ceiling.
+pub fn encode_ndjson_line_with_limit<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<String, ProtocolError> {
     let mut line = serde_json::to_string(value)?;
     if line.contains('\n') || line.contains('\r') {
         return Err(ProtocolError::EmbeddedNewline);
     }
-    if line.len() > MAX_NDJSON_LINE_BYTES {
+    if line.len() > max_bytes {
         return Err(ProtocolError::LineTooLarge {
-            max: MAX_NDJSON_LINE_BYTES,
+            max: max_bytes,
             actual: line.len(),
         });
     }
@@ -38,14 +46,22 @@ pub fn encode_ndjson_line<T: Serialize>(value: &T) -> Result<String, ProtocolErr
 
 /// Decode a single NDJSON line, rejecting oversized payloads and embedded newlines.
 pub fn decode_ndjson_line<T: DeserializeOwned>(line: &str) -> Result<T, ProtocolError> {
+    decode_ndjson_line_with_limit(line, MAX_NDJSON_LINE_BYTES)
+}
+
+/// Decode a single NDJSON line with an explicit byte ceiling.
+pub fn decode_ndjson_line_with_limit<T: DeserializeOwned>(
+    line: &str,
+    max_bytes: usize,
+) -> Result<T, ProtocolError> {
     let trimmed = line.strip_suffix('\n').unwrap_or(line);
     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
     if trimmed.contains('\n') || trimmed.contains('\r') {
         return Err(ProtocolError::EmbeddedNewline);
     }
-    if trimmed.len() > MAX_NDJSON_LINE_BYTES {
+    if trimmed.len() > max_bytes {
         return Err(ProtocolError::LineTooLarge {
-            max: MAX_NDJSON_LINE_BYTES,
+            max: max_bytes,
             actual: trimmed.len(),
         });
     }

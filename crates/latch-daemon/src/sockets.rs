@@ -9,8 +9,8 @@ use latch_policy::{AuditEvent, PolicyError};
 use latch_protocol::{
     AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, AgentEnvelope, AgentRequest,
     AgentResponse, AgentResponsePayload, BetakeRequest, DecisionCode, FillFailureCode,
-    FillFailureResponse, MAX_NDJSON_LINE_BYTES, RedactedExecEnv, decode_ndjson_line,
-    encode_ndjson_line,
+    FillFailureResponse, MAX_NDJSON_LINE_BYTES, MAX_RPC_RESPONSE_BYTES, RedactedExecEnv,
+    decode_ndjson_line, encode_ndjson_line, encode_ndjson_line_with_limit,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -475,7 +475,26 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         }
     };
 
-    encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
+    encode_agent_response(&resp)
+}
+
+fn encode_agent_response(resp: &AgentResponse) -> String {
+    match encode_ndjson_line_with_limit(resp, MAX_RPC_RESPONSE_BYTES) {
+        Ok(line) => line,
+        Err(e) => {
+            let fallback = AgentResponse {
+                v: 1,
+                id: resp.id.clone(),
+                code: DecisionCode::BrokerDown,
+                request_id: None,
+                message: Some(format!("response encoding failed: {e}")),
+                payload: None,
+            };
+            encode_ndjson_line(&fallback).unwrap_or_else(|_| {
+                "{\"v\":1,\"id\":\"err\",\"code\":\"broker_down\",\"message\":\"response encoding failed\"}\n".to_owned()
+            })
+        }
+    }
 }
 
 async fn handle_betake_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
@@ -913,7 +932,23 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         }
     };
 
-    encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
+    encode_admin_response(&resp)
+}
+
+fn encode_admin_response(resp: &AdminResponse) -> String {
+    match encode_ndjson_line_with_limit(resp, MAX_RPC_RESPONSE_BYTES) {
+        Ok(line) => line,
+        Err(e) => {
+            let fallback = err_admin(
+                resp.id.clone(),
+                DecisionCode::BrokerDown,
+                format!("response encoding failed: {e}"),
+            );
+            encode_ndjson_line(&fallback).unwrap_or_else(|_| {
+                "{\"v\":1,\"id\":\"err\",\"ok\":false,\"code\":\"broker_down\",\"message\":\"response encoding failed\"}\n".to_owned()
+            })
+        }
+    }
 }
 
 fn ok_admin(id: String, msg: &str, details: BTreeMap<String, serde_json::Value>) -> AdminResponse {
@@ -954,5 +989,69 @@ fn err_admin(id: String, code: DecisionCode, msg: String) -> AdminResponse {
         message: Some(msg),
         details: BTreeMap::new(),
         payload: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latch_protocol::{VaultItemKind, VaultItemSummary, decode_ndjson_line_with_limit};
+
+    #[test]
+    fn admin_response_allows_large_secret_lists_above_64k() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let items: Vec<VaultItemSummary> = (0..500)
+            .map(|i| VaultItemSummary {
+                id: format!("item-uuid-{i:04}-0000-0000-0000-000000000000"),
+                name: format!("example-service-account-{i:04}.example.com"),
+                kind: VaultItemKind::Login,
+                uris: vec![format!("https://service-{i:04}.example.com/login")],
+                field_names: Vec::new(),
+                browser_fillable: true,
+            })
+            .collect();
+        let resp = ok_admin_payload(
+            "adm-large".to_owned(),
+            "vault items",
+            BTreeMap::new(),
+            AdminResponsePayload::SecretList { items },
+        );
+        let wire = encode_admin_response(&resp);
+        assert!(
+            wire.len() > MAX_NDJSON_LINE_BYTES,
+            "test fixture must exceed 64 KiB, got {} bytes",
+            wire.len()
+        );
+        let decoded: AdminResponse = decode_ndjson_line_with_limit(&wire, MAX_RPC_RESPONSE_BYTES)?;
+        assert!(decoded.ok);
+        assert!(matches!(
+            decoded.payload,
+            Some(AdminResponsePayload::SecretList { ref items }) if items.len() == 500
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_admin_response_returns_structured_error_not_empty_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let resp = ok_admin(
+            "adm-huge".to_owned(),
+            &"x".repeat(MAX_RPC_RESPONSE_BYTES + 128),
+            BTreeMap::new(),
+        );
+        let wire = encode_admin_response(&resp);
+        let decoded: AdminResponse = decode_ndjson_line(&wire)?;
+        assert!(!decoded.ok);
+        assert_eq!(decoded.id, "adm-huge");
+        assert_eq!(decoded.code, DecisionCode::BrokerDown);
+        assert!(
+            decoded
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("response encoding failed")),
+            "unexpected message: {:?}",
+            decoded.message
+        );
+        Ok(())
     }
 }

@@ -2,11 +2,12 @@
 
 use latch_protocol::{
     AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
-    PROTOCOL_VERSION, decode_ndjson_line, encode_ndjson_line,
+    MAX_RPC_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolError, decode_ndjson_line_with_limit,
+    encode_ndjson_line,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -105,11 +106,84 @@ fn roundtrip_ndjson<Req: Serialize, Resp: DeserializeOwned>(
     stream.write_all(line.as_bytes())?;
     stream.flush()?;
 
-    let mut reader = BufReader::new(stream);
-    let mut reply_line = String::new();
-    let n = reader.read_line(&mut reply_line)?;
+    let mut reader = BufReader::new(stream).take((MAX_RPC_RESPONSE_BYTES + 2) as u64);
+    let mut buf = Vec::new();
+    let n = reader.read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Err(ClientError::EmptyReply);
     }
-    Ok(decode_ndjson_line(&reply_line)?)
+    if buf.len() > MAX_RPC_RESPONSE_BYTES + 1 {
+        return Err(ClientError::Protocol(ProtocolError::LineTooLarge {
+            max: MAX_RPC_RESPONSE_BYTES,
+            actual: buf.len(),
+        }));
+    }
+    let reply_line = String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+    Ok(decode_ndjson_line_with_limit(
+        &reply_line,
+        MAX_RPC_RESPONSE_BYTES,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latch_protocol::{
+        AdminResponsePayload, DecisionCode, MAX_NDJSON_LINE_BYTES, VaultItemKind, VaultItemSummary,
+        encode_ndjson_line_with_limit,
+    };
+    use std::collections::BTreeMap;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn send_admin_request_reads_large_secret_list_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sock_path = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&sock_path)?;
+
+        let items: Vec<VaultItemSummary> = (0..500)
+            .map(|i| VaultItemSummary {
+                id: format!("item-uuid-{i:04}-0000-0000-0000-000000000000"),
+                name: format!("service-{i:04}.example.com"),
+                kind: VaultItemKind::Login,
+                uris: vec![format!("https://service-{i:04}.example.com/login")],
+                field_names: Vec::new(),
+                browser_fillable: true,
+            })
+            .collect();
+        let resp = AdminResponse {
+            v: PROTOCOL_VERSION,
+            id: "adm-1".to_owned(),
+            ok: true,
+            code: DecisionCode::Ok,
+            message: Some("vault items".to_owned()),
+            details: BTreeMap::new(),
+            payload: Some(AdminResponsePayload::SecretList { items }),
+        };
+        let wire = encode_ndjson_line_with_limit(&resp, MAX_RPC_RESPONSE_BYTES)?;
+        assert!(wire.len() > MAX_NDJSON_LINE_BYTES);
+
+        let server = std::thread::spawn(move || -> Result<(), std::io::Error> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line)?;
+            stream.write_all(wire.as_bytes())?;
+            stream.flush()?;
+            Ok(())
+        });
+
+        let got = send_admin_request(&sock_path, AdminRequest::SecretList)?;
+        server
+            .join()
+            .map_err(|_| std::io::Error::other("mock server thread panicked"))??;
+        assert!(got.ok);
+        assert!(matches!(
+            got.payload,
+            Some(AdminResponsePayload::SecretList { ref items }) if items.len() == 500
+        ));
+        Ok(())
+    }
 }
