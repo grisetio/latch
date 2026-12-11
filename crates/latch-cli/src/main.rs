@@ -383,10 +383,10 @@ enum LeaseCommands {
     RevokeThread { thread_id: String },
 }
 
-#[derive(Debug)]
-struct SocketArg {
-    value: Option<PathBuf>,
-    from_command_line: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct SocketArg {
+    pub(crate) value: Option<PathBuf>,
+    pub(crate) from_command_line: bool,
 }
 
 impl SocketArg {
@@ -394,6 +394,32 @@ impl SocketArg {
         Self {
             value,
             from_command_line: matches.value_source(id) == Some(ValueSource::CommandLine),
+        }
+    }
+
+    /// Returns this socket path only when it was passed on the command line or when
+    /// `target_profile` is `personal` (whose sockets `LATCH_AGENT_SOCKET`/`LATCH_ADMIN_SOCKET` describe).
+    pub(crate) fn for_profile(&self, target_profile: &str) -> Option<&Path> {
+        if self.from_command_line || target_profile == DEFAULT_PROFILE {
+            self.value.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn cli_only(&self) -> Option<&Path> {
+        if self.from_command_line {
+            self.value.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn env_personal(&self) -> Option<&Path> {
+        if !self.from_command_line {
+            self.value.as_deref()
+        } else {
+            None
         }
     }
 }
@@ -470,7 +496,7 @@ fn main() -> ExitCode {
     let sockets = select_sockets(
         &profile_name,
         agent_arg,
-        admin_arg,
+        admin_arg.clone(),
         &profile_paths,
         profile_config.as_ref(),
     );
@@ -491,7 +517,7 @@ fn main() -> ExitCode {
         &profile_name,
         &sockets.agent_sock,
         &sockets.admin_sock,
-        sockets.explicit_admin_sock.as_deref(),
+        &admin_arg,
         &session_id,
         cli.json,
     );
@@ -503,7 +529,7 @@ fn dispatch(
     profile_name: &str,
     agent_sock: &Path,
     admin_sock: &Path,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &SocketArg,
     session_id: &str,
     json_mode: bool,
 ) -> u8 {
@@ -997,7 +1023,7 @@ fn dispatch(
             let res = match action {
                 BackupCommands::Run { config, target } => backup::backup_run(
                     config.as_deref(),
-                    explicit_admin_sock,
+                    admin_arg,
                     profile_name,
                     target.as_deref(),
                     json_mode,
@@ -1016,7 +1042,7 @@ fn dispatch(
                     config,
                 } => backup::backup_restore(
                     config.as_deref(),
-                    explicit_admin_sock,
+                    admin_arg,
                     profile_name,
                     &stamp,
                     &from,
@@ -1031,7 +1057,7 @@ fn dispatch(
                     config,
                 } => backup::backup_prune(
                     config.as_deref(),
-                    explicit_admin_sock,
+                    admin_arg,
                     profile_name,
                     keep,
                     target.as_deref(),
@@ -1044,7 +1070,7 @@ fn dispatch(
                     config,
                 } => backup::backup_purge(
                     config.as_deref(),
-                    explicit_admin_sock,
+                    admin_arg,
                     profile_name,
                     target.as_deref(),
                     dry_run,
@@ -1114,7 +1140,7 @@ fn dispatch(
                     };
                     profile::profile_handover(
                         &name,
-                        explicit_admin_sock,
+                        admin_arg,
                         config.as_deref(),
                         export_pair,
                         allow_classical_recipient,
@@ -1127,7 +1153,7 @@ fn dispatch(
                     config,
                 } => profile::profile_destroy(
                     &name,
-                    explicit_admin_sock,
+                    admin_arg,
                     config.as_deref(),
                     dry_run,
                     json_mode,
@@ -1670,5 +1696,32 @@ keys_dir = "/acme-cfg/keys"
             assert!(!admin.from_command_line, "{argv:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn socket_arg_for_profile_scopes_env_to_personal_only() {
+        let env_admin = env_arg("/personal/admin.sock");
+        assert_eq!(
+            env_admin.for_profile(DEFAULT_PROFILE),
+            Some(Path::new("/personal/admin.sock"))
+        );
+        assert_eq!(env_admin.for_profile("acme"), None);
+        assert_eq!(env_admin.cli_only(), None);
+        assert_eq!(
+            env_admin.env_personal(),
+            Some(Path::new("/personal/admin.sock"))
+        );
+
+        let cli_admin = cli_arg("/custom/admin.sock");
+        assert_eq!(
+            cli_admin.for_profile(DEFAULT_PROFILE),
+            Some(Path::new("/custom/admin.sock"))
+        );
+        assert_eq!(
+            cli_admin.for_profile("acme"),
+            Some(Path::new("/custom/admin.sock"))
+        );
+        assert_eq!(cli_admin.cli_only(), Some(Path::new("/custom/admin.sock")));
+        assert_eq!(cli_admin.env_personal(), None);
     }
 }

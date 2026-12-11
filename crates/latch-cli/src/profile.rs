@@ -616,7 +616,7 @@ pub fn profile_list(json_mode: bool) -> Result<(), String> {
 
 pub fn profile_handover(
     name: &str,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &crate::SocketArg,
     explicit_config: Option<&Path>,
     export_to: Option<(&str, &Path)>,
     allow_classical_recipient: bool,
@@ -627,7 +627,7 @@ pub fn profile_handover(
     let cfg_opt = cfg_path
         .as_deref()
         .and_then(|p| DaemonConfig::load_from_path(p).ok());
-    let admin_sock = match explicit_admin_sock {
+    let admin_sock = match admin_arg.for_profile(name) {
         Some(p) => p.to_path_buf(),
         None => cfg_opt
             .as_ref()
@@ -749,7 +749,7 @@ pub fn profile_handover(
 
 pub fn profile_destroy(
     name: &str,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &crate::SocketArg,
     explicit_config: Option<&Path>,
     dry_run: bool,
     json_mode: bool,
@@ -842,12 +842,12 @@ pub fn profile_destroy(
     }
 
     // Build ordered list of candidate admin sockets for Tier 3 hardware-signed approval:
-    // 1. Explicit `--admin-socket` if provided
+    // 1. Explicit CLI `--admin-socket` if provided
     // 2. The profile's own `admin.sock`
-    // 3. Fallback to the `personal` daemon's `admin.sock` if the profile daemon is stopped.
+    // 3. Fallback to the `personal` daemon's `admin.sock` (`LATCH_ADMIN_SOCKET` env or default) if the profile daemon is stopped.
     // NEVER bypasses hardware approval!
     let mut candidate_socks = Vec::new();
-    if let Some(s) = explicit_admin_sock {
+    if let Some(s) = admin_arg.cli_only() {
         candidate_socks.push(s.to_path_buf());
     }
     let profile_admin_sock = cfg_opt
@@ -856,6 +856,12 @@ pub fn profile_destroy(
         .unwrap_or_else(|| paths.admin_socket.clone());
     if !candidate_socks.contains(&profile_admin_sock) {
         candidate_socks.push(profile_admin_sock.clone());
+    }
+    if let Some(s) = admin_arg.env_personal() {
+        let env_personal = s.to_path_buf();
+        if !candidate_socks.contains(&env_personal) {
+            candidate_socks.push(env_personal);
+        }
     }
     if let Ok(personal_paths) = resolve_profile_paths(DEFAULT_PROFILE) {
         let personal_admin = resolve_config_path(None, DEFAULT_PROFILE)

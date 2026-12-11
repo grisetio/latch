@@ -280,7 +280,7 @@ fn age_decrypt_with_identity(
 
 pub fn backup_run(
     explicit_config: Option<&Path>,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &crate::SocketArg,
     profile: &str,
     target_filter: Option<&str>,
     json_mode: bool,
@@ -297,7 +297,8 @@ pub fn backup_run(
     validate_pq_age_recipient(&backup_cfg.recipient).map_err(|e| e.to_string())?;
     let targets = select_targets(&backup_cfg.targets, target_filter)?;
 
-    let admin_sock = explicit_admin_sock
+    let admin_sock = admin_arg
+        .for_profile(&eff_profile)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
 
@@ -848,7 +849,7 @@ fn download_file_from_target(
 )]
 pub fn backup_restore(
     explicit_config: Option<&Path>,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &crate::SocketArg,
     profile: &str,
     stamp_arg: &str,
     from_target: &str,
@@ -913,7 +914,8 @@ pub fn backup_restore(
     let trimmed_key = recovery_key_str.trim().to_owned();
     recovery_key_str.zeroize();
 
-    let admin_sock = explicit_admin_sock
+    let admin_sock = admin_arg
+        .for_profile(&eff_profile)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
 
@@ -1060,7 +1062,7 @@ pub fn plan_prune_stamps(profile: &str, stamps: &[BackupStampEntry], keep: usize
 
 pub fn backup_prune(
     explicit_config: Option<&Path>,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &crate::SocketArg,
     profile: &str,
     keep: usize,
     target_filter: Option<&str>,
@@ -1126,7 +1128,8 @@ pub fn backup_prune(
         return Ok(());
     }
 
-    let admin_sock = explicit_admin_sock
+    let admin_sock = admin_arg
+        .for_profile(&eff_profile)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
     let approval_target = format!(
@@ -1165,7 +1168,7 @@ pub fn backup_prune(
 
 pub fn backup_purge(
     explicit_config: Option<&Path>,
-    explicit_admin_sock: Option<&Path>,
+    admin_arg: &crate::SocketArg,
     profile: &str,
     target_filter: Option<&str>,
     dry_run: bool,
@@ -1225,7 +1228,8 @@ pub fn backup_purge(
         return Ok(());
     }
 
-    let admin_sock = explicit_admin_sock
+    let admin_sock = admin_arg
+        .for_profile(&eff_profile)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
     let target_list: Vec<String> = target_names.into_iter().collect();

@@ -628,3 +628,174 @@ keys_dir = "{state}/keys"
     );
     Ok(())
 }
+
+fn spawn_labeled_admin_socket(path: &std::path::Path, label: &str) -> std::io::Result<()> {
+    use std::io::{BufRead as _, BufReader};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    let label = label.to_owned();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut line = String::new();
+            let Ok(reader_stream) = stream.try_clone() else {
+                continue;
+            };
+            if BufReader::new(reader_stream).read_line(&mut line).is_ok() {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let op = req["op"].as_str().unwrap_or_default();
+                let reply_obj = if op == "handover_manifest" {
+                    latch_protocol::AdminResponse {
+                        v: 1,
+                        id: "cli-admin-1".to_owned(),
+                        ok: true,
+                        code: latch_protocol::DecisionCode::Ok,
+                        message: None,
+                        details: std::collections::BTreeMap::new(),
+                        payload: Some(latch_protocol::AdminResponsePayload::HandoverManifest(
+                            latch_protocol::HandoverManifest {
+                                profile: label.clone(),
+                                backend: "local".to_owned(),
+                                capabilities: Vec::new(),
+                                items: Vec::new(),
+                                audit_entries: 0,
+                                audit_head_hash: String::new(),
+                                backup_targets: Vec::new(),
+                            },
+                        )),
+                    }
+                } else {
+                    latch_protocol::AdminResponse {
+                        v: 1,
+                        id: "cli-admin-1".to_owned(),
+                        ok: false,
+                        code: latch_protocol::DecisionCode::Denied,
+                        message: Some(format!("dialed:{label}:{op}")),
+                        details: std::collections::BTreeMap::new(),
+                        payload: None,
+                    }
+                };
+                if let Ok(reply) = serde_json::to_string(&reply_obj) {
+                    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn positional_profile_and_backup_config_ignore_personal_admin_socket_env() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    let runtime = tmp.path().join("run");
+    std::fs::create_dir_all(&home)?;
+
+    let personal_admin = tmp.path().join("personal-admin.sock");
+    let acme_admin = tmp.path().join("acme-admin.sock");
+    let custom_admin = tmp.path().join("custom-admin.sock");
+    spawn_labeled_admin_socket(&personal_admin, "personal")?;
+    spawn_labeled_admin_socket(&acme_admin, "acme")?;
+    spawn_labeled_admin_socket(&custom_admin, "custom")?;
+
+    let acme_dir = config_home.join("latch/profiles/acme");
+    std::fs::create_dir_all(&acme_dir)?;
+    let acme_state = tmp.path().join("acme-state");
+    let backup_dir = tmp.path().join("backups");
+    std::fs::create_dir_all(&backup_dir)?;
+    let acme_cfg = acme_dir.join("latch.toml");
+    std::fs::write(
+        &acme_cfg,
+        format!(
+            r#"[daemon]
+profile = "acme"
+agent_socket = "{state}/agent.sock"
+betake_socket = "{state}/betake.sock"
+admin_socket = "{admin}"
+ssh_agent_socket = "{state}/ssh.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "{state}/vault.db"
+audit_log_path = "{state}/audit.jsonl"
+audit_head_path = "{state}/audit.head"
+keys_dir = "{state}/keys"
+
+[backup]
+recipient = "age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+key_mode = "crypto_shred"
+
+[[backup.targets]]
+type = "local"
+name = "disk"
+path = "{backup}"
+"#,
+            admin = acme_admin.display(),
+            state = acme_state.display(),
+            backup = backup_dir.display(),
+        ),
+    )?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let run = |args: &[&str]| -> Result<std::process::Output, String> {
+        Command::new(latch_bin)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("LATCH_AGENT_SOCKET", tmp.path().join("personal-agent.sock"))
+            .env("LATCH_ADMIN_SOCKET", &personal_admin)
+            .env_remove("LATCH_PROFILE")
+            .env_remove("LATCH_CONFIG")
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())
+    };
+
+    // S1: `profile handover acme` (positional target, no `--profile`) must hit `acme`, NOT `personal`.
+    let handover = run(&["profile", "handover", "acme", "--json"])?;
+    assert!(
+        handover.status.success(),
+        "profile handover acme failed: {}",
+        String::from_utf8_lossy(&handover.stderr)
+    );
+    let handover_json: serde_json::Value = serde_json::from_slice(&handover.stdout)?;
+    assert_eq!(handover_json["manifest"]["profile"], "acme");
+
+    // S1: explicit CLI `--admin-socket` still overrides on `profile handover acme`.
+    let custom_str = custom_admin.display().to_string();
+    let handover_custom = run(&[
+        "profile",
+        "handover",
+        "acme",
+        "--admin-socket",
+        &custom_str,
+        "--json",
+    ])?;
+    assert!(handover_custom.status.success());
+    let handover_custom_json: serde_json::Value = serde_json::from_slice(&handover_custom.stdout)?;
+    assert_eq!(handover_custom_json["manifest"]["profile"], "custom");
+
+    // S1: `profile destroy acme` dials `acme`'s admin socket first, not `personal`'s env socket.
+    let destroy = run(&["profile", "destroy", "acme"])?;
+    assert!(!destroy.status.success());
+    let destroy_err = String::from_utf8_lossy(&destroy.stderr);
+    assert!(
+        destroy_err.contains("dialed:acme:request_admin_approval"),
+        "expected acme admin socket first, got: {destroy_err}"
+    );
+
+    // S2: `backup run --config <acme-latch.toml>` (no `--profile`) must export from `acme`, NOT `personal`.
+    let acme_cfg_str = acme_cfg.display().to_string();
+    let backup = run(&["backup", "run", "--config", &acme_cfg_str])?;
+    assert!(!backup.status.success());
+    let backup_err = String::from_utf8_lossy(&backup.stderr);
+    assert!(
+        backup_err.contains("dialed:acme:backup"),
+        "expected acme admin socket for backup run --config, got: {backup_err}"
+    );
+
+    Ok(())
+}
