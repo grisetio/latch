@@ -28,6 +28,7 @@ pub fn run_with_masked_output(
 
     let mut child = Command::new(program)
         .args(args)
+        .env_remove("LATCH_LEASE_TOKEN")
         .envs(env)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())

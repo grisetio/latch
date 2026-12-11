@@ -425,8 +425,7 @@ impl<C: MonotonicClock> CapTable<C> {
             revoked: false,
         };
         let summary = Self::row_summary(&row, now);
-        self.leases
-            .retain(|r| !r.revoked && now < r.expires_at_nanos && r.remaining_uses != Some(0));
+        self.prune_dead_leases(now);
         self.leases.push(row);
 
         Ok(LeaseGrant {
@@ -533,8 +532,7 @@ impl<C: MonotonicClock> CapTable<C> {
             revoked: false,
         };
         let summary = Self::row_summary(&row, now);
-        self.leases
-            .retain(|r| !r.revoked && now < r.expires_at_nanos && r.remaining_uses != Some(0));
+        self.prune_dead_leases(now);
         self.leases.push(row);
 
         Ok(LeaseGrant {
@@ -825,6 +823,28 @@ impl<C: MonotonicClock> CapTable<C> {
             }
         }
         newly_revoked
+    }
+
+    /// Drops revoked and expired rows immediately, and drops exhausted rows only once
+    /// no remaining row references them as `parent_lease_id`, so cascading `revoke_thread`
+    /// never orphans live descendants of an exhausted parent or root.
+    fn prune_dead_leases(&mut self, now: u64) {
+        self.leases
+            .retain(|r| !r.revoked && now < r.expires_at_nanos);
+        loop {
+            let referenced_parents: HashSet<String> = self
+                .leases
+                .iter()
+                .filter_map(|r| r.parent_lease_id.clone())
+                .collect();
+            let before = self.leases.len();
+            self.leases.retain(|r| {
+                r.remaining_uses != Some(0) || referenced_parents.contains(&r.lease_id)
+            });
+            if self.leases.len() == before {
+                break;
+            }
+        }
     }
 
     /// Wipes all active leases and token digests immediately when the vault locks.
@@ -1281,6 +1301,111 @@ mod tests {
         assert!(matches!(
             table.authorize_use(&fresh.token, &cap_id, CapVerb::HttpProxy, None, None),
             Err(PolicyError::InvalidToken)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_preserves_exhausted_ancestors_for_cascading_thread_revocation() -> TestResult {
+        let clock = FakeMonotonicClock::new();
+        let mut table = CapTable::with_clock(clock);
+        let cap_id = CapId::new("api.cascade")?;
+        table.register_rule(sample_rule(
+            "api.cascade",
+            CapVerb::HttpProxy,
+            PendingState::Active,
+            ApprovalTier::SignedApproval,
+        )?);
+
+        // Case 1: exhausted intermediate child with live grandchild on another thread
+        let parent = table.mint_lease(LeaseRequest {
+            cap_id: cap_id.clone(),
+            verb: CapVerb::HttpProxy,
+            caller_uid: 502,
+            thread_id: "thread-parent".to_owned(),
+            session_id: "sess-1".to_owned(),
+            target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
+            ttl_secs: 600,
+            max_uses: Some(5),
+            approved_by_key_id: Some("k1".to_owned()),
+        })?;
+        let child = table.attenuate_lease(
+            &parent.token,
+            300,
+            Some(2),
+            None,
+            Some("thread-child".to_owned()),
+        )?;
+        let grandchild = table.attenuate_lease(
+            &child.token,
+            120,
+            Some(2),
+            None,
+            Some("thread-gc".to_owned()),
+        )?;
+        let _ = table.authorize_use(&child.token, &cap_id, CapVerb::HttpProxy, None, None)?;
+        let _ = table.authorize_use(&child.token, &cap_id, CapVerb::HttpProxy, None, None)?;
+        let _unrelated = table.mint_lease(LeaseRequest {
+            cap_id: cap_id.clone(),
+            verb: CapVerb::HttpProxy,
+            caller_uid: 502,
+            thread_id: "thread-other".to_owned(),
+            session_id: "sess-other".to_owned(),
+            target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
+            ttl_secs: 60,
+            max_uses: Some(1),
+            approved_by_key_id: Some("k1".to_owned()),
+        })?;
+        assert!(table.revoke_thread("thread-parent") >= 2);
+        assert!(matches!(
+            table.authorize_use(&grandchild.token, &cap_id, CapVerb::HttpProxy, None, None),
+            Err(PolicyError::LeaseRevoked(_))
+        ));
+
+        // Case 2: exhausted root lease on thread-parent-2 with live child on thread-child-2
+        let root = table.mint_lease(LeaseRequest {
+            cap_id: cap_id.clone(),
+            verb: CapVerb::HttpProxy,
+            caller_uid: 502,
+            thread_id: "thread-parent-2".to_owned(),
+            session_id: "sess-2".to_owned(),
+            target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
+            ttl_secs: 600,
+            max_uses: Some(2),
+            approved_by_key_id: Some("k1".to_owned()),
+        })?;
+        let child2 = table.attenuate_lease(
+            &root.token,
+            300,
+            Some(2),
+            None,
+            Some("thread-child-2".to_owned()),
+        )?;
+        let _ = table.authorize_use(&root.token, &cap_id, CapVerb::HttpProxy, None, None)?;
+        let _ = table.authorize_use(&root.token, &cap_id, CapVerb::HttpProxy, None, None)?;
+        let _unrelated2 = table.mint_lease(LeaseRequest {
+            cap_id: cap_id.clone(),
+            verb: CapVerb::HttpProxy,
+            caller_uid: 502,
+            thread_id: "thread-other-2".to_owned(),
+            session_id: "sess-other-2".to_owned(),
+            target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
+            ttl_secs: 60,
+            max_uses: Some(1),
+            approved_by_key_id: Some("k1".to_owned()),
+        })?;
+        assert!(table.revoke_thread("thread-parent-2") >= 1);
+        assert!(matches!(
+            table.authorize_use(&child2.token, &cap_id, CapVerb::HttpProxy, None, None),
+            Err(PolicyError::LeaseRevoked(_))
         ));
         Ok(())
     }

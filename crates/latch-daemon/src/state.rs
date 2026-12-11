@@ -1621,30 +1621,6 @@ impl DaemonState {
         Ok((env_map, scrub_values))
     }
 
-    /// Authorizes a capability use for non-proxy callers (`exec_env`):
-    /// - `ApprovalTier::Auto` succeeds directly if rule is `Active`.
-    /// - `ApprovalTier::SignedApproval` requires a valid active lease in non-empty `session_id`.
-    pub fn authorize_auto_or_leased(
-        &self,
-        session_id: &str,
-        cap_id: &CapId,
-        verb: CapVerb,
-        method: Option<&str>,
-        target_url: Option<&str>,
-    ) -> Result<Option<AuthorizedLease>, PolicyError> {
-        let mut table = self.cap_table.lock().map_err(|_| PolicyError::Rng)?;
-        let rule = table.check_rule(cap_id, verb)?.clone();
-        match rule.approval_tier {
-            ApprovalTier::Auto => Ok(None),
-            ApprovalTier::SignedApproval => {
-                let auth = table
-                    .authorize_session_capability(session_id, cap_id, verb, method, target_url)?;
-                Ok(Some(auth))
-            }
-            ApprovalTier::Deny => Err(PolicyError::Denied(cap_id.clone())),
-        }
-    }
-
     /// Authorizes a `betake` blind-fill/passkey request bound to `(origin, item_id, nonce)` (S9).
     fn authorize_browser_fill_or_auto(
         &self,
