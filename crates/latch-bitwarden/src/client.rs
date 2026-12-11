@@ -529,7 +529,9 @@ fn decrypt_cipher(
     cipher: &SyncCipher,
     parent_key: &SymmetricKey,
 ) -> Result<VaultItem, BitwardenError> {
-    if let Some(data_env) = &cipher.data {
+    if let Some(data_env) = &cipher.data
+        && data_env.starts_with("7.")
+    {
         let wrapped_key = cipher.key.as_deref().ok_or_else(|| {
             BitwardenError::Crypto(latch_crypto::CryptoError::DecryptionFailed(
                 "v2 cipher data envelope requires per-item key".to_owned(),
