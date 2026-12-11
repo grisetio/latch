@@ -13,6 +13,13 @@ const TOKEN_LIKE_KEYS: &[&str] = &["access_token", "refresh_token", "id_token", 
 pub struct CapturedOAuthTokens {
     pub access_token: Option<(String, SecretString)>,
     pub refresh_token: Option<(String, SecretString)>,
+    pub id_token: Option<(String, SecretString)>,
+}
+
+impl CapturedOAuthTokens {
+    pub fn is_empty(&self) -> bool {
+        self.access_token.is_none() && self.refresh_token.is_none() && self.id_token.is_none()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +56,7 @@ pub fn inspect_and_capture(
             captured: CapturedOAuthTokens {
                 access_token: None,
                 refresh_token: None,
+                id_token: None,
             },
         });
     }
@@ -67,6 +75,7 @@ pub fn inspect_and_capture(
 
     let mut access_token = None;
     let mut refresh_token = None;
+    let mut id_token = None;
 
     if let Some(val) = obj.get("access_token").and_then(Value::as_str)
         && !val.is_empty()
@@ -84,6 +93,14 @@ pub fn inspect_and_capture(
         obj.insert("refresh_token".to_owned(), Value::String(placeholder));
     }
 
+    if let Some(val) = obj.get("id_token").and_then(Value::as_str)
+        && !val.is_empty()
+    {
+        let placeholder = stable_placeholder("latch_oauth_id", scope_id);
+        id_token = Some((placeholder.clone(), SecretString::from(val)));
+        obj.insert("id_token".to_owned(), Value::String(placeholder));
+    }
+
     let rewritten_body = serde_json::to_vec(&json)
         .map_err(|e| ProxyError::BadGateway(format!("failed to re-encode OAuth JSON: {e}")))?;
 
@@ -92,6 +109,7 @@ pub fn inspect_and_capture(
         captured: CapturedOAuthTokens {
             access_token,
             refresh_token,
+            id_token,
         },
     })
 }
@@ -123,15 +141,18 @@ mod tests {
     #[test]
     fn captures_matched_oauth_and_fails_closed_on_unmatched()
     -> Result<(), Box<dyn std::error::Error>> {
-        let body = br#"{"access_token":"real-at-123","refresh_token":"real-rt-456","token_type":"Bearer"}"#;
+        let body = br#"{"access_token":"real-at-123","refresh_token":"real-rt-456","id_token":"real-id-789","token_type":"Bearer"}"#;
         let res = inspect_and_capture("github.oauth", body, true)?;
         let out_str = String::from_utf8(res.rewritten_body)?;
         assert!(!out_str.contains("real-at-123"));
         assert!(!out_str.contains("real-rt-456"));
+        assert!(!out_str.contains("real-id-789"));
         assert!(out_str.contains("latch_oauth_at_"));
         assert!(out_str.contains("latch_oauth_rt_"));
+        assert!(out_str.contains("latch_oauth_id_"));
         assert!(res.captured.access_token.is_some());
         assert!(res.captured.refresh_token.is_some());
+        assert!(res.captured.id_token.is_some());
 
         // Unmatched route containing token-like field MUST fail closed (502)
         let unmatched = inspect_and_capture("other", body, false);

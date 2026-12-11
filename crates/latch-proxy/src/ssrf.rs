@@ -61,13 +61,20 @@ fn check_ipv4_allowed(v4: Ipv4Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
             reason: "link-local address",
         });
     }
-    if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_documentation() {
+    let octets = v4.octets();
+    // "This network" 0.0.0.0/8 (RFC 1122 §3.2.1.3)
+    if octets[0] == 0 {
+        return Err(ProxyError::SsrfBlocked {
+            ip: v4.to_string(),
+            reason: "0.0.0.0/8 unspecified/this-network address",
+        });
+    }
+    if v4.is_broadcast() || v4.is_multicast() || v4.is_documentation() {
         return Err(ProxyError::SsrfBlocked {
             ip: v4.to_string(),
             reason: "reserved/non-unicast address",
         });
     }
-    let octets = v4.octets();
     // CGNAT 100.64.0.0/10 (includes Tailscale / Alibaba metadata range)
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
     if v4.is_private() || is_cgnat {
@@ -105,6 +112,65 @@ fn check_ipv6_allowed(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
         });
     }
     let segs = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) embeds an IPv4 in the last 32 bits
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        if check_ipv4_allowed(embedded, policy).is_err() {
+            return Err(ProxyError::SsrfBlocked {
+                ip: v6.to_string(),
+                reason: "NAT64 (64:ff9b::/96) embedding blocked IPv4 address",
+            });
+        }
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return Err(ProxyError::SsrfBlocked {
+            ip: v6.to_string(),
+            reason: "NAT64 local-use (64:ff9b:1::/48) address",
+        });
+    }
+    // 6to4 prefix 2002::/16 (RFC 3056) embeds an IPv4 in bits 16..48 (`segs[1]`, `segs[2]`)
+    if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xff) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xff) as u8,
+        );
+        if check_ipv4_allowed(embedded, policy).is_err() {
+            return Err(ProxyError::SsrfBlocked {
+                ip: v6.to_string(),
+                reason: "6to4 (2002::/16) embedding blocked IPv4 address",
+            });
+        }
+    }
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        if check_ipv4_allowed(embedded, policy).is_err() {
+            return Err(ProxyError::SsrfBlocked {
+                ip: v6.to_string(),
+                reason: "IPv4-compatible IPv6 embedding blocked IPv4 address",
+            });
+        }
+    }
     // Link-local fe80::/10
     if (segs[0] & 0xffc0) == 0xfe80 {
         return Err(ProxyError::SsrfBlocked {
@@ -190,6 +256,15 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.5",
+            "0.0.0.0",
+            "0.1.2.3",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0a00:0001::1",
         ];
         for raw in blocked {
             let ip = IpAddr::from_str(raw)?;

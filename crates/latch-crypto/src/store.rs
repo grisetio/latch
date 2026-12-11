@@ -4,6 +4,8 @@ use crate::kdf::{ARGON2_LIVE_MIN_ITERATIONS, ARGON2_LIVE_MIN_MEMORY_KIB};
 use crate::secret::{SecretBytes, SecretString};
 use crate::{CryptoError, random_bytes, xaes};
 use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -13,6 +15,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 const BACKUP_MAGIC: &[u8; 8] = b"LATCHBK1";
 const BACKUP_MODE_RAW_KEY: u8 = 1;
 const BACKUP_MODE_PASSPHRASE: u8 = 2;
+const KEY_CHECK_META_KEY: &str = "vault_key_check_v1";
+const KEY_CHECK_PLAINTEXT: &[u8] = b"latch-vault-key-check-v1";
+const KDF_SALT_META_KEY: &str = "vault_kdf_salt_v1";
+const KDF_PARAMS_META_KEY: &str = "vault_kdf_params_v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredItemMetadata {
@@ -98,7 +104,116 @@ impl VaultStore {
         Self::init(conn, master_key)
     }
 
-    fn init(conn: Connection, master_key: VaultMasterKey) -> Result<Self, CryptoError> {
+    /// Opens (or initializes) a vault store using a passphrase stretched via Argon2id
+    /// (`>= 32 MiB`, `>= 3 iterations`) with a persisted random 16-byte salt and verifies the
+    /// encrypted key-check record before returning.
+    pub fn open_with_passphrase(
+        path: &Path,
+        passphrase: &SecretString,
+    ) -> Result<Self, CryptoError> {
+        Self::open_with_passphrase_params(
+            path,
+            passphrase,
+            ARGON2_LIVE_MIN_MEMORY_KIB,
+            ARGON2_LIVE_MIN_ITERATIONS,
+            2,
+        )
+    }
+
+    /// Opens (or initializes) a vault store using Argon2id with explicit parameters (for tests).
+    pub fn open_with_passphrase_params(
+        path: &Path,
+        passphrase: &SecretString,
+        memory_kib: u32,
+        iterations: u32,
+        parallelism: u32,
+    ) -> Result<Self, CryptoError> {
+        if passphrase.as_str().is_empty() {
+            return Err(CryptoError::Kdf(
+                "vault passphrase must not be empty".to_owned(),
+            ));
+        }
+        let conn = Connection::open(path).map_err(|e| CryptoError::Store(e.to_string()))?;
+        Self::ensure_schema(&conn)?;
+
+        let existing_salt: Option<String> = conn
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key = ?1",
+                params![KDF_SALT_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CryptoError::Store(e.to_string()))?;
+        let existing_params: Option<String> = conn
+            .query_row(
+                "SELECT value FROM vault_meta WHERE key = ?1",
+                params![KDF_PARAMS_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CryptoError::Store(e.to_string()))?;
+
+        let (salt, eff_mem, eff_iter, eff_par, persist_kdf) = match (existing_salt, existing_params)
+        {
+            (Some(salt_b64), Some(params_str)) => {
+                let salt_vec = STANDARD
+                    .decode(salt_b64)
+                    .map_err(|_| CryptoError::InvalidBase64)?;
+                let salt: [u8; 16] = salt_vec.try_into().map_err(|_| {
+                    CryptoError::Store("corrupted vault KDF salt length".to_owned())
+                })?;
+                let parts: Vec<&str> = params_str.split(':').collect();
+                let (Some(m), Some(t), Some(p)) = (parts.first(), parts.get(1), parts.get(2))
+                else {
+                    return Err(CryptoError::Store("corrupted vault KDF params".to_owned()));
+                };
+                let m = m
+                    .parse::<u32>()
+                    .map_err(|_| CryptoError::Store("invalid KDF memory".to_owned()))?;
+                let t = t
+                    .parse::<u32>()
+                    .map_err(|_| CryptoError::Store("invalid KDF iterations".to_owned()))?;
+                let p = p
+                    .parse::<u32>()
+                    .map_err(|_| CryptoError::Store("invalid KDF parallelism".to_owned()))?;
+                (salt, m, t, p, false)
+            }
+            (None, None) => (
+                random_bytes::<16>()?,
+                memory_kib,
+                iterations,
+                parallelism,
+                true,
+            ),
+            _ => {
+                return Err(CryptoError::Store(
+                    "inconsistent vault KDF metadata".to_owned(),
+                ));
+            }
+        };
+
+        let mut derived = [0u8; 32];
+        let params = Params::new(eff_mem, eff_iter, eff_par, Some(32))
+            .map_err(|e| CryptoError::Kdf(e.to_string()))?;
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        argon2
+            .hash_password_into(passphrase.as_bytes(), &salt, &mut derived)
+            .map_err(|e| CryptoError::Kdf(e.to_string()))?;
+        let master_key = VaultMasterKey::from_bytes(derived);
+        derived.zeroize();
+
+        let store = Self::init(conn, master_key)?;
+        if persist_kdf {
+            store.set_sync_meta(KDF_SALT_META_KEY, &STANDARD.encode(salt))?;
+            store.set_sync_meta(
+                KDF_PARAMS_META_KEY,
+                &format!("{eff_mem}:{eff_iter}:{eff_par}"),
+            )?;
+        }
+        Ok(store)
+    }
+
+    fn ensure_schema(conn: &Connection) -> Result<(), CryptoError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -120,7 +235,67 @@ impl VaultStore {
              );",
         )
         .map_err(|e| CryptoError::Store(e.to_string()))?;
-        Ok(Self { conn, master_key })
+        Ok(())
+    }
+
+    fn init(conn: Connection, master_key: VaultMasterKey) -> Result<Self, CryptoError> {
+        Self::ensure_schema(&conn)?;
+        let store = Self { conn, master_key };
+        store.verify_or_init_key_check()?;
+        Ok(store)
+    }
+
+    /// Verifies the stored encrypted key-check sentinel (or creates one on a new vault).
+    pub fn verify_or_init_key_check(&self) -> Result<(), CryptoError> {
+        if let Some(pt) = self.get_sealed_meta(KEY_CHECK_META_KEY)? {
+            if pt.as_slice() != KEY_CHECK_PLAINTEXT {
+                return Err(CryptoError::AuthenticationFailed);
+            }
+            return Ok(());
+        }
+        // If items already exist without a key_check record, verify key can decrypt the first item.
+        if let Some(first_meta) = self.list_metadata()?.first() {
+            let _ = self.get_item(&first_meta.item_id)?;
+        }
+        self.set_sealed_meta(KEY_CHECK_META_KEY, KEY_CHECK_PLAINTEXT)?;
+        Ok(())
+    }
+
+    /// Encrypts arbitrary sensitive metadata (e.g., key-check sentinel or sync credentials)
+    /// under `self.master_key` using XAES-256-GCM with key-bound AAD.
+    pub fn set_sealed_meta(&self, key: &str, plaintext: &[u8]) -> Result<(), CryptoError> {
+        let nonce = random_bytes::<24>()?;
+        let aad = format!("latch-meta-v1\0{key}");
+        let ct = xaes::encrypt(
+            self.master_key.as_bytes(),
+            &nonce,
+            aad.as_bytes(),
+            plaintext,
+        )?;
+        let encoded = format!("{}:{}", STANDARD.encode(nonce), STANDARD.encode(ct));
+        self.set_sync_meta(key, &encoded)
+    }
+
+    /// Decrypts sensitive metadata previously written via `set_sealed_meta`.
+    pub fn get_sealed_meta(&self, key: &str) -> Result<Option<SecretBytes>, CryptoError> {
+        let Some(encoded) = self.get_sync_meta(key)? else {
+            return Ok(None);
+        };
+        let Some((nonce_b64, ct_b64)) = encoded.split_once(':') else {
+            return Err(CryptoError::AuthenticationFailed);
+        };
+        let nonce_vec = STANDARD
+            .decode(nonce_b64)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        let nonce: [u8; 24] = nonce_vec
+            .try_into()
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        let ct = STANDARD
+            .decode(ct_b64)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        let aad = format!("latch-meta-v1\0{key}");
+        let pt = xaes::decrypt(self.master_key.as_bytes(), &nonce, aad.as_bytes(), &ct)?;
+        Ok(Some(pt))
     }
 
     fn build_item_aad(meta: &StoredItemMetadata, collection_ids_json: &str) -> Vec<u8> {
@@ -597,6 +772,42 @@ mod tests {
         assert!(matches!(
             store.get_item("bw-item-1"),
             Err(CryptoError::AuthenticationFailed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn passphrase_unlock_uses_argon2id_salt_and_verifies_key_check() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("passphrase.sqlite");
+        let good = SecretString::from("correct-horse-battery-staple");
+        let bad = SecretString::from("wrong-passphrase");
+
+        // Initialize with passphrase (fast params for unit test speed; live API uses 32 MiB/3 iters)
+        {
+            let store = VaultStore::open_with_passphrase_params(&db_path, &good, 1024, 1, 1)?;
+            store.set_sealed_meta("test_secret", b"top-secret-value")?;
+        }
+
+        // Reopen with correct passphrase succeeds and decrypts sealed metadata
+        {
+            let store = VaultStore::open_with_passphrase_params(&db_path, &good, 1024, 1, 1)?;
+            let val = store
+                .get_sealed_meta("test_secret")?
+                .ok_or("missing sealed meta")?;
+            assert_eq!(val.as_slice(), b"top-secret-value");
+        }
+
+        // Wrong passphrase fails BEFORE returning a store
+        assert!(matches!(
+            VaultStore::open_with_passphrase_params(&db_path, &bad, 1024, 1, 1),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Empty passphrase is always rejected
+        assert!(matches!(
+            VaultStore::open_with_passphrase_params(&db_path, &SecretString::from(""), 1024, 1, 1),
+            Err(CryptoError::Kdf(_))
         ));
         Ok(())
     }

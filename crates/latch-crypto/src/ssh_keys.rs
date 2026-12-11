@@ -26,6 +26,7 @@ const PEM_HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
 const PEM_FOOTER: &str = "-----END OPENSSH PRIVATE KEY-----";
 
 pub const KEY_TYPE_SSH_RSA: &str = "ssh-rsa";
+pub const KEY_TYPE_SSH_ED25519: &str = "ssh-ed25519";
 pub const SIG_ALG_RSA_SHA2_256: &str = "rsa-sha2-256";
 pub const SIG_ALG_RSA_SHA2_512: &str = "rsa-sha2-512";
 pub const KEY_TYPE_MLDSA44_ED25519: &str = "ssh-mldsa44-ed25519";
@@ -186,6 +187,10 @@ pub enum SshPrivateKey {
         key: Box<RsaPrivateKey>,
         comment: String,
     },
+    Ed25519 {
+        key: Box<Ed25519SigningKey>,
+        comment: String,
+    },
     HybridMlDsa44Ed25519 {
         key: Box<HybridMlDsa44Ed25519PrivateKey>,
         comment: String,
@@ -200,6 +205,11 @@ impl fmt::Debug for SshPrivateKey {
                 .field("comment", comment)
                 .field("key", &"[REDACTED]")
                 .finish(),
+            Self::Ed25519 { comment, .. } => f
+                .debug_struct("SshPrivateKey::Ed25519")
+                .field("comment", comment)
+                .field("key", &"[REDACTED]")
+                .finish(),
             Self::HybridMlDsa44Ed25519 { comment, .. } => f
                 .debug_struct("SshPrivateKey::HybridMlDsa44Ed25519")
                 .field("comment", comment)
@@ -211,6 +221,7 @@ impl fmt::Debug for SshPrivateKey {
 
 pub enum SshPublicKey {
     Rsa(RsaPublicKey),
+    Ed25519(Ed25519VerifyingKey),
     HybridMlDsa44Ed25519(Box<HybridMlDsa44Ed25519PublicKey>),
 }
 
@@ -218,7 +229,40 @@ impl SshPublicKey {
     pub fn key_type(&self) -> &'static str {
         match self {
             Self::Rsa(_) => KEY_TYPE_SSH_RSA,
+            Self::Ed25519(_) => KEY_TYPE_SSH_ED25519,
             Self::HybridMlDsa44Ed25519(_) => KEY_TYPE_MLDSA44_ED25519,
+        }
+    }
+
+    pub fn from_ssh_wire_blob(blob: &[u8]) -> Result<Self, CryptoError> {
+        let mut cursor = WireReader::new(blob);
+        let key_type = cursor.read_str()?;
+        match key_type {
+            KEY_TYPE_SSH_RSA => {
+                let e = cursor.read_mpint()?;
+                let n = cursor.read_mpint()?;
+                cursor.expect_eof()?;
+                let pk = RsaPublicKey::new(n, e)
+                    .map_err(|err| CryptoError::Ssh(format!("invalid RSA public key: {err}")))?;
+                Ok(Self::Rsa(pk))
+            }
+            KEY_TYPE_SSH_ED25519 => {
+                let pk_bytes = cursor.read_bytes()?;
+                cursor.expect_eof()?;
+                let pk_arr: [u8; 32] = pk_bytes.try_into().map_err(|_| {
+                    CryptoError::Ssh("invalid ssh-ed25519 public key length".to_owned())
+                })?;
+                let vk = Ed25519VerifyingKey::from_bytes(&pk_arr).map_err(|err| {
+                    CryptoError::Ssh(format!("invalid Ed25519 public key: {err}"))
+                })?;
+                Ok(Self::Ed25519(vk))
+            }
+            KEY_TYPE_MLDSA44_ED25519 => Ok(Self::HybridMlDsa44Ed25519(Box::new(
+                HybridMlDsa44Ed25519PublicKey::from_ssh_pubkey_blob(blob)?,
+            ))),
+            other => Err(CryptoError::Ssh(format!(
+                "unsupported SSH public key type: {other}"
+            ))),
         }
     }
 
@@ -229,6 +273,12 @@ impl SshPublicKey {
                 write_ssh_str(&mut out, KEY_TYPE_SSH_RSA);
                 write_ssh_mpint(&mut out, pk.e());
                 write_ssh_mpint(&mut out, pk.n());
+                out
+            }
+            Self::Ed25519(vk) => {
+                let mut out = Vec::new();
+                write_ssh_str(&mut out, KEY_TYPE_SSH_ED25519);
+                write_ssh_bytes(&mut out, vk.as_bytes());
                 out
             }
             Self::HybridMlDsa44Ed25519(pk) => pk.to_ssh_pubkey_blob(),
@@ -262,6 +312,21 @@ impl SshPublicKey {
                     ))),
                 }
             }
+            Self::Ed25519(vk) => {
+                let mut reader = WireReader::new(sig_blob);
+                let alg = reader.read_str()?;
+                if alg != KEY_TYPE_SSH_ED25519 {
+                    return Err(CryptoError::Ssh(format!(
+                        "unexpected Ed25519 signature algorithm: {alg}"
+                    )));
+                }
+                let raw_sig = reader.read_bytes()?;
+                reader.expect_eof()?;
+                let sig = Ed25519Signature::from_slice(raw_sig)
+                    .map_err(|e| CryptoError::Ssh(format!("invalid Ed25519 signature: {e}")))?;
+                vk.verify(message, &sig)
+                    .map_err(|_| CryptoError::Ssh("ssh-ed25519 verification failed".to_owned()))
+            }
             Self::HybridMlDsa44Ed25519(pk) => pk.verify_ssh_blob(message, sig_blob),
         }
     }
@@ -273,6 +338,16 @@ impl SshPrivateKey {
         let key =
             RsaPrivateKey::new(&mut rng, 2048).map_err(|e| CryptoError::Rsa(e.to_string()))?;
         Ok(Self::Rsa {
+            key: Box::new(key),
+            comment: comment.into(),
+        })
+    }
+
+    pub fn generate_ed25519(comment: impl Into<String>) -> Result<Self, CryptoError> {
+        let mut seed = random_bytes::<32>()?;
+        let key = Ed25519SigningKey::from_bytes(&seed);
+        seed.zeroize();
+        Ok(Self::Ed25519 {
             key: Box::new(key),
             comment: comment.into(),
         })
@@ -291,6 +366,7 @@ impl SshPrivateKey {
     pub fn public_key(&self) -> SshPublicKey {
         match self {
             Self::Rsa { key, .. } => SshPublicKey::Rsa(RsaPublicKey::from(key.as_ref())),
+            Self::Ed25519 { key, .. } => SshPublicKey::Ed25519(key.verifying_key()),
             Self::HybridMlDsa44Ed25519 { key, .. } => {
                 SshPublicKey::HybridMlDsa44Ed25519(Box::new(key.public_key()))
             }
@@ -299,7 +375,9 @@ impl SshPrivateKey {
 
     pub fn comment(&self) -> &str {
         match self {
-            Self::Rsa { comment, .. } | Self::HybridMlDsa44Ed25519 { comment, .. } => comment,
+            Self::Rsa { comment, .. }
+            | Self::Ed25519 { comment, .. }
+            | Self::HybridMlDsa44Ed25519 { comment, .. } => comment,
         }
     }
 
@@ -319,6 +397,13 @@ impl SshPrivateKey {
                 let mut out = Vec::new();
                 write_ssh_str(&mut out, rsa_hash.ssh_alg_name());
                 write_ssh_bytes(&mut out, &sig_bytes);
+                Ok(out)
+            }
+            Self::Ed25519 { key, .. } => {
+                let sig = key.sign(message);
+                let mut out = Vec::new();
+                write_ssh_str(&mut out, KEY_TYPE_SSH_ED25519);
+                write_ssh_bytes(&mut out, &sig.to_bytes());
                 Ok(out)
             }
             Self::HybridMlDsa44Ed25519 { key, .. } => key.sign_ssh_blob(message),
@@ -351,6 +436,16 @@ impl SshPrivateKey {
                 write_ssh_mpint(&mut priv_section, p);
                 write_ssh_mpint(&mut priv_section, q);
                 write_ssh_str(&mut priv_section, comment);
+            }
+            Self::Ed25519 { key, comment } => {
+                let mut ed_sk_combined = [0u8; 64];
+                ed_sk_combined[..32].copy_from_slice(&key.to_bytes());
+                ed_sk_combined[32..64].copy_from_slice(key.verifying_key().as_bytes());
+                write_ssh_str(&mut priv_section, KEY_TYPE_SSH_ED25519);
+                write_ssh_bytes(&mut priv_section, key.verifying_key().as_bytes());
+                write_ssh_bytes(&mut priv_section, &ed_sk_combined);
+                write_ssh_str(&mut priv_section, comment);
+                ed_sk_combined.zeroize();
             }
             Self::HybridMlDsa44Ed25519 { key, comment } => {
                 let mut ed_sk_combined = [0u8; 64];
@@ -491,6 +586,31 @@ impl SshPrivateKey {
                     .map_err(|err| CryptoError::Rsa(err.to_string()))?;
                 Self::Rsa {
                     key: Box::new(key),
+                    comment,
+                }
+            }
+            KEY_TYPE_SSH_ED25519 => {
+                let ed_pk_bytes = p.read_bytes()?;
+                let ed_sk_bytes = p.read_bytes()?;
+                let comment = p.read_str()?.to_owned();
+                if ed_sk_bytes.len() != 64 || ed_pk_bytes.len() != 32 {
+                    return Err(CryptoError::Ssh(
+                        "invalid Ed25519 key material length".to_owned(),
+                    ));
+                }
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&ed_sk_bytes[..32]);
+                let ed25519_sk = Ed25519SigningKey::from_bytes(&seed);
+                seed.zeroize();
+                if ed25519_sk.verifying_key().as_bytes() != ed_pk_bytes
+                    || ed25519_sk.verifying_key().as_bytes() != &ed_sk_bytes[32..64]
+                {
+                    return Err(CryptoError::Ssh(
+                        "Ed25519 public/private key mismatch".to_owned(),
+                    ));
+                }
+                Self::Ed25519 {
+                    key: Box::new(ed25519_sk),
                     comment,
                 }
             }

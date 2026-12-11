@@ -15,6 +15,7 @@ path = "src/main.rs"
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+hex.workspace = true
 latch-bitwarden.workspace = true
 latch-crypto.workspace = true
 latch-platform.workspace = true

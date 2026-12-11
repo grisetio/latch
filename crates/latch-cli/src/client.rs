@@ -25,6 +25,8 @@ pub enum ClientError {
     Protocol(#[from] latch_protocol::ProtocolError),
     #[error("daemon closed connection without replying")]
     EmptyReply,
+    #[error("refusing to connect to untrusted socket `{path}`: {detail}")]
+    UntrustedSocket { path: String, detail: String },
 }
 
 pub fn default_runtime_dir() -> PathBuf {
@@ -45,7 +47,22 @@ pub fn default_runtime_dir() -> PathBuf {
             return PathBuf::from(home).join(".cache/latch");
         }
     }
-    PathBuf::from("/tmp/latch")
+    // S19: Per-UID fallback directory instead of shared `/tmp/latch`.
+    PathBuf::from(format!("/tmp/latch-{}", latch_platform::current_uid()))
+}
+
+fn verify_socket_safety(socket_path: &Path, require_self_owner: bool) -> Result<(), ClientError> {
+    let in_tmp = socket_path.starts_with("/tmp") || socket_path.starts_with("/private/tmp");
+    if require_self_owner || in_tmp {
+        let uid = latch_platform::current_uid();
+        latch_platform::verify_socket_owner(socket_path, uid).map_err(|e| {
+            ClientError::UntrustedSocket {
+                path: socket_path.display().to_string(),
+                detail: e.to_string(),
+            }
+        })?;
+    }
+    Ok(())
 }
 
 pub fn send_agent_request(
@@ -53,6 +70,7 @@ pub fn send_agent_request(
     session_id: &str,
     request: AgentRequest,
 ) -> Result<AgentResponse, ClientError> {
+    verify_socket_safety(socket_path, false)?;
     let env = AgentEnvelope {
         v: PROTOCOL_VERSION,
         id: "cli-1".to_owned(),
@@ -66,6 +84,7 @@ pub fn send_admin_request(
     socket_path: &Path,
     request: AdminRequest,
 ) -> Result<AdminResponse, ClientError> {
+    verify_socket_safety(socket_path, true)?;
     let env = AdminEnvelope {
         v: PROTOCOL_VERSION,
         id: "adm-1".to_owned(),

@@ -7,8 +7,10 @@ pub mod matcher;
 
 pub use audit::{AuditEvent, AuditLedger, AuditRecord, AuditVerifyError, AuditVerifySummary};
 pub use cap_table::{
-    ApprovalPromptCheck, CapTable, CatalogRule, FakeMonotonicClock, LeaseGrant, LeaseRequest,
-    LeaseToken, MonotonicClock, PolicyPromotionSuggestion, SystemMonotonicClock,
+    ApprovalPromptCheck, AuthorizedLease, BrowserFillBinding, CapTable, CatalogRule,
+    FakeMonotonicClock, LeaseGrant, LeaseRequest, LeaseToken, MonotonicClock,
+    PolicyPromotionSuggestion, SystemMonotonicClock, are_methods_attenuation, is_scope_attenuation,
+    target_matches_scope,
 };
 pub use error::PolicyError;
 pub use matcher::{

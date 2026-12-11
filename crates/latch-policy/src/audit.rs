@@ -123,7 +123,15 @@ impl AuditLedger {
         let anchor_path = anchor_path.into();
 
         if log_path.exists() || anchor_path.exists() {
-            let summary = Self::verify_chain(&log_path, &anchor_path)?;
+            let summary = match Self::verify_chain_with_recovery(&log_path, &anchor_path, true) {
+                Ok((summary, needs_anchor_rewrite)) => {
+                    if needs_anchor_rewrite {
+                        write_anchor(&anchor_path, summary.entries_verified, &summary.head_hash)?;
+                    }
+                    summary
+                }
+                Err(e) => return Err(e),
+            };
             Ok(Self {
                 log_path,
                 anchor_path,
@@ -191,6 +199,15 @@ impl AuditLedger {
         log_path: &Path,
         anchor_path: &Path,
     ) -> Result<AuditVerifySummary, AuditVerifyError> {
+        let (summary, _) = Self::verify_chain_with_recovery(log_path, anchor_path, false)?;
+        Ok(summary)
+    }
+
+    fn verify_chain_with_recovery(
+        log_path: &Path,
+        anchor_path: &Path,
+        allow_single_entry_ahead: bool,
+    ) -> Result<(AuditVerifySummary, bool), AuditVerifyError> {
         let anchor_raw = std::fs::read_to_string(anchor_path)?;
         let (expected_seq, expected_hash) = parse_anchor(&anchor_raw)?;
 
@@ -199,6 +216,11 @@ impl AuditLedger {
 
         let mut prev_hash = GENESIS_HASH.to_owned();
         let mut seq = 0u64;
+        let mut hash_at_expected_seq: Option<String> = if expected_seq == 0 {
+            Some(GENESIS_HASH.to_owned())
+        } else {
+            None
+        };
 
         for (idx, line_res) in reader.lines().enumerate() {
             let line_num = idx + 1;
@@ -239,20 +261,41 @@ impl AuditLedger {
 
             seq = record.event.seq;
             prev_hash = record.entry_hash;
+            if seq == expected_seq {
+                hash_at_expected_seq = Some(prev_hash.clone());
+            }
         }
 
-        if seq != expected_seq || prev_hash != expected_hash {
-            return Err(AuditVerifyError::AnchorMismatch {
-                expected_seq,
-                expected_hash,
-                actual_seq: seq,
-                actual_hash: prev_hash,
-            });
+        if seq == expected_seq && prev_hash == expected_hash {
+            return Ok((
+                AuditVerifySummary {
+                    entries_verified: seq,
+                    head_hash: prev_hash,
+                },
+                false,
+            ));
         }
 
-        Ok(AuditVerifySummary {
-            entries_verified: seq,
-            head_hash: prev_hash,
+        // S22 crash recovery: if the daemon crashed after appending one valid chained entry
+        // and before updating the anchor file, recover cleanly when opened by the daemon.
+        if allow_single_entry_ahead
+            && seq == expected_seq.saturating_add(1)
+            && hash_at_expected_seq.as_deref() == Some(expected_hash.as_str())
+        {
+            return Ok((
+                AuditVerifySummary {
+                    entries_verified: seq,
+                    head_hash: prev_hash,
+                },
+                true,
+            ));
+        }
+
+        Err(AuditVerifyError::AnchorMismatch {
+            expected_seq,
+            expected_hash,
+            actual_seq: seq,
+            actual_hash: prev_hash,
         })
     }
 }
@@ -341,6 +384,41 @@ mod tests {
         std::fs::write(&log_path, original)?;
         let reopened = AuditLedger::open(&log_path, &anchor_path)?;
         assert_eq!(reopened.last_seq(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn open_recovers_single_entry_ahead_crash_and_rewrites_anchor() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("audit.jsonl");
+        let anchor_path = dir.path().join("audit.head");
+
+        let mut ledger = AuditLedger::open(&log_path, &anchor_path)?;
+        let r1 = ledger.append(sample_event("cf.dns.write", DecisionCode::Ok))?;
+        let r2 = ledger.append(sample_event("gh.repo.read", DecisionCode::Ok))?;
+
+        // Simulate crash between JSONL append of r2 and anchor rewrite (anchor still at r1)
+        std::fs::write(&anchor_path, format!("1:{}\n", r1.entry_hash))?;
+
+        // Strict verify_chain notices mismatch, while open() recovers cleanly and rewrites anchor!
+        assert!(AuditLedger::verify_chain(&log_path, &anchor_path).is_err());
+        let recovered = AuditLedger::open(&log_path, &anchor_path)?;
+        assert_eq!(recovered.last_seq(), 2);
+        assert_eq!(recovered.head_hash(), r2.entry_hash);
+
+        // After recovery, strict verify_chain passes!
+        let summary = AuditLedger::verify_chain(&log_path, &anchor_path)?;
+        assert_eq!(summary.entries_verified, 2);
+        assert_eq!(summary.head_hash, r2.entry_hash);
+
+        // Two entries ahead (not a single-entry crash) must still be rejected!
+        let mut ledger2 = AuditLedger::open(&log_path, &anchor_path)?;
+        let _r3 = ledger2.append(sample_event("cf.dns.write", DecisionCode::Ok))?;
+        std::fs::write(&anchor_path, format!("1:{}\n", r1.entry_hash))?;
+        assert!(matches!(
+            AuditLedger::open(&log_path, &anchor_path),
+            Err(AuditVerifyError::AnchorMismatch { .. })
+        ));
         Ok(())
     }
 }

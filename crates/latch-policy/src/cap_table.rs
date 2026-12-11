@@ -2,7 +2,8 @@
 //! monotonic TTLs, cascading revocation, anti-fatigue cooldowns, and live-activating pending rules.
 
 use crate::error::PolicyError;
-use latch_protocol::{ApprovalTier, CapId, CapVerb, CatalogEntry, LeaseSummary, PendingState};
+use crate::matcher::path_glob_matches;
+use latch_protocol::{ApprovalTier, CapId, CapVerb, CatalogEntry, LeaseSummary, PendingState, b64};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq as _;
+use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Silent cooldown duration after a user denies an approval request.
@@ -101,6 +103,16 @@ impl LeaseToken {
         &self.0
     }
 
+    pub fn to_b64url(&self) -> String {
+        b64::encode(&self.0)
+    }
+
+    pub fn from_b64url(raw: &str) -> Option<Self> {
+        let bytes = b64::decode(raw)?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        Some(Self(arr))
+    }
+
     fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.0).into()
     }
@@ -149,16 +161,33 @@ impl CatalogRule {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserFillBinding {
+    pub origin: String,
+    pub item_id: String,
+    pub nonce: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct LeaseRequest {
     pub cap_id: CapId,
     pub verb: CapVerb,
+    pub caller_uid: u32,
     pub thread_id: String,
     pub session_id: String,
     pub target_scope: Option<String>,
+    pub methods: Vec<String>,
+    pub fill_binding: Option<BrowserFillBinding>,
     pub ttl_secs: u64,
     pub max_uses: Option<u32>,
     pub approved_by_key_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthorizedLease {
+    pub summary: LeaseSummary,
+    pub caller_uid: u32,
+    pub session_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -190,9 +219,12 @@ struct LeaseRow {
     token_hash: [u8; 32],
     cap_id: CapId,
     verb: CapVerb,
+    caller_uid: u32,
     thread_id: String,
     session_id: String,
     target_scope: Option<String>,
+    methods: Vec<String>,
+    fill_binding: Option<BrowserFillBinding>,
     expires_at_nanos: u64,
     remaining_uses: Option<u32>,
     approved_by_key_id: Option<String>,
@@ -204,7 +236,7 @@ pub struct CapTable<C: MonotonicClock = SystemMonotonicClock> {
     rules: BTreeMap<CapId, CatalogRule>,
     leases: Vec<LeaseRow>,
     next_lease_seq: u64,
-    denial_cooldowns_nanos: HashMap<(String, CapId), u64>,
+    denial_cooldowns_nanos: HashMap<(u32, CapId), u64>,
     approval_counts: HashMap<(String, CapId), u32>,
 }
 
@@ -285,22 +317,23 @@ impl<C: MonotonicClock> CapTable<C> {
         Ok(rule)
     }
 
-    /// Records a denial for `(session_id, cap_id)` and starts a 60-second monotonic cooldown.
-    pub fn record_denial(&mut self, session_id: &str, cap_id: &CapId) {
+    /// Records a denial for `(caller_uid, cap_id)` and starts a 60-second monotonic cooldown.
+    /// Keyed by OS-verified `caller_uid` so an agent cannot bypass cooldown by rotating `session_id`.
+    pub fn record_denial(&mut self, caller_uid: u32, cap_id: &CapId) {
         let until = self
             .clock
             .now_nanos()
             .saturating_add(Duration::from_secs(DENIAL_COOLDOWN_SECS).as_nanos() as u64);
         self.denial_cooldowns_nanos
-            .insert((session_id.to_owned(), cap_id.clone()), until);
+            .insert((caller_uid, cap_id.clone()), until);
     }
 
     /// Checks anti-fatigue cooldown state before prompting the human approver.
-    pub fn check_approval_prompt(&self, session_id: &str, cap_id: &CapId) -> ApprovalPromptCheck {
+    pub fn check_approval_prompt(&self, caller_uid: u32, cap_id: &CapId) -> ApprovalPromptCheck {
         let now = self.clock.now_nanos();
         if let Some(&until) = self
             .denial_cooldowns_nanos
-            .get(&(session_id.to_owned(), cap_id.clone()))
+            .get(&(caller_uid, cap_id.clone()))
             && now < until
         {
             let rem_nanos = until.saturating_sub(now);
@@ -312,11 +345,35 @@ impl<C: MonotonicClock> CapTable<C> {
 
     /// Mints a root capability lease after rule & approval validation.
     pub fn mint_lease(&mut self, req: LeaseRequest) -> Result<LeaseGrant, PolicyError> {
-        let rule = self.check_rule(&req.cap_id, req.verb)?;
+        let rule = self.check_rule(&req.cap_id, req.verb)?.clone();
         if rule.approval_tier == ApprovalTier::SignedApproval && req.approved_by_key_id.is_none() {
             return Err(PolicyError::NeedsApproval(req.cap_id));
         }
-        let default_target = rule.target.clone();
+
+        // Enforce that requested scope and methods never widen the declarative catalog rule.
+        let effective_target = match (&rule.target, req.target_scope) {
+            (Some(rule_target), Some(req_target)) => {
+                if !is_scope_attenuation(rule_target, &req_target) {
+                    return Err(PolicyError::InvalidAttenuation(
+                        "requested target scope widens declarative rule target".to_owned(),
+                    ));
+                }
+                Some(req_target)
+            }
+            (Some(rule_target), None) => Some(rule_target.clone()),
+            (None, req_target) => req_target,
+        };
+
+        let effective_methods = if req.methods.is_empty() {
+            rule.methods.clone()
+        } else {
+            if !rule.methods.is_empty() && !are_methods_attenuation(&rule.methods, &req.methods) {
+                return Err(PolicyError::InvalidAttenuation(
+                    "requested HTTP methods widen declarative rule methods".to_owned(),
+                ));
+            }
+            req.methods
+        };
 
         let token = LeaseToken::generate()?;
         let token_hash = token.digest();
@@ -356,9 +413,12 @@ impl<C: MonotonicClock> CapTable<C> {
             token_hash,
             cap_id: req.cap_id.clone(),
             verb: req.verb,
+            caller_uid: req.caller_uid,
             thread_id: req.thread_id.clone(),
             session_id: req.session_id,
-            target_scope: req.target_scope.or(default_target),
+            target_scope: effective_target,
+            methods: effective_methods,
+            fill_binding: req.fill_binding,
             expires_at_nanos,
             remaining_uses: req.max_uses,
             approved_by_key_id: req.approved_by_key_id.clone(),
@@ -441,6 +501,9 @@ impl<C: MonotonicClock> CapTable<C> {
         let parent_lease_id = parent.lease_id.clone();
         let cap_id = parent.cap_id.clone();
         let verb = parent.verb;
+        let caller_uid = parent.caller_uid;
+        let methods = parent.methods.clone();
+        let fill_binding = parent.fill_binding.clone();
         let thread_id = child_thread_id.unwrap_or_else(|| parent.thread_id.clone());
         let session_id = parent.session_id.clone();
         let approved_by_key_id = parent.approved_by_key_id.clone();
@@ -456,9 +519,12 @@ impl<C: MonotonicClock> CapTable<C> {
             token_hash,
             cap_id,
             verb,
+            caller_uid,
             thread_id,
             session_id,
             target_scope,
+            methods,
+            fill_binding,
             expires_at_nanos: now.saturating_add(requested_ttl_nanos),
             remaining_uses: effective_uses,
             approved_by_key_id,
@@ -475,23 +541,33 @@ impl<C: MonotonicClock> CapTable<C> {
         })
     }
 
-    /// Looks up a token in constant time, verifies rule state, exact non-implying verb,
-    /// revocation, monotonic expiry, and decrements remaining uses.
+    /// Looks up a token in constant time, verifies rule state, exact capability, exact non-implying
+    /// verb, approved HTTP method, approved target scope, revocation, monotonic expiry, and
+    /// decrements remaining uses.
     pub fn authorize_use(
         &mut self,
         token: &LeaseToken,
+        expected_cap_id: &CapId,
         required_verb: CapVerb,
-    ) -> Result<LeaseSummary, PolicyError> {
+        method: Option<&str>,
+        target_url: Option<&str>,
+    ) -> Result<AuthorizedLease, PolicyError> {
         let now = self.clock.now_nanos();
         let idx = self.find_lease_index_ct(token)?;
 
-        let cap_id = self
+        let row_cap_id = self
             .leases
             .get(idx)
             .map(|r| r.cap_id.clone())
             .ok_or(PolicyError::InvalidToken)?;
+        if row_cap_id != *expected_cap_id {
+            return Err(PolicyError::CapabilityMismatch {
+                granted: row_cap_id,
+                requested: expected_cap_id.clone(),
+            });
+        }
         // Re-check live catalog rule (handles pending or denied transitions).
-        self.check_rule(&cap_id, required_verb)?;
+        self.check_rule(&row_cap_id, required_verb)?;
 
         let row = self.leases.get_mut(idx).ok_or(PolicyError::InvalidToken)?;
         if row.revoked {
@@ -506,35 +582,167 @@ impl<C: MonotonicClock> CapTable<C> {
                 requested: required_verb,
             });
         }
+        enforce_lease_scope_and_method(row, method, target_url)?;
+
         if let Some(uses) = row.remaining_uses.as_mut() {
             if *uses == 0 {
                 return Err(PolicyError::UsesExhausted(row.lease_id.clone()));
             }
             *uses -= 1;
         }
-        Ok(Self::row_summary(row, now))
+        Ok(AuthorizedLease {
+            summary: Self::row_summary(row, now),
+            caller_uid: row.caller_uid,
+            session_id: row.session_id.clone(),
+        })
     }
 
-    /// Authorizes one use of `(session_id, cap_id, required_verb)` using an active lease
-    /// in the session (or returns `NeedsApproval`/`LeaseRevoked`/`LeaseExpired`/`UsesExhausted`).
+    /// Authorizes one use of `(session_id, cap_id, required_verb)` using an active lease bound
+    /// strictly to `session_id` (empty `session_id` is ALWAYS rejected — no wildcard matching!).
     pub fn authorize_session_capability(
         &mut self,
         session_id: &str,
         cap_id: &CapId,
         required_verb: CapVerb,
-    ) -> Result<LeaseSummary, PolicyError> {
+        method: Option<&str>,
+        target_url: Option<&str>,
+    ) -> Result<AuthorizedLease, PolicyError> {
+        if session_id.is_empty() {
+            return Err(PolicyError::NeedsApproval(cap_id.clone()));
+        }
         let now = self.clock.now_nanos();
         self.check_rule(cap_id, required_verb)?;
 
         let mut saw_revoked: Option<String> = None;
         let mut saw_expired: Option<String> = None;
         let mut saw_exhausted: Option<String> = None;
+        let mut saw_scope_err: Option<PolicyError> = None;
 
         for row in self.leases.iter_mut().rev() {
             if row.cap_id != *cap_id || row.verb != required_verb {
                 continue;
             }
-            if !session_id.is_empty() && row.session_id != session_id && row.thread_id != session_id
+            if row.session_id != session_id && row.thread_id != session_id {
+                continue;
+            }
+            if row.revoked {
+                saw_revoked = Some(row.lease_id.clone());
+                continue;
+            }
+            if now >= row.expires_at_nanos {
+                saw_expired = Some(row.lease_id.clone());
+                continue;
+            }
+            if let Err(scope_err) = enforce_lease_scope_and_method(row, method, target_url) {
+                saw_scope_err = Some(scope_err);
+                continue;
+            }
+            if let Some(uses) = row.remaining_uses.as_mut() {
+                if *uses == 0 {
+                    saw_exhausted = Some(row.lease_id.clone());
+                    continue;
+                }
+                *uses -= 1;
+            }
+            return Ok(AuthorizedLease {
+                summary: Self::row_summary(row, now),
+                caller_uid: row.caller_uid,
+                session_id: row.session_id.clone(),
+            });
+        }
+
+        if let Some(err) = saw_scope_err {
+            return Err(err);
+        }
+        if let Some(id) = saw_exhausted {
+            return Err(PolicyError::UsesExhausted(id));
+        }
+        if let Some(id) = saw_expired {
+            return Err(PolicyError::LeaseExpired(id));
+        }
+        if let Some(id) = saw_revoked {
+            return Err(PolicyError::LeaseRevoked(id));
+        }
+        Err(PolicyError::NeedsApproval(cap_id.clone()))
+    }
+
+    /// Authorizes one `BrowserFill` use bound to the exact `(origin, item_id, nonce)` tuple!
+    pub fn authorize_browser_fill(
+        &mut self,
+        session_id: &str,
+        cap_id: &CapId,
+        binding: &BrowserFillBinding,
+    ) -> Result<AuthorizedLease, PolicyError> {
+        if session_id.is_empty() {
+            return Err(PolicyError::NeedsApproval(cap_id.clone()));
+        }
+        let now = self.clock.now_nanos();
+        self.check_rule(cap_id, CapVerb::BrowserFill)?;
+
+        let mut saw_revoked: Option<String> = None;
+        let mut saw_expired: Option<String> = None;
+        let mut saw_exhausted: Option<String> = None;
+
+        for row in self.leases.iter_mut().rev() {
+            if row.cap_id != *cap_id || row.verb != CapVerb::BrowserFill {
+                continue;
+            }
+            if row.session_id != session_id && row.thread_id != session_id {
+                continue;
+            }
+            if row.fill_binding.as_ref() != Some(binding) {
+                continue;
+            }
+            if row.revoked {
+                saw_revoked = Some(row.lease_id.clone());
+                continue;
+            }
+            if now >= row.expires_at_nanos {
+                saw_expired = Some(row.lease_id.clone());
+                continue;
+            }
+            if let Some(uses) = row.remaining_uses.as_mut() {
+                if *uses == 0 {
+                    saw_exhausted = Some(row.lease_id.clone());
+                    continue;
+                }
+                *uses -= 1;
+            }
+            return Ok(AuthorizedLease {
+                summary: Self::row_summary(row, now),
+                caller_uid: row.caller_uid,
+                session_id: row.session_id.clone(),
+            });
+        }
+
+        if let Some(id) = saw_exhausted {
+            return Err(PolicyError::UsesExhausted(id));
+        }
+        if let Some(id) = saw_expired {
+            return Err(PolicyError::LeaseExpired(id));
+        }
+        if let Some(id) = saw_revoked {
+            return Err(PolicyError::LeaseRevoked(id));
+        }
+        Err(PolicyError::NeedsApproval(cap_id.clone()))
+    }
+
+    /// Explicit SSH-only capability lookup (OpenSSH `ssh-agent` protocol carries no `session_id`
+    /// header, so SSH leases are scoped to `CapVerb::SshSign` and OS-verified `caller_uid`).
+    pub fn authorize_ssh_capability(
+        &mut self,
+        caller_uid: u32,
+        cap_id: &CapId,
+    ) -> Result<AuthorizedLease, PolicyError> {
+        let now = self.clock.now_nanos();
+        self.check_rule(cap_id, CapVerb::SshSign)?;
+
+        let mut saw_revoked: Option<String> = None;
+        let mut saw_expired: Option<String> = None;
+        let mut saw_exhausted: Option<String> = None;
+
+        for row in self.leases.iter_mut().rev() {
+            if row.cap_id != *cap_id || row.verb != CapVerb::SshSign || row.caller_uid != caller_uid
             {
                 continue;
             }
@@ -553,7 +761,11 @@ impl<C: MonotonicClock> CapTable<C> {
                 }
                 *uses -= 1;
             }
-            return Ok(Self::row_summary(row, now));
+            return Ok(AuthorizedLease {
+                summary: Self::row_summary(row, now),
+                caller_uid: row.caller_uid,
+                session_id: row.session_id.clone(),
+            });
         }
 
         if let Some(id) = saw_exhausted {
@@ -658,10 +870,122 @@ impl<C: MonotonicClock> CapTable<C> {
     }
 }
 
+fn enforce_lease_scope_and_method(
+    row: &LeaseRow,
+    method: Option<&str>,
+    target_url: Option<&str>,
+) -> Result<(), PolicyError> {
+    if let Some(m) = method
+        && !row.methods.is_empty()
+        && !row
+            .methods
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(m))
+    {
+        return Err(PolicyError::MethodNotAllowed(m.to_owned()));
+    }
+    if let (Some(scope), Some(url)) = (&row.target_scope, target_url)
+        && !target_matches_scope(scope, url)
+    {
+        return Err(PolicyError::ScopeMismatch {
+            expected: scope.clone(),
+            actual: url.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Checks that every method in `child_methods` is allowed by `parent_methods` (case-insensitive).
+pub fn are_methods_attenuation(parent_methods: &[String], child_methods: &[String]) -> bool {
+    if child_methods.is_empty() {
+        return false;
+    }
+    child_methods
+        .iter()
+        .all(|cm| !cm.is_empty() && parent_methods.iter().any(|pm| pm.eq_ignore_ascii_case(cm)))
+}
+
+/// Checks whether a concrete `target_url` falls within an approved `scope` pattern.
+pub fn target_matches_scope(scope: &str, target_url: &str) -> bool {
+    if scope == target_url {
+        return true;
+    }
+    if target_url.contains("..") {
+        return false;
+    }
+    if let (Ok(scope_u), Ok(target_u)) = (Url::parse(scope), Url::parse(target_url)) {
+        let same_origin = scope_u.scheme().eq_ignore_ascii_case(target_u.scheme())
+            && scope_u
+                .host_str()
+                .zip(target_u.host_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && scope_u.port_or_known_default() == target_u.port_or_known_default();
+        if !same_origin {
+            return false;
+        }
+        let scope_has_explicit_path = scope
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/'))
+            .is_some();
+        if !scope_has_explicit_path {
+            return true;
+        }
+        return path_glob_matches(scope_u.path(), target_u.path());
+    }
+    // Bare hostname scope (no scheme, no slash)
+    if !scope.contains("://")
+        && !scope.contains('/')
+        && let Ok(target_u) = Url::parse(target_url)
+    {
+        return target_u
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(scope));
+    }
+    is_scope_attenuation(scope, target_url)
+}
+
 /// Checks that `child_scope` is equal to or a strict narrowing of `parent_scope`.
-fn is_scope_attenuation(parent_scope: &str, child_scope: &str) -> bool {
+pub fn is_scope_attenuation(parent_scope: &str, child_scope: &str) -> bool {
     if parent_scope == child_scope {
         return true;
+    }
+    if child_scope.contains("..") {
+        return false;
+    }
+    if !parent_scope.contains("**") && child_scope.contains("**") {
+        return false;
+    }
+    if let (Ok(p_u), Ok(c_u)) = (Url::parse(parent_scope), Url::parse(child_scope)) {
+        let same_origin = p_u.scheme().eq_ignore_ascii_case(c_u.scheme())
+            && p_u
+                .host_str()
+                .zip(c_u.host_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && p_u.port_or_known_default() == c_u.port_or_known_default();
+        if !same_origin {
+            return false;
+        }
+        let parent_has_path = parent_scope
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/'))
+            .is_some();
+        if !parent_has_path {
+            return true;
+        }
+        if let Some(prefix) = p_u.path().strip_suffix('*')
+            && c_u.path().starts_with(prefix)
+        {
+            return true;
+        }
+        return path_glob_matches(p_u.path(), c_u.path());
+    }
+    if !parent_scope.contains("://") && !parent_scope.contains('/') {
+        if let Ok(c_u) = Url::parse(child_scope) {
+            return c_u
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(parent_scope));
+        }
+        return parent_scope.eq_ignore_ascii_case(child_scope);
     }
     if let Some(prefix) = parent_scope.strip_suffix('*') {
         return child_scope.starts_with(prefix) && !child_scope.contains("..");
@@ -705,13 +1029,17 @@ mod tests {
             ApprovalTier::SignedApproval,
         )?);
 
+        let cap_id = CapId::new("cf.dns.write")?;
         // Missing approval must fail with NeedsApproval
         let no_approval = table.mint_lease(LeaseRequest {
-            cap_id: CapId::new("cf.dns.write")?,
+            cap_id: cap_id.clone(),
             verb: CapVerb::HttpProxy,
+            caller_uid: 502,
             thread_id: "t-1".to_owned(),
             session_id: "s-1".to_owned(),
             target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
             ttl_secs: 60,
             max_uses: Some(2),
             approved_by_key_id: None,
@@ -719,40 +1047,99 @@ mod tests {
         assert!(matches!(no_approval, Err(PolicyError::NeedsApproval(_))));
 
         let grant = table.mint_lease(LeaseRequest {
-            cap_id: CapId::new("cf.dns.write")?,
+            cap_id: cap_id.clone(),
             verb: CapVerb::HttpProxy,
+            caller_uid: 502,
             thread_id: "t-1".to_owned(),
             session_id: "s-1".to_owned(),
             target_scope: None,
+            methods: vec!["GET".to_owned()],
+            fill_binding: None,
             ttl_secs: 60,
             max_uses: Some(2),
             approved_by_key_id: Some("doBaY6aYDBgHVCShPzJ3LQ".to_owned()),
         })?;
         assert!(!format!("{:?}", grant.token).contains("0x"));
+        assert_eq!(
+            LeaseToken::from_b64url(&grant.token.to_b64url()),
+            Some(grant.token.clone())
+        );
+
+        // S3 regression: GET-only approved lease MUST be rejected on POST!
+        assert!(matches!(
+            table.authorize_use(
+                &grant.token,
+                &cap_id,
+                CapVerb::HttpProxy,
+                Some("POST"),
+                Some("https://api.cloudflare.com/client/v4/zones/z1"),
+            ),
+            Err(PolicyError::MethodNotAllowed(_))
+        ));
+
+        // S3 regression: target outside approved scope MUST be rejected!
+        assert!(matches!(
+            table.authorize_use(
+                &grant.token,
+                &cap_id,
+                CapVerb::HttpProxy,
+                Some("GET"),
+                Some("https://api.cloudflare.com/client/v4/user/tokens"),
+            ),
+            Err(PolicyError::ScopeMismatch { .. })
+        ));
+
+        // S1 regression: empty session_id wildcard MUST be rejected!
+        assert!(matches!(
+            table.authorize_session_capability("", &cap_id, CapVerb::HttpProxy, None, None),
+            Err(PolicyError::NeedsApproval(_))
+        ));
 
         // Non-implying verb check: HttpProxy does NOT grant Reveal
         assert!(matches!(
-            table.authorize_use(&grant.token, CapVerb::Reveal),
+            table.authorize_use(&grant.token, &cap_id, CapVerb::Reveal, None, None),
             Err(PolicyError::VerbMismatch { .. })
         ));
 
         // Use 1 & Use 2 succeed, Use 3 exhausts max_uses
-        let u1 = table.authorize_use(&grant.token, CapVerb::HttpProxy)?;
-        assert_eq!(u1.remaining_uses, Some(1));
-        let u2 = table.authorize_use(&grant.token, CapVerb::HttpProxy)?;
-        assert_eq!(u2.remaining_uses, Some(0));
+        let u1 = table.authorize_use(
+            &grant.token,
+            &cap_id,
+            CapVerb::HttpProxy,
+            Some("GET"),
+            Some("https://api.cloudflare.com/client/v4/zones/z1"),
+        )?;
+        assert_eq!(u1.summary.remaining_uses, Some(1));
+        assert_eq!(u1.caller_uid, 502);
+        let u2 = table.authorize_use(
+            &grant.token,
+            &cap_id,
+            CapVerb::HttpProxy,
+            Some("GET"),
+            Some("https://api.cloudflare.com/client/v4/zones/z1"),
+        )?;
+        assert_eq!(u2.summary.remaining_uses, Some(0));
         assert!(matches!(
-            table.authorize_use(&grant.token, CapVerb::HttpProxy),
+            table.authorize_use(
+                &grant.token,
+                &cap_id,
+                CapVerb::HttpProxy,
+                Some("GET"),
+                Some("https://api.cloudflare.com/client/v4/zones/z1"),
+            ),
             Err(PolicyError::UsesExhausted(_))
         ));
 
         // Monotonic TTL expiration
         let grant2 = table.mint_lease(LeaseRequest {
-            cap_id: CapId::new("cf.dns.write")?,
+            cap_id: cap_id.clone(),
             verb: CapVerb::HttpProxy,
+            caller_uid: 502,
             thread_id: "t-1".to_owned(),
             session_id: "s-1".to_owned(),
             target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
             ttl_secs: 30,
             max_uses: None,
             approved_by_key_id: Some("doBaY6aYDBgHVCShPzJ3LQ".to_owned()),
@@ -760,12 +1147,12 @@ mod tests {
         clock.advance_secs(29);
         assert!(
             table
-                .authorize_use(&grant2.token, CapVerb::HttpProxy)
+                .authorize_use(&grant2.token, &cap_id, CapVerb::HttpProxy, None, None)
                 .is_ok()
         );
         clock.advance_secs(1);
         assert!(matches!(
-            table.authorize_use(&grant2.token, CapVerb::HttpProxy),
+            table.authorize_use(&grant2.token, &cap_id, CapVerb::HttpProxy, None, None),
             Err(PolicyError::LeaseExpired(_))
         ));
         Ok(())
@@ -775,6 +1162,7 @@ mod tests {
     fn attenuation_cascading_revocation_and_wipe_on_lock() -> TestResult {
         let clock = FakeMonotonicClock::new();
         let mut table = CapTable::with_clock(clock);
+        let cap_id = CapId::new("cf.dns.write")?;
         table.register_rule(sample_rule(
             "cf.dns.write",
             CapVerb::HttpProxy,
@@ -782,12 +1170,33 @@ mod tests {
             ApprovalTier::Auto,
         )?);
 
+        // Attempting to widen declarative rule methods or target fails at mint time
+        assert!(matches!(
+            table.mint_lease(LeaseRequest {
+                cap_id: cap_id.clone(),
+                verb: CapVerb::HttpProxy,
+                caller_uid: 502,
+                thread_id: "t-widen".to_owned(),
+                session_id: "s-widen".to_owned(),
+                target_scope: None,
+                methods: vec!["DELETE".to_owned()],
+                fill_binding: None,
+                ttl_secs: 60,
+                max_uses: Some(1),
+                approved_by_key_id: None,
+            }),
+            Err(PolicyError::InvalidAttenuation(_))
+        ));
+
         let parent = table.mint_lease(LeaseRequest {
-            cap_id: CapId::new("cf.dns.write")?,
+            cap_id: cap_id.clone(),
             verb: CapVerb::HttpProxy,
+            caller_uid: 502,
             thread_id: "thread-parent".to_owned(),
             session_id: "sess-1".to_owned(),
             target_scope: Some("https://api.cloudflare.com/client/v4/zones/*".to_owned()),
+            methods: vec!["GET".to_owned(), "POST".to_owned()],
+            fill_binding: None,
             ttl_secs: 300,
             max_uses: Some(10),
             approved_by_key_id: None,
@@ -836,25 +1245,28 @@ mod tests {
         let revoked_count = table.revoke_thread("thread-parent");
         assert_eq!(revoked_count, 3);
         assert!(matches!(
-            table.authorize_use(&parent.token, CapVerb::HttpProxy),
+            table.authorize_use(&parent.token, &cap_id, CapVerb::HttpProxy, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
         assert!(matches!(
-            table.authorize_use(&child.token, CapVerb::HttpProxy),
+            table.authorize_use(&child.token, &cap_id, CapVerb::HttpProxy, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
         assert!(matches!(
-            table.authorize_use(&grandchild.token, CapVerb::HttpProxy),
+            table.authorize_use(&grandchild.token, &cap_id, CapVerb::HttpProxy, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
 
         // Wipe on lock clears everything
         let fresh = table.mint_lease(LeaseRequest {
-            cap_id: CapId::new("cf.dns.write")?,
+            cap_id: cap_id.clone(),
             verb: CapVerb::HttpProxy,
+            caller_uid: 502,
             thread_id: "t-new".to_owned(),
             session_id: "s-new".to_owned(),
             target_scope: None,
+            methods: Vec::new(),
+            fill_binding: None,
             ttl_secs: 100,
             max_uses: None,
             approved_by_key_id: None,
@@ -863,7 +1275,7 @@ mod tests {
         assert!(table.wipe_on_lock() >= 1);
         assert!(table.active_leases().is_empty());
         assert!(matches!(
-            table.authorize_use(&fresh.token, CapVerb::HttpProxy),
+            table.authorize_use(&fresh.token, &cap_id, CapVerb::HttpProxy, None, None),
             Err(PolicyError::InvalidToken)
         ));
         Ok(())
@@ -889,24 +1301,29 @@ mod tests {
         table.mark_onboarded(&cap)?;
         assert!(table.check_rule(&cap, CapVerb::HttpProxy).is_ok());
 
-        // 60-second silent cooldown after denial
+        // 60-second silent cooldown after denial keyed by OS caller UID (S20)
         assert_eq!(
-            table.check_approval_prompt("sess-a", &cap),
+            table.check_approval_prompt(502, &cap),
             ApprovalPromptCheck::Allowed
         );
-        table.record_denial("sess-a", &cap);
+        table.record_denial(502, &cap);
         assert!(matches!(
-            table.check_approval_prompt("sess-a", &cap),
+            table.check_approval_prompt(502, &cap),
             ApprovalPromptCheck::SilentCooldown { remaining_secs: 60 }
         ));
+        // Different UID is unaffected
+        assert_eq!(
+            table.check_approval_prompt(503, &cap),
+            ApprovalPromptCheck::Allowed
+        );
         clock.advance_secs(59);
         assert!(matches!(
-            table.check_approval_prompt("sess-a", &cap),
+            table.check_approval_prompt(502, &cap),
             ApprovalPromptCheck::SilentCooldown { remaining_secs: 1 }
         ));
         clock.advance_secs(1);
         assert_eq!(
-            table.check_approval_prompt("sess-a", &cap),
+            table.check_approval_prompt(502, &cap),
             ApprovalPromptCheck::Allowed
         );
 
@@ -915,9 +1332,12 @@ mod tests {
             let grant = table.mint_lease(LeaseRequest {
                 cap_id: cap.clone(),
                 verb: CapVerb::HttpProxy,
+                caller_uid: 502,
                 thread_id: format!("t-{i}"),
                 session_id: "sess-a".to_owned(),
                 target_scope: None,
+                methods: Vec::new(),
+                fill_binding: None,
                 ttl_secs: 60,
                 max_uses: Some(1),
                 approved_by_key_id: Some("doBaY6aYDBgHVCShPzJ3LQ".to_owned()),
@@ -932,6 +1352,70 @@ mod tests {
                 assert_eq!(suggestion.cap_id, cap);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn browser_fill_binding_enforces_exact_origin_item_and_nonce() -> TestResult {
+        let clock = FakeMonotonicClock::new();
+        let mut table = CapTable::with_clock(clock);
+        let cap = CapId::new("console.fill")?;
+        table.register_rule(CatalogRule {
+            id: cap.clone(),
+            verb: CapVerb::BrowserFill,
+            description: "console fill".to_owned(),
+            target: Some("https://console.example.com".to_owned()),
+            methods: Vec::new(),
+            approval_tier: ApprovalTier::SignedApproval,
+            state: PendingState::Active,
+            default_ttl_secs: 120,
+            default_max_uses: Some(1),
+        });
+
+        let binding = BrowserFillBinding {
+            origin: "https://console.example.com".to_owned(),
+            item_id: "bw-console".to_owned(),
+            nonce: "nonce-12345".to_owned(),
+        };
+        table.mint_lease(LeaseRequest {
+            cap_id: cap.clone(),
+            verb: CapVerb::BrowserFill,
+            caller_uid: 502,
+            thread_id: "sess-fill".to_owned(),
+            session_id: "sess-fill".to_owned(),
+            target_scope: Some("https://console.example.com".to_owned()),
+            methods: Vec::new(),
+            fill_binding: Some(binding.clone()),
+            ttl_secs: 60,
+            max_uses: Some(1),
+            approved_by_key_id: Some("doBaY6aYDBgHVCShPzJ3LQ".to_owned()),
+        })?;
+
+        // Wrong nonce, wrong item_id, or wrong origin must NOT consume the bound lease!
+        let wrong_nonce = BrowserFillBinding {
+            nonce: "nonce-other".to_owned(),
+            ..binding.clone()
+        };
+        assert!(matches!(
+            table.authorize_browser_fill("sess-fill", &cap, &wrong_nonce),
+            Err(PolicyError::NeedsApproval(_))
+        ));
+        let wrong_item = BrowserFillBinding {
+            item_id: "bw-other".to_owned(),
+            ..binding.clone()
+        };
+        assert!(matches!(
+            table.authorize_browser_fill("sess-fill", &cap, &wrong_item),
+            Err(PolicyError::NeedsApproval(_))
+        ));
+
+        // Exact binding succeeds once, then exhausts
+        let ok = table.authorize_browser_fill("sess-fill", &cap, &binding)?;
+        assert_eq!(ok.summary.remaining_uses, Some(0));
+        assert!(matches!(
+            table.authorize_browser_fill("sess-fill", &cap, &binding),
+            Err(PolicyError::UsesExhausted(_))
+        ));
         Ok(())
     }
 }

@@ -510,14 +510,62 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     assert_eq!(updated.revision_date, "2026-12-11T02:00:00Z");
 
     // 5. Tamper rejection test: corrupt v2 ciphertext in mock server and verify sync rejects it
-    {
+    let original_v2_data = {
         let mut guard = state.lock().await;
+        let orig = guard
+            .sync_response
+            .ciphers
+            .get(1)
+            .and_then(|c| c.data.clone());
         if let Some(c) = guard.sync_response.ciphers.get_mut(1) {
             c.data = Some("7.AAAAAAAAAAAAAAAAAAAAAA==".to_owned());
         }
-    }
+        orig
+    };
     let tampered_sync = client.sync_into_store(&derived_mk, &store, &options).await;
     assert!(matches!(tampered_sync, Err(BitwardenError::Crypto(_))));
+
+    // Failed/tampered sync MUST NOT prune previously synced valid items
+    assert!(load_cached_item(&store, "cipher-v1-in-scope")?.is_some());
+    assert!(load_cached_item(&store, "cipher-v2-in-scope")?.is_some());
+
+    // 5b. S13 regression: restore v2, mark v1 deleted and move v2 out of scope -> pruned on sync!
+    {
+        let mut guard = state.lock().await;
+        if let Some(c) = guard.sync_response.ciphers.get_mut(1) {
+            c.data = original_v2_data.clone();
+        }
+    }
+    let clean_sync = client
+        .sync_into_store(&derived_mk, &store, &options)
+        .await?;
+    assert_eq!(clean_sync.items_synced, 2);
+    assert_eq!(clean_sync.items_pruned, 0);
+
+    // Now test pruning in a separate store clone so offline checks below still see v1+v2
+    let prune_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    client
+        .sync_into_store(&derived_mk, &prune_store, &options)
+        .await?;
+    assert!(load_cached_item(&prune_store, "cipher-v1-in-scope")?.is_some());
+    assert!(load_cached_item(&prune_store, "cipher-v2-in-scope")?.is_some());
+    {
+        let mut guard = state.lock().await;
+        if let Some(c1) = guard.sync_response.ciphers.get_mut(0) {
+            c1.deleted_date = Some("2026-12-11T03:00:00Z".to_owned());
+        }
+        if let Some(c2) = guard.sync_response.ciphers.get_mut(1) {
+            c2.collection_ids = vec!["col-human-only".to_owned()];
+        }
+    }
+    let pruned_report = client
+        .sync_into_store(&derived_mk, &prune_store, &options)
+        .await?;
+    assert_eq!(pruned_report.items_synced, 0);
+    assert_eq!(pruned_report.items_skipped_deleted, 1);
+    assert_eq!(pruned_report.items_pruned, 2);
+    assert!(load_cached_item(&prune_store, "cipher-v1-in-scope")?.is_none());
+    assert!(load_cached_item(&prune_store, "cipher-v2-in-scope")?.is_none());
 
     // 6. Shut down the server completely and prove offline cache reads work!
     let _ = shutdown_tx.send(());

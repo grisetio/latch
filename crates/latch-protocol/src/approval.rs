@@ -8,7 +8,7 @@
 //!   challenge, and rejecting BE unless `allow_synced_passkeys == true`, which defaults to `false`).
 
 use crate::b64;
-use crate::capability::{CapId, CapVerb};
+use crate::capability::CapId;
 use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey as _;
@@ -530,12 +530,11 @@ pub struct HostInfo {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapabilityApprovalSpec {
     pub id: CapId,
-    pub verb: CapVerb,
+    pub verb: String,
     pub target: String,
     pub methods: Vec<String>,
     pub lease_ttl_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_uses: Option<u32>,
+    pub max_uses: u32,
 }
 
 /// Canonical `kind: "capability"` approval payload matching PROTOCOL.md §3.
@@ -574,6 +573,9 @@ impl CapabilityApprovalPayload {
         if bytes.len() > MAX_APPROVAL_PAYLOAD_BYTES {
             return Err(PayloadError::TooLarge);
         }
+        if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+            return Err(PayloadError::Json("UTF-8 BOM is not allowed".to_owned()));
+        }
         let parsed: Self =
             serde_json::from_slice(bytes).map_err(|e| PayloadError::Json(e.to_string()))?;
         parsed.validate()?;
@@ -598,10 +600,16 @@ impl CapabilityApprovalPayload {
         if nonce_bytes.len() != 32 {
             return Err(PayloadError::InvalidField("nonce"));
         }
-        if self.expires_at <= self.issued_at {
+        if self.issued_at < 0
+            || self.expires_at <= self.issued_at
+            || self.expires_at.saturating_sub(self.issued_at) > 300
+        {
             return Err(PayloadError::InvalidField("expiresAt"));
         }
-        if self.host.name.is_empty() || b64::decode(&self.host.machine_id).is_none() {
+        let Some(machine_id_bytes) = b64::decode(&self.host.machine_id) else {
+            return Err(PayloadError::InvalidField("host"));
+        };
+        if self.host.name.is_empty() || machine_id_bytes.len() != 32 {
             return Err(PayloadError::InvalidField("host"));
         }
         if !is_key_id(&self.broker_key_id) {
@@ -610,10 +618,12 @@ impl CapabilityApprovalPayload {
         if self.user.is_empty() {
             return Err(PayloadError::InvalidField("user"));
         }
-        if self.session_id.is_empty() {
-            return Err(PayloadError::InvalidField("sessionId"));
-        }
-        if self.capability.target.is_empty() || self.capability.lease_ttl_secs == 0 {
+        if self.capability.verb.is_empty()
+            || self.capability.target.is_empty()
+            || self.capability.methods.iter().any(String::is_empty)
+            || self.capability.lease_ttl_secs == 0
+            || self.capability.max_uses == 0
+        {
             return Err(PayloadError::InvalidField("capability"));
         }
         if self.key_ids.is_empty() {

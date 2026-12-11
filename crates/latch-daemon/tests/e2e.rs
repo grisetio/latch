@@ -27,21 +27,22 @@ use latch_crypto::secret::SecretString;
 use latch_crypto::ssh_keys::SshPrivateKey;
 use latch_crypto::store::VaultMasterKey;
 use latch_daemon::{
-    BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection, LatchDaemon, RelayReply,
-    RelayRequest, SignerKind,
+    BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection, ElevationSocketRequest,
+    ElevationSocketResult, LatchDaemon, SignerKind,
 };
 use latch_platform::MemoryUnsealer;
 use latch_policy::AuditLedger;
 use latch_protocol::{
     AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
-    AgentResponsePayload, ApprovalResponse, ApprovalTier, BetakeRequest, CapId, CapVerb,
-    DecisionCode, FillFailureCode, KeyFile, LATCH_CAPABILITY_CONTEXT, ListForOriginRequest,
-    ListForOriginResponse, PendingState, ResolveFillRequest, ResolveFillResponse,
-    ResolvePasskeyRequest, ResolvePasskeyResponse, T3_ELEVATION_CONTEXT, b64, decode_ndjson_line,
-    encode_ndjson_line, key_id, signed_message,
+    AgentResponsePayload, ApprovalResponse, ApprovalTier, BackupMaterial, BetakeRequest,
+    BitwardenSyncCredentials, CapId, CapVerb, CapabilityApprovalPayload, CookieReadResponse,
+    CookieReadSuccess, DecisionCode, DomainCookie, FillFailureCode, KeyFile,
+    LATCH_CAPABILITY_CONTEXT, ListForOriginRequest, ListForOriginResponse, PendingState,
+    ResolveFillRequest, ResolveFillResponse, ResolvePasskeyRequest, ResolvePasskeyResponse,
+    T3_ELEVATION_CONTEXT, b64, decode_ndjson_line, encode_ndjson_line, key_id, signed_message,
 };
 use latch_proxy::{verify_oci_signature, verify_sigv4_signature};
-use latch_ssh::{SshAgentClient, write_ssh_bytes};
+use latch_ssh::{SshAgentBackend as _, SshAgentClient, build_userauth_sign_payload};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{DerSignature, SigningKey};
 use p256::pkcs8::EncodePublicKey as _;
@@ -556,6 +557,7 @@ async fn handle_echo(headers: HeaderMap, uri: Uri) -> Json<serde_json::Value> {
         "auth_matches_tier2": auth == format!("Bearer {TIER2_SECRET}"),
         "auth_matches_gh": auth == format!("Bearer {GH_MINTED_TOKEN}"),
         "auth_matches_ts": auth == format!("Bearer {TS_MINTED_TOKEN}"),
+        "auth_matches_captured_oauth": auth == "Bearer real-oauth-at-777777",
     }))
 }
 
@@ -690,8 +692,43 @@ async fn handle_oauth_token_response() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "access_token": "real-oauth-at-777777",
         "refresh_token": "real-oauth-rt-888888",
+        "id_token": "real-oauth-id-999999",
         "token_type": "Bearer"
     }))
+}
+
+async fn handle_multi_encoding() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-encoding", "identity")
+        .header("content-encoding", "gzip")
+        .body(Body::from("sneaky-second-encoding"))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+async fn handle_body_echo(headers: HeaderMap, body: Bytes) -> Json<serde_json::Value> {
+    let cl = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    Json(serde_json::json!({
+        "content_length_header": cl,
+        "actual_body_len": body.len(),
+        "api_key_matches": parsed.get("api_key").and_then(serde_json::Value::as_str) == Some(REAL_API_SECRET),
+        "other_field": parsed.get("other").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+async fn handle_metadata_echo() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain")
+        .body(Body::from(format!(
+            "app_id=12345 installation_id=99 region=us-east-1 oci_key={OCI_KEY_ID}"
+        )))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
 async fn spawn_mock_http_upstream(
@@ -709,6 +746,9 @@ async fn spawn_mock_http_upstream(
         .route("/api/v2/oauth/token", post(handle_ts_oauth))
         .route("/oauth/token", post(handle_oauth_token_response))
         .route("/unmatched-leak", get(handle_oauth_token_response))
+        .route("/multi-encoding", get(handle_multi_encoding))
+        .route("/body-echo", post(handle_body_echo))
+        .route("/metadata-echo", get(handle_metadata_echo))
         .with_state(st);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -792,7 +832,15 @@ async fn spawn_mock_https_upstream(
 async fn spawn_mock_t3_responder(
     keys_dir: &Path,
     socket_path: &Path,
-) -> Result<(String, SigningKey, oneshot::Sender<()>), Box<dyn std::error::Error>> {
+) -> Result<
+    (
+        String,
+        SigningKey,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        oneshot::Sender<()>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let signing_key = SigningKey::random(&mut OsRng);
     let spki = signing_key.verifying_key().to_public_key_der()?;
     let enrolled_key_id = key_id(spki.as_bytes());
@@ -817,6 +865,9 @@ async fn spawn_mock_t3_responder(
     let listener = UnixListener::bind(socket_path)?;
     let sk_clone = signing_key.clone();
     let kid_clone = enrolled_key_id.clone();
+    let observed_outcomes: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let outcomes_clone = Arc::clone(&observed_outcomes);
     let (tx, mut rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
@@ -827,6 +878,7 @@ async fn spawn_mock_t3_responder(
                     let Ok((stream, _)) = accepted else { continue };
                     let sk = sk_clone.clone();
                     let kid = kid_clone.clone();
+                    let outcomes = Arc::clone(&outcomes_clone);
                     tokio::spawn(async move {
                         let (r, mut w) = stream.into_split();
                         let mut reader = BufReader::new(r);
@@ -834,29 +886,46 @@ async fn spawn_mock_t3_responder(
                         if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
                             return;
                         }
-                        let Ok(req) = decode_ndjson_line::<RelayRequest>(&line) else {
+                        // S4: Exact T3 `elevation.sock` request line: `{"type":"request","payload":"<b64url>"}`
+                        let Ok(req) = decode_ndjson_line::<ElevationSocketRequest>(&line) else {
                             return;
                         };
-                        let Some(payload_bytes) = b64::decode(&req.payload_b64url) else {
+                        if req.r#type != "request" {
+                            return;
+                        }
+                        let Some(payload_bytes) = b64::decode(&req.payload) else {
                             return;
                         };
+                        // S4: Verify `CapabilityApprovalPayload` always carries positive `maxUses >= 1`.
+                        let Ok(parsed) =
+                            CapabilityApprovalPayload::from_canonical_bytes(&payload_bytes)
+                        else {
+                            return;
+                        };
+                        if parsed.capability.max_uses < 1 {
+                            return;
+                        }
                         let sig: DerSignature =
                             sk.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &payload_bytes));
-                        let reply = RelayReply {
-                            v: 1,
-                            request_id: req.request_id,
-                            approved: true,
-                            response: Some(ApprovalResponse {
-                                key_id: kid,
-                                alg: "es256-der".to_owned(),
-                                signature: b64::encode(sig.as_bytes()),
-                                webauthn: None,
-                            }),
-                            reason: None,
-                        };
+                        let reply = serde_json::json!({
+                            "type": "response",
+                            "decision": "approve",
+                            "keyId": kid,
+                            "alg": "es256-der",
+                            "signature": b64::encode(sig.as_bytes()),
+                        });
                         if let Ok(out) = encode_ndjson_line(&reply) {
                             let _ = w.write_all(out.as_bytes()).await;
                             let _ = w.flush().await;
+                        }
+                        // S4: Read back `{"type":"result","outcome":"..."}` from latchd!
+                        let mut res_line = String::new();
+                        if reader.read_line(&mut res_line).await.unwrap_or(0) > 0
+                            && let Ok(res) = decode_ndjson_line::<ElevationSocketResult>(&res_line)
+                            && res.r#type == "result"
+                            && let Ok(mut guard) = outcomes.lock()
+                        {
+                            guard.push(res.outcome);
                         }
                     });
                 }
@@ -864,7 +933,7 @@ async fn spawn_mock_t3_responder(
         }
     });
 
-    Ok((enrolled_key_id, signing_key, tx))
+    Ok((enrolled_key_id, signing_key, observed_outcomes, tx))
 }
 
 // ---------------------------------------------------------------------------
@@ -957,12 +1026,15 @@ fn cap_base(id: &str, verb: CapVerb, tier: ApprovalTier) -> CapabilityConfig {
         header_prefix: None,
         oci_key_id: None,
         aws_region: None,
+        aws_allowed_regions: Vec::new(),
         aws_service: None,
         aws_endpoint_override: None,
         github_app_id: None,
         github_installation_id: None,
         github_api_base: None,
         tailscale_api_base: None,
+        cookie_domain: None,
+        allowed_cookie_names: Vec::new(),
         env_var: None,
         ssh_allow_sshsig: false,
         ssh_allow_login: true,
@@ -990,10 +1062,15 @@ async fn forward_mitm_https_request(
     inner_host_header: &str,
     path: &str,
     auth_header: &str,
+    lease_token: Option<&str>,
+    origin_header: Option<&str>,
 ) -> Result<(u16, String), Box<dyn std::error::Error>> {
     let mut tcp = tokio::net::TcpStream::connect(proxy_addr).await?;
+    let proxy_auth_line = lease_token
+        .map(|t| format!("Proxy-Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
     let connect_req = format!(
-        "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\nHost: {connect_host}:{connect_port}\r\n\r\n"
+        "CONNECT {connect_host}:{connect_port} HTTP/1.1\r\nHost: {connect_host}:{connect_port}\r\n{proxy_auth_line}\r\n"
     );
     tcp.write_all(connect_req.as_bytes()).await?;
     tcp.flush().await?;
@@ -1037,16 +1114,53 @@ async fn forward_mitm_https_request(
         let _ = conn.await;
     });
 
-    let req = hyper::Request::builder()
+    let mut req_builder = hyper::Request::builder()
         .method("GET")
         .uri(path)
         .header("Host", inner_host_header)
-        .header("Authorization", auth_header)
-        .body(Full::new(Bytes::new()))?;
+        .header("Authorization", auth_header);
+    if let Some(origin) = origin_header {
+        req_builder = req_builder.header("Origin", origin);
+    }
+    let req = req_builder.body(Full::new(Bytes::new()))?;
     let resp = sender.send_request(req).await?;
     let status = resp.status().as_u16();
     let body = resp.into_body().collect().await?.to_bytes();
     Ok((status, String::from_utf8(body.to_vec())?))
+}
+
+async fn mint_auto_lease(
+    agent_sock: &Path,
+    session_id: &str,
+    cap_id: &str,
+    verb: CapVerb,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let resp = rpc_agent(
+        agent_sock,
+        session_id,
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new(cap_id)?,
+            verb,
+            purpose: format!("e2e test lease for {cap_id}"),
+            host: None,
+            methods: None,
+            ttl_secs: None,
+            max_uses: None,
+        },
+    )
+    .await?;
+    if resp.code != DecisionCode::Ok {
+        return Err(format!("expected Ok minting auto lease for {cap_id}, got {resp:?}").into());
+    }
+    match resp.payload {
+        Some(AgentResponsePayload::LeaseGranted {
+            lease_token: Some(tok),
+            ..
+        }) => Ok(tok),
+        other => {
+            Err(format!("expected LeaseGranted with token for {cap_id}, got {other:?}").into())
+        }
+    }
 }
 
 #[tokio::test]
@@ -1069,11 +1183,14 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         spawn_mock_http_upstream(Arc::clone(&upstream_state)).await?;
     let (https_up_addr, https_up_cert_pem, https_up_stop) =
         spawn_mock_https_upstream(Arc::clone(&upstream_state)).await?;
-    let (enrolled_key_id, enrolled_signing_key, t3_stop) =
+    let (enrolled_key_id, enrolled_signing_key, t3_outcomes, t3_stop) =
         spawn_mock_t3_responder(&keys_dir, &t3_sock).await?;
 
-    let allowed_ssh_host_key = b"ssh-ed25519-allowlisted-oracle-host-key".to_vec();
-    let rogue_ssh_host_key = b"ssh-ed25519-rogue-attacker-host-key".to_vec();
+    // S2: Real Ed25519 host keys for cryptographic `session-bind@openssh.com` verification
+    let allowed_host_key = SshPrivateKey::generate_ed25519("allowed-oracle-host")?;
+    let allowed_ssh_host_key = allowed_host_key.public_key().to_ssh_wire_blob();
+    let rogue_host_key = SshPrivateKey::generate_ed25519("rogue-attacker-host")?;
+    let rogue_ssh_host_key = rogue_host_key.public_key().to_ssh_wire_blob();
 
     // 2. Build declarative DaemonConfig wiring every capability
     let mut cap_api = cap_base("demo.api.read", CapVerb::HttpProxy, ApprovalTier::Auto);
@@ -1103,7 +1220,8 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     cap_tier2.port = Some(http_up_addr.port());
     cap_tier2.signer = SignerKind::PlaceholderSwap;
     cap_tier2.placeholder = Some(TIER2_PLACEHOLDER.to_owned());
-    cap_tier2.target = Some("https://api.cloudflare.com/client/v4/zones/*/dns_records*".to_owned());
+    // Target is derived from `http://127.0.0.1:<port>/**` so S3 scope enforcement matches the mock upstream.
+    cap_tier2.target = None;
 
     let mut cap_oci = cap_base("oci.iaas.sign", CapVerb::SignOci, ApprovalTier::Auto);
     cap_oci.vault_item_id = Some("bw-oci-key".to_owned());
@@ -1120,6 +1238,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     cap_aws.upstream_base_path = "/aws".to_owned();
     cap_aws.signer = SignerKind::Aws;
     cap_aws.aws_region = Some("us-east-1".to_owned());
+    cap_aws.aws_allowed_regions = vec!["us-east-1".to_owned(), "eu-central-1".to_owned()];
     cap_aws.aws_service = Some("s3".to_owned());
     cap_aws.aws_endpoint_override = Some(format!("http://{http_up_addr}"));
 
@@ -1198,6 +1317,10 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
             agent_allowed_uids: Vec::new(),
             betake_allowed_uids: Vec::new(),
             admin_allowed_uids: Vec::new(),
+            ssh_allowed_uids: Vec::new(),
+            agent_socket_group: None,
+            agent_socket_mode: Some(0o600),
+            ssh_socket_mode: Some(0o600),
             age_se_identity_path: None,
             sealed_master_key_path: None,
         },
@@ -1207,8 +1330,6 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
             allowed_collection_ids: vec!["col-agents".to_owned()],
             email: Some("kgriset@example.com".to_owned()),
             api_client_id: None,
-            api_client_secret: None,
-            master_password: Some("bw-e2e-master-password".to_owned()),
             test_kdf_policy: true,
         }),
         capabilities: vec![
@@ -1235,8 +1356,18 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
-    // 3. Vault Sync from mock Bitwarden v1+v2 server (verifying strict collection scoping!)
-    let sync_resp = rpc_admin(daemon.admin_socket_path(), AdminRequest::Sync).await?;
+    // 3. Vault Sync from mock Bitwarden v1+v2 server (S16: pass master password via admin.sock, never latch.toml!)
+    let sync_resp = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::Sync {
+            credentials: Some(BitwardenSyncCredentials {
+                master_password: Some("bw-e2e-master-password".to_owned()),
+                api_client_id: None,
+                api_client_secret: None,
+            }),
+        },
+    )
+    .await?;
     assert_eq!(sync_resp.code, DecisionCode::Ok);
     assert_eq!(
         sync_resp
@@ -1266,10 +1397,99 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     assert!(!cat_json.contains(TIER2_SECRET));
     assert!(!cat_json.contains("bank-secret-never-sync"));
 
-    // 5. Tier 1 Reverse Proxy placeholder swap + Host header spoof ignored + Accept-Encoding forced
+    // Mint session-scoped LeaseTokens for Auto caps (S1: unauthenticated proxy usage is rejected!)
+    let tok_api = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "demo.api.read",
+        CapVerb::HttpProxy,
+    )
+    .await?;
+    let tok_mitm = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "demo.https.mitm",
+        CapVerb::HttpProxy,
+    )
+    .await?;
+    let tok_oci = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "oci.iaas.sign",
+        CapVerb::SignOci,
+    )
+    .await?;
+    let tok_aws = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "aws.s3.sign",
+        CapVerb::SignAws,
+    )
+    .await?;
+    let tok_gh = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "github.app.read",
+        CapVerb::GitHubApp,
+    )
+    .await?;
+    let tok_ts = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "tailscale.api",
+        CapVerb::TailscaleOAuth,
+    )
+    .await?;
+    let tok_oauth = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "oauth.capture",
+        CapVerb::HttpProxy,
+    )
+    .await?;
+    let tok_unmatched = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "thread-1",
+        "oauth.unmatched",
+        CapVerb::HttpProxy,
+    )
+    .await?;
+
+    // 5. S1: Unauthenticated request (no lease token), Origin header (CSRF), and non-loopback Host
+    // (DNS rebinding) are ALL rejected with 403!
+    assert_eq!(
+        http.get(format!("http://{rev_addr}/demo/echo"))
+            .header("Authorization", format!("Bearer {API_PLACEHOLDER}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(format!("http://{rev_addr}/demo/echo"))
+            .header("x-latch-lease", &tok_api)
+            .header("Origin", "https://evil.browser.example")
+            .header("Authorization", format!("Bearer {API_PLACEHOLDER}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(format!("http://{rev_addr}/demo/echo"))
+            .header("x-latch-lease", &tok_api)
+            .header("Host", "evil.attacker.com")
+            .header("Authorization", format!("Bearer {API_PLACEHOLDER}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Authenticated Tier 1 Reverse Proxy placeholder swap + Accept-Encoding forced to identity
     let rev_res = http
         .get(format!("http://{rev_addr}/demo/echo"))
-        .header("Host", "evil.attacker.com")
+        .header("x-latch-lease", &tok_api)
         .header("Authorization", format!("Bearer {API_PLACEHOLDER}"))
         .header("Accept-Encoding", "gzip, br")
         .send()
@@ -1278,9 +1498,38 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     let rev_json: serde_json::Value = rev_res.json().await?;
     assert_eq!(rev_json["auth_matches_real_api"], true);
     assert_eq!(rev_json["accept_encoding"], "identity");
-    assert_ne!(rev_json["host"], "evil.attacker.com");
 
-    // 6. Forward MITM Proxy (`CONNECT` + ephemeral session CA + SNI == Host verified + placeholder swap)
+    // 6. Forward MITM Proxy: unauthenticated rejected (403), Origin rejected (403), authenticated succeeds!
+    let (unauth_mitm, _) = forward_mitm_https_request(
+        fwd_addr,
+        daemon.ca_cert_pem(),
+        "localhost",
+        https_up_addr.port(),
+        "localhost",
+        &format!("localhost:{}", https_up_addr.port()),
+        "/echo",
+        &format!("Bearer {API_PLACEHOLDER}"),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(unauth_mitm, 403);
+
+    let (origin_mitm, _) = forward_mitm_https_request(
+        fwd_addr,
+        daemon.ca_cert_pem(),
+        "localhost",
+        https_up_addr.port(),
+        "localhost",
+        &format!("localhost:{}", https_up_addr.port()),
+        "/echo",
+        &format!("Bearer {API_PLACEHOLDER}"),
+        Some(&tok_mitm),
+        Some("https://evil.browser.example"),
+    )
+    .await?;
+    assert_eq!(origin_mitm, 403);
+
     let (mitm_status, mitm_body) = forward_mitm_https_request(
         fwd_addr,
         daemon.ca_cert_pem(),
@@ -1290,6 +1539,8 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         &format!("localhost:{}", https_up_addr.port()),
         "/echo",
         &format!("Bearer {API_PLACEHOLDER}"),
+        Some(&tok_mitm),
+        None,
     )
     .await?;
     assert_eq!(mitm_status, 200, "MITM body: {mitm_body}");
@@ -1306,6 +1557,8 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         "evil.example.com",
         "/echo",
         &format!("Bearer {API_PLACEHOLDER}"),
+        Some(&tok_mitm),
+        None,
     )
     .await?;
     assert_eq!(mismatch_status, 403);
@@ -1335,6 +1588,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     // Send real secret in disallowed header on valid reverse proxy route -> blocked 403!
     let leak_wrong_slot = http
         .get(format!("http://{rev_addr}/demo/echo"))
+        .header("x-latch-lease", &tok_api)
         .header("X-Leak", REAL_API_SECRET)
         .send()
         .await?;
@@ -1343,6 +1597,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     // 8. Chunk-split streaming response redaction (raw, URL-encoded, unpadded base64, JSON-escaped)
     let chunk_resp = http
         .get(format!("http://{rev_addr}/demo/chunked-leak"))
+        .header("x-latch-lease", &tok_api)
         .send()
         .await?;
     assert_eq!(chunk_resp.status(), StatusCode::OK);
@@ -1355,9 +1610,10 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     assert!(chunk_text.contains(&format!("RAW={}|", "*".repeat(REAL_API_SECRET.len()))));
     assert!(chunk_text.ends_with("|END"));
 
-    // 9. `206 Partial Content`, unrecognized `Content-Encoding`, and blocked 3xx redirect -> 502!
+    // 9. `206 Partial Content`, unrecognized `Content-Encoding`, multiple `Content-Encoding` (S24), and blocked 3xx redirect -> 502!
     assert_eq!(
         http.get(format!("http://{rev_addr}/demo/partial-206"))
+            .header("x-latch-lease", &tok_api)
             .send()
             .await?
             .status(),
@@ -1365,6 +1621,15 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     );
     assert_eq!(
         http.get(format!("http://{rev_addr}/demo/gzip-bad"))
+            .header("x-latch-lease", &tok_api)
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        http.get(format!("http://{rev_addr}/demo/multi-encoding"))
+            .header("x-latch-lease", &tok_api)
             .send()
             .await?
             .status(),
@@ -1372,6 +1637,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     );
     assert_eq!(
         http.get(format!("http://{rev_addr}/demo/redirect"))
+            .header("x-latch-lease", &tok_api)
             .send()
             .await?
             .status(),
@@ -1381,6 +1647,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     // 10. OCI RSA-SHA256 HTTP Signature (sign & forward directly, verified by upstream!)
     let oci_resp = http
         .post(format!("http://{rev_addr}/oci/20160918/instances"))
+        .header("x-latch-lease", &tok_oci)
         .header("Authorization", "Signature dummy")
         .header("Content-Type", "application/json")
         .body(r#"{"displayName":"latch-box"}"#)
@@ -1390,10 +1657,10 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     let oci_json: serde_json::Value = oci_resp.json().await?;
     assert_eq!(oci_json["oci_verified"], true);
 
-    // 11. AWS SigV4 (parse dummy scope, ignore spoofed Host, re-sign & verify at upstream!)
+    // 11. AWS SigV4 (parse dummy scope, pin service/region, re-sign & verify at upstream!)
     let aws_resp = http
         .put(format!("http://{rev_addr}/aws/my-bucket/key.txt?partNumber=1"))
-        .header("Host", "spoofed.evil.com")
+        .header("x-latch-lease", &tok_aws)
         .header(
             "Authorization",
             "AWS4-HMAC-SHA256 Credential=DUMMY/20261211/eu-central-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef",
@@ -1411,6 +1678,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     for _ in 0..2 {
         let gh_resp = http
             .get(format!("http://{rev_addr}/gh/echo"))
+            .header("x-latch-lease", &tok_gh)
             .send()
             .await?;
         assert_eq!(gh_resp.status(), StatusCode::OK);
@@ -1423,6 +1691,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     for _ in 0..2 {
         let ts_resp = http
             .get(format!("http://{rev_addr}/ts/echo"))
+            .header("x-latch-lease", &tok_ts)
             .send()
             .await?;
         assert_eq!(ts_resp.status(), StatusCode::OK);
@@ -1431,18 +1700,44 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     }
     assert_eq!(upstream_state.ts_exchange_calls.load(Ordering::SeqCst), 1);
 
-    // 14. OAuth capture/reseal: matched route replaces with stable placeholders;
-    // unmatched route containing token-like fields fails closed with 502 when capture guard active!
+    // 14. S17: OAuth capture/reseal masks access_token, refresh_token, AND id_token,
+    // swaps the captured placeholder back on outbound requests, AND survives rebuild_runtime_bindings!
     let oauth_cap_resp = http
         .post(format!("http://{rev_addr}/oauth-cap/oauth/token"))
+        .header("x-latch-lease", &tok_oauth)
         .send()
         .await?;
     assert_eq!(oauth_cap_resp.status(), StatusCode::OK);
-    let oauth_body = oauth_cap_resp.text().await?;
-    assert!(!oauth_body.contains("real-oauth-at-777777"));
-    assert!(!oauth_body.contains("real-oauth-rt-888888"));
-    assert!(oauth_body.contains("latch_oauth_at_"));
-    assert!(oauth_body.contains("latch_oauth_rt_"));
+    let oauth_body: serde_json::Value = oauth_cap_resp.json().await?;
+    let captured_at_ph = oauth_body["access_token"]
+        .as_str()
+        .ok_or("missing access_token placeholder")?
+        .to_owned();
+    let captured_rt_ph = oauth_body["refresh_token"]
+        .as_str()
+        .ok_or("missing refresh_token placeholder")?
+        .to_owned();
+    let captured_id_ph = oauth_body["id_token"]
+        .as_str()
+        .ok_or("missing id_token placeholder")?
+        .to_owned();
+    assert!(captured_at_ph.starts_with("latch_oauth_at_"));
+    assert!(captured_rt_ph.starts_with("latch_oauth_rt_"));
+    assert!(captured_id_ph.starts_with("latch_oauth_id_"));
+    assert_ne!(captured_at_ph, "real-oauth-at-777777");
+    assert_ne!(captured_id_ph, "real-oauth-id-999999");
+
+    // Rebuild runtime bindings and verify captured OAuth token + runtime redactor survive (S17)!
+    daemon.state().rebuild_runtime_bindings()?;
+    let oauth_use_resp = http
+        .get(format!("http://{rev_addr}/oauth-cap/echo"))
+        .header("x-latch-lease", &tok_oauth)
+        .header("Authorization", format!("Bearer {captured_at_ph}"))
+        .send()
+        .await?;
+    assert_eq!(oauth_use_resp.status(), StatusCode::OK);
+    let oauth_use_json: serde_json::Value = oauth_use_resp.json().await?;
+    assert_eq!(oauth_use_json["auth_matches_captured_oauth"], true);
 
     // Enable global OAuth capture guard and prove unmatched token response fails closed with 502
     if let Ok(mut rt) = daemon.state().proxy_routing.write() {
@@ -1450,6 +1745,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     }
     let unmatched_502 = http
         .get(format!("http://{rev_addr}/oauth-raw/unmatched-leak"))
+        .header("x-latch-lease", &tok_unmatched)
         .send()
         .await?;
     assert_eq!(unmatched_502.status(), StatusCode::BAD_GATEWAY);
@@ -1457,7 +1753,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         rt.global_oauth_capture_guard = false;
     }
 
-    // 15. `ssh-mldsa44-ed25519` SSH agent signing with `session-bind@openssh.com`
+    // 15. S2: `ssh-mldsa44-ed25519` SSH agent signing with real cryptographic `session-bind@openssh.com`
     let mut ssh_client = SshAgentClient::connect(daemon.ssh_agent_socket_path()).await?;
     let idents = ssh_client.request_identities().await?;
     assert_eq!(idents.len(), 1);
@@ -1465,10 +1761,8 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     assert_eq!(ssh_comment, "oracle-pq-e2e");
 
     let ssh_session_id = b"ssh-session-id-xyz-001";
-    let mut userauth = Vec::new();
-    write_ssh_bytes(&mut userauth, ssh_session_id);
-    userauth.push(50); // SSH_MSG_USERAUTH_REQUEST
-    write_ssh_bytes(&mut userauth, b"kgriset");
+    let userauth =
+        build_userauth_sign_payload(ssh_session_id, "kgriset", "ssh-connection", ssh_key_blob);
 
     // Denied without session-bind
     assert!(ssh_client.sign(ssh_key_blob, &userauth, 0).await.is_err());
@@ -1479,23 +1773,36 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
             .await
             .is_err()
     );
-    // Denied for rogue host key
+    // Denied for forged session-bind signature!
+    assert!(
+        ssh_client
+            .session_bind(&allowed_ssh_host_key, ssh_session_id, b"forged-sig", false)
+            .await
+            .is_err()
+    );
+    // Denied for rogue host key (valid signature, but host key not in allowlist; separate client since rebind is forbidden!)
+    {
+        let mut rogue_client = SshAgentClient::connect(daemon.ssh_agent_socket_path()).await?;
+        let rogue_sig =
+            rogue_host_key.sign_ssh(ssh_session_id, latch_crypto::ssh_keys::RsaHashAlg::Sha512)?;
+        rogue_client
+            .session_bind(&rogue_ssh_host_key, ssh_session_id, &rogue_sig, false)
+            .await?;
+        assert!(rogue_client.sign(ssh_key_blob, &userauth, 0).await.is_err());
+    }
+    // Succeeds for allowlisted host key with valid host signature, and hybrid ML-DSA-44 + Ed25519 signature verifies!
+    let allowed_sig =
+        allowed_host_key.sign_ssh(ssh_session_id, latch_crypto::ssh_keys::RsaHashAlg::Sha512)?;
     ssh_client
-        .session_bind(&rogue_ssh_host_key, ssh_session_id, b"sig", false)
-        .await?;
-    assert!(ssh_client.sign(ssh_key_blob, &userauth, 0).await.is_err());
-    // Succeeds for allowlisted host key and hybrid ML-DSA-44 + Ed25519 signature verifies!
-    ssh_client
-        .session_bind(&allowed_ssh_host_key, ssh_session_id, b"sig", false)
+        .session_bind(&allowed_ssh_host_key, ssh_session_id, &allowed_sig, false)
         .await?;
     let hybrid_sig = ssh_client.sign(ssh_key_blob, &userauth, 0).await?;
     bw.ssh_pub_key
         .verify_ssh_signature(&userauth, &hybrid_sig)?;
 
-    // 16. Tier 2 signed capability approval + domain-separation forgery check + thread-settle revocation
+    // 16. Tier 2 signed capability approval + T3 `elevation.sock` result check + thread-settle revocation
     let denied_before = http
         .post(format!("http://{rev_addr}/cf-write/echo"))
-        .header("X-Latch-Session", "thread-tier2")
         .header("Authorization", format!("Bearer {TIER2_PLACEHOLDER}"))
         .send()
         .await?;
@@ -1517,6 +1824,11 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     .await?;
     assert_eq!(req_resp.code, DecisionCode::NeedsApproval);
     let req_id = req_resp.request_id.ok_or("missing request_id")?;
+    // S20: Request IDs are high-entropy random hex (`r_<32 hex chars>`)
+    assert!(
+        req_id.starts_with("r_") && req_id.len() >= 18,
+        "expected random high-entropy request_id, got {req_id}"
+    );
 
     // Wait for mock T3 responder to sign with real P-256 key and latchd to verify & mint lease
     let wait_resp = rpc_agent(
@@ -1529,20 +1841,27 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     )
     .await?;
     assert_eq!(wait_resp.code, DecisionCode::Ok);
-    match wait_resp.payload {
-        Some(AgentResponsePayload::LeaseGranted { lease }) => {
+    let tier2_token = match wait_resp.payload {
+        Some(AgentResponsePayload::LeaseGranted { lease, lease_token }) => {
             assert_eq!(
                 lease.approved_by_key_id.as_deref(),
                 Some(enrolled_key_id.as_str())
             );
+            lease_token.ok_or("expected minted lease_token on Tier 2 approval")?
         }
         other => return Err(format!("expected LeaseGranted, got {other:?}").into()),
-    }
+    };
+    // S4: Confirm mock T3 relay received `{"type":"result","outcome":"approved"}`!
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        t3_outcomes.lock().map(|g| g.clone()).unwrap_or_default(),
+        vec!["approved".to_owned()]
+    );
 
-    // Now the Tier 2 proxy request succeeds!
+    // Now the Tier 2 proxy request succeeds with its minted `x-latch-lease`!
     let allowed_after = http
         .post(format!("http://{rev_addr}/cf-write/echo"))
-        .header("X-Latch-Session", "thread-tier2")
+        .header("x-latch-lease", &tier2_token)
         .header("Authorization", format!("Bearer {TIER2_PLACEHOLDER}"))
         .send()
         .await?;
@@ -1550,7 +1869,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     let t2_json: serde_json::Value = allowed_after.json().await?;
     assert_eq!(t2_json["auth_matches_tier2"], true);
 
-    // Unsigned `revoke_thread` revokes all leases for `thread-tier2` immediately!
+    // Unsigned `revoke_thread` revokes all leases for `thread-tier2` immediately AND returns `ok: true` (S23)!
     let rev_thread = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::RevokeThread {
@@ -1559,6 +1878,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     )
     .await?;
     assert_eq!(rev_thread.code, DecisionCode::Ok);
+    assert!(rev_thread.ok, "S23: RevokeThread must include `ok: true`");
     assert_eq!(
         rev_thread
             .details
@@ -1569,7 +1889,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
 
     let denied_after_revoke = http
         .post(format!("http://{rev_addr}/cf-write/echo"))
-        .header("X-Latch-Session", "thread-tier2")
+        .header("x-latch-lease", &tier2_token)
         .header("Authorization", format!("Bearer {TIER2_PLACEHOLDER}"))
         .send()
         .await?;
@@ -1796,5 +2116,937 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     let _ = http_up_stop.send(());
     let _ = https_up_stop.send(());
     let _ = t3_stop.send(());
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_r1_security_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let sock_dir = tmp.path().join("run");
+    let keys_dir = tmp.path().join("keys");
+    std::fs::create_dir(&keys_dir)?;
+    std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o755))?;
+
+    // Enroll a real P-256 hardware key for manual DeliverApproval & replay/S3/S8/S9 tests
+    let signing_key = SigningKey::random(&mut OsRng);
+    let spki = signing_key.verifying_key().to_public_key_der()?;
+    let enrolled_key_id = key_id(spki.as_bytes());
+    let key_file = KeyFile {
+        version: 1,
+        key_id: enrolled_key_id.clone(),
+        alg: "es256".to_owned(),
+        public_key: b64::encode(spki.as_bytes()),
+        label: "Regression Key".to_owned(),
+        security_level: "strongbox".to_owned(),
+        enrolled_at: "2026-12-11T00:00:00Z".to_owned(),
+        attestation_summary: None,
+        webauthn: None,
+        synced: false,
+        aaguid: None,
+    };
+    let kf_path = keys_dir.join(format!("{enrolled_key_id}.json"));
+    std::fs::write(&kf_path, serde_json::to_vec(&key_file)?)?;
+    std::fs::set_permissions(&kf_path, std::fs::Permissions::from_mode(0o644))?;
+
+    // Spawn a mock upstream HTTP server
+    let mut rng = OsRng;
+    let dummy_rsa = RsaPrivateKey::new(&mut rng, 2048)?;
+    let dummy_pub = RsaPublicKey::from(&dummy_rsa);
+    let upstream_state = Arc::new(MockUpstreamState {
+        oci_pub: dummy_pub.clone(),
+        gh_pub: dummy_pub,
+        gh_mint_calls: AtomicUsize::new(0),
+        ts_exchange_calls: AtomicUsize::new(0),
+    });
+    let (http_up_addr, http_up_stop) = spawn_mock_http_upstream(upstream_state).await?;
+
+    // Spawn a mock betake_cookie_socket speaking PROTOCOL.md §2.5 `read_domain_cookies` (S14)
+    let cookie_sock = tmp.path().join("betake-cookies.sock");
+    let cookie_mode = Arc::new(AtomicUsize::new(0)); // 0 = valid, 1 = expired
+    let cookie_mode_srv = Arc::clone(&cookie_mode);
+    let cookie_listener = UnixListener::bind(&cookie_sock)?;
+    let (cookie_stop, mut cookie_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut cookie_rx => break,
+                accepted = cookie_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let mode = cookie_mode_srv.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let Ok(BetakeRequest::ReadDomainCookies(req)) = decode_ndjson_line::<BetakeRequest>(&line) else {
+                            return;
+                        };
+                        let resp = if mode == 0 {
+                            CookieReadResponse::Ok(CookieReadSuccess {
+                                v: 1,
+                                id: req.id,
+                                ok: true,
+                                domain: req.domain.clone(),
+                                cookies: vec![DomainCookie {
+                                    name: "session_id".to_owned(),
+                                    value: "real-brokered-cookie-999".to_owned(),
+                                    domain: req.domain,
+                                    path: "/".to_owned(),
+                                    expires_at: Some(1_900_000_000),
+                                    http_only: true,
+                                    secure: true,
+                                }],
+                                earliest_expires_at: Some(1_900_000_000),
+                            })
+                        } else {
+                            CookieReadResponse::Ok(CookieReadSuccess {
+                                v: 1,
+                                id: req.id,
+                                ok: true,
+                                domain: req.domain.clone(),
+                                cookies: vec![DomainCookie {
+                                    name: "session_id".to_owned(),
+                                    value: "expired-cookie".to_owned(),
+                                    domain: req.domain,
+                                    path: "/".to_owned(),
+                                    expires_at: Some(1_000),
+                                    http_only: true,
+                                    secure: true,
+                                }],
+                                earliest_expires_at: Some(1_000),
+                            })
+                        };
+                        if let Ok(out) = encode_ndjson_line(&resp) {
+                            let _ = w.write_all(out.as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // S16: Verify `latch.toml` with plaintext `master_password` is rejected by `deny_unknown_fields`!
+    let bad_toml = r#"
+[bitwarden]
+base_url = "https://vault.bitwarden.com"
+master_password = "leaked-in-nix-store"
+"#;
+    assert!(
+        toml::from_str::<DaemonConfig>(bad_toml).is_err(),
+        "S16: latch.toml must reject plaintext master_password"
+    );
+
+    // Build capabilities for regression tests
+    let mut cap_t2_methods = cap_base(
+        "s3.methods",
+        CapVerb::HttpProxy,
+        ApprovalTier::SignedApproval,
+    );
+    cap_t2_methods.vault_item_id = Some("item-api".to_owned());
+    cap_t2_methods.service_prefix = Some("s3".to_owned());
+    cap_t2_methods.port = Some(http_up_addr.port());
+    cap_t2_methods.signer = SignerKind::PlaceholderSwap;
+    cap_t2_methods.placeholder = Some(API_PLACEHOLDER.to_owned());
+    cap_t2_methods.methods = vec!["GET".to_owned(), "POST".to_owned()];
+
+    // S5: AWS S3 cap WITHOUT endpoint_override, pinned to s3.us-east-1.amazonaws.com!
+    let mut cap_aws_pinned = cap_base("s5.aws.s3", CapVerb::SignAws, ApprovalTier::Auto);
+    cap_aws_pinned.vault_item_id = Some("item-aws".to_owned());
+    cap_aws_pinned.service_prefix = Some("aws-pin".to_owned());
+    cap_aws_pinned.scheme = "https".to_owned();
+    cap_aws_pinned.host = Some("s3.us-east-1.amazonaws.com".to_owned());
+    cap_aws_pinned.signer = SignerKind::Aws;
+    cap_aws_pinned.aws_region = Some("us-east-1".to_owned());
+    cap_aws_pinned.aws_service = Some("s3".to_owned());
+
+    // S9 & S21: Tier 2 BrowserFill capability
+    let mut cap_fill_t2 = cap_base(
+        "s9.browser",
+        CapVerb::BrowserFill,
+        ApprovalTier::SignedApproval,
+    );
+    cap_fill_t2.vault_item_id = Some("item-console".to_owned());
+    cap_fill_t2.browser_fillable = true;
+    cap_fill_t2.host = None;
+    cap_fill_t2.methods = Vec::new();
+
+    // S10: BodyField JSON placeholder substitution capability
+    let mut cap_body = cap_base("s10.body", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_body.vault_item_id = Some("item-api".to_owned());
+    cap_body.service_prefix = Some("body".to_owned());
+    cap_body.port = Some(http_up_addr.port());
+    cap_body.signer = SignerKind::PlaceholderSwap;
+    cap_body.placeholder = Some("ph".to_owned()); // Much shorter than REAL_API_SECRET!
+    cap_body.slot_body_field = Some("api_key".to_owned());
+
+    // S14: Cookie-backed capability
+    let mut cap_cookie = cap_base("s14.cookie", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_cookie.cookie_domain = Some("app.example.com".to_owned());
+    cap_cookie.allowed_cookie_names = vec!["session_id".to_owned()];
+
+    // S1: ExecInject capability
+    let mut cap_exec = cap_base("s1.exec", CapVerb::ExecInject, ApprovalTier::Auto);
+    cap_exec.vault_item_id = Some("item-api".to_owned());
+    cap_exec.env_var = Some("TEST_EXEC_VAR".to_owned());
+    cap_exec.host = None;
+    cap_exec.methods = Vec::new();
+
+    // S25: Metadata echo route
+    let mut cap_meta = cap_base("s25.meta", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_meta.vault_item_id = Some("item-api".to_owned());
+    cap_meta.service_prefix = Some("meta".to_owned());
+    cap_meta.port = Some(http_up_addr.port());
+
+    let cfg = DaemonConfig {
+        daemon: DaemonSection {
+            agent_socket: sock_dir.join("agent.sock"),
+            betake_socket: sock_dir.join("betake.sock"),
+            admin_socket: sock_dir.join("admin.sock"),
+            ssh_agent_socket: sock_dir.join("ssh-agent.sock"),
+            reverse_proxy_addr: "127.0.0.1:0".parse()?,
+            forward_proxy_addr: "127.0.0.1:0".parse()?,
+            vault_db_path: tmp.path().join("vault.sqlite"),
+            audit_log_path: tmp.path().join("audit.jsonl"),
+            audit_head_path: tmp.path().join("audit.head"),
+            keys_dir,
+            backup_dir: None,
+            user: "kgriset".to_owned(),
+            hostname: "macbook-pro".to_owned(),
+            machine_id: b64::encode(&[0x44u8; 32]),
+            t3_elevation_socket: None,
+            betake_cookie_socket: Some(cookie_sock),
+            allow_synced_passkeys: false,
+            allow_loopback_http: false,
+            allow_non_root_keys_dir: true,
+            allow_debugger_attach: true,
+            allow_loopback_proxy_targets: true,
+            strict_forward_proxy: true,
+            global_oauth_capture_guard: false,
+            allowlisted_tunnel_hosts: Vec::new(),
+            agent_allowed_uids: Vec::new(),
+            betake_allowed_uids: Vec::new(),
+            admin_allowed_uids: Vec::new(),
+            ssh_allowed_uids: vec![9999],
+            agent_socket_group: None,
+            agent_socket_mode: Some(0o600),
+            ssh_socket_mode: Some(0o600),
+            age_se_identity_path: None,
+            sealed_master_key_path: None,
+        },
+        bitwarden: None,
+        capabilities: vec![
+            cap_t2_methods,
+            cap_aws_pinned,
+            cap_fill_t2,
+            cap_body,
+            cap_cookie,
+            cap_exec,
+            cap_meta,
+        ],
+    };
+
+    let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
+    let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
+    let rev_addr = daemon.reverse_proxy_addr();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    // S19: Verify socket dir is `0700` and sockets are `0600`!
+    assert_eq!(
+        std::fs::metadata(&sock_dir)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(daemon.agent_socket_path())?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(daemon.ssh_agent_socket_path())?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // S12: Verify `ssh_allowed_uids` blocks non-allowlisted peer UIDs!
+    assert!(
+        daemon
+            .state()
+            .is_peer_allowed(&latch_platform::PeerIdentity {
+                uid: 9999,
+                gid: 0,
+                pid: Some(123),
+                audit_token_bytes: None,
+            })
+    );
+    assert!(
+        !daemon
+            .state()
+            .is_peer_allowed(&latch_platform::PeerIdentity {
+                uid: 8888,
+                gid: 0,
+                pid: Some(124),
+                audit_token_bytes: None,
+            })
+    );
+
+    // Populate vault items including metadata fields (S25)
+    daemon
+        .state()
+        .store_vault_item(&latch_bitwarden::VaultItem {
+            id: "item-api".to_owned(),
+            cipher_type: 1,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            organization_id: None,
+            folder_id: None,
+            collection_ids: vec!["col-agents".to_owned()],
+            browser_fillable: false,
+            name: "API Item".to_owned(),
+            notes: None,
+            login: Some(latch_bitwarden::DecryptedLogin {
+                username: Some("api".to_owned()),
+                password: Some(REAL_API_SECRET.to_owned()),
+                totp: None,
+                uris: Vec::new(),
+                passkeys: Vec::new(),
+            }),
+            fields: vec![
+                latch_bitwarden::DecryptedField {
+                    name: "app_id".to_owned(),
+                    value: "12345".to_owned(),
+                    field_type: 0,
+                },
+                latch_bitwarden::DecryptedField {
+                    name: "installation_id".to_owned(),
+                    value: "99".to_owned(),
+                    field_type: 0,
+                },
+                latch_bitwarden::DecryptedField {
+                    name: "region".to_owned(),
+                    value: "us-east-1".to_owned(),
+                    field_type: 0,
+                },
+                latch_bitwarden::DecryptedField {
+                    name: "oci_key_id".to_owned(),
+                    value: OCI_KEY_ID.to_owned(),
+                    field_type: 0,
+                },
+            ],
+        })?;
+    daemon
+        .state()
+        .store_vault_item(&latch_bitwarden::VaultItem {
+            id: "item-aws".to_owned(),
+            cipher_type: 1,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            organization_id: None,
+            folder_id: None,
+            collection_ids: vec!["col-agents".to_owned()],
+            browser_fillable: false,
+            name: "AWS Item".to_owned(),
+            notes: None,
+            login: Some(latch_bitwarden::DecryptedLogin {
+                username: Some(AWS_ACCESS_KEY.to_owned()),
+                password: Some(AWS_SECRET_KEY.to_owned()),
+                totp: None,
+                uris: Vec::new(),
+                passkeys: Vec::new(),
+            }),
+            fields: Vec::new(),
+        })?;
+    daemon
+        .state()
+        .store_vault_item(&latch_bitwarden::VaultItem {
+            id: "item-console".to_owned(),
+            cipher_type: 1,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            organization_id: None,
+            folder_id: None,
+            collection_ids: vec!["col-agents".to_owned()],
+            browser_fillable: true,
+            name: "Console".to_owned(),
+            notes: None,
+            login: Some(latch_bitwarden::DecryptedLogin {
+                username: Some("alice".to_owned()),
+                password: Some("console-pass-99".to_owned()),
+                totp: None,
+                uris: vec!["https://console.example.com".to_owned()],
+                passkeys: vec![latch_bitwarden::DecryptedPasskey {
+                    credential_id: "pk-cred-1".to_owned(),
+                    rp_id: "console.example.com".to_owned(),
+                    user_handle: "uh-1".to_owned(),
+                    private_key_pkcs8: "pkcs8-1".to_owned(),
+                    sign_count: 1,
+                }],
+            }),
+            fields: Vec::new(),
+        })?;
+
+    // S1: Empty session_id rejected on ExecEnv!
+    let empty_exec = rpc_agent(
+        daemon.agent_socket_path(),
+        "",
+        AgentRequest::ExecEnv {
+            cap_ids: vec![CapId::new("s1.exec")?],
+            command: vec!["/bin/true".to_owned()],
+        },
+    )
+    .await?;
+    assert_ne!(empty_exec.code, DecisionCode::Ok);
+
+    // S3: Reject widening host or methods overrides in RequestApproval!
+    let widen_host = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-s3",
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new("s3.methods")?,
+            verb: CapVerb::HttpProxy,
+            purpose: "try widen host".to_owned(),
+            host: Some("https://evil.example.com/**".to_owned()),
+            methods: None,
+            ttl_secs: None,
+            max_uses: None,
+        },
+    )
+    .await?;
+    assert_eq!(widen_host.code, DecisionCode::Denied);
+
+    let widen_methods = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-s3",
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new("s3.methods")?,
+            verb: CapVerb::HttpProxy,
+            purpose: "try widen methods".to_owned(),
+            host: None,
+            methods: Some(vec!["DELETE".to_owned()]),
+            ttl_secs: None,
+            max_uses: None,
+        },
+    )
+    .await?;
+    assert_eq!(widen_methods.code, DecisionCode::Denied);
+
+    // S3 + S8: Request GET-only lease, approve via DeliverApproval, verify replay fails (S8),
+    // verify GET succeeds and POST is REJECTED with 403 (S3)!
+    let req_get = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-s3",
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new("s3.methods")?,
+            verb: CapVerb::HttpProxy,
+            purpose: "read only".to_owned(),
+            host: None,
+            methods: Some(vec!["GET".to_owned()]),
+            ttl_secs: Some(300),
+            max_uses: Some(5),
+        },
+    )
+    .await?;
+    assert_eq!(req_get.code, DecisionCode::NeedsApproval);
+    let req_get_id = req_get.request_id.ok_or("missing req_get_id")?;
+    let payload_bytes = daemon
+        .state()
+        .pending_payload_bytes(&req_get_id)
+        .ok_or("missing pending payload")?;
+    let sig: DerSignature =
+        signing_key.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &payload_bytes));
+    let approval_resp = ApprovalResponse {
+        key_id: enrolled_key_id.clone(),
+        alg: "es256-der".to_owned(),
+        signature: b64::encode(sig.as_bytes()),
+        webauthn: None,
+    };
+    let deliver_ok = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::DeliverApproval {
+            request_id: req_get_id.clone(),
+            payload_b64url: b64::encode(&payload_bytes),
+            response: approval_resp.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(deliver_ok.code, DecisionCode::Ok);
+
+    // S8: Replaying the exact same signed approval MUST be rejected!
+    let deliver_replay = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::DeliverApproval {
+            request_id: req_get_id.clone(),
+            payload_b64url: b64::encode(&payload_bytes),
+            response: approval_resp,
+        },
+    )
+    .await?;
+    assert_eq!(deliver_replay.code, DecisionCode::Denied);
+
+    let wait_get = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-s3",
+        AgentRequest::WaitApproval {
+            request_id: req_get_id,
+            timeout_secs: 5,
+        },
+    )
+    .await?;
+    let get_only_token = match wait_get.payload {
+        Some(AgentResponsePayload::LeaseGranted {
+            lease_token: Some(t),
+            ..
+        }) => t,
+        other => return Err(format!("expected GET-only LeaseGranted, got {other:?}").into()),
+    };
+
+    // GET succeeds...
+    assert_eq!(
+        http.get(format!("http://{rev_addr}/s3/echo"))
+            .header("x-latch-lease", &get_only_token)
+            .header("Authorization", format!("Bearer {API_PLACEHOLDER}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    // ...POST MUST be rejected with 403!
+    assert_eq!(
+        http.post(format!("http://{rev_addr}/s3/echo"))
+            .header("x-latch-lease", &get_only_token)
+            .header("Authorization", format!("Bearer {API_PLACEHOLDER}"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // S5: AWS S3-scoped cap attempting to sign for `iam` or `sts` or disallowed region MUST return 403!
+    let tok_aws_pin = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "sess-s5",
+        "s5.aws.s3",
+        CapVerb::SignAws,
+    )
+    .await?;
+    for bad_cred in [
+        "AWS4-HMAC-SHA256 Credential=DUMMY/20261211/us-east-1/iam/aws4_request, SignedHeaders=host, Signature=deadbeef",
+        "AWS4-HMAC-SHA256 Credential=DUMMY/20261211/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=deadbeef",
+        "AWS4-HMAC-SHA256 Credential=DUMMY/20261211/ap-south-1/s3/aws4_request, SignedHeaders=host, Signature=deadbeef",
+    ] {
+        let resp = http
+            .get(format!("http://{rev_addr}/aws-pin/bucket/obj"))
+            .header("x-latch-lease", &tok_aws_pin)
+            .header("Authorization", bad_cred)
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "S5: expected 403 for {bad_cred}"
+        );
+    }
+
+    // S6: Empty backup material rejected; raw 32-byte key backup writes 0600 & restores!
+    let backup_file = tmp.path().join("raw-key.latch");
+    let bad_backup = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::Backup {
+            output_path: backup_file.display().to_string(),
+            material: BackupMaterial {
+                passphrase: None,
+                raw_key_b64url: None,
+            },
+        },
+    )
+    .await?;
+    assert_eq!(bad_backup.code, DecisionCode::Denied);
+    assert!(!backup_file.exists());
+
+    let raw_key_b64 = b64::encode(&[0x77u8; 32]);
+    let ok_backup = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::Backup {
+            output_path: backup_file.display().to_string(),
+            material: BackupMaterial {
+                passphrase: None,
+                raw_key_b64url: Some(raw_key_b64.clone()),
+            },
+        },
+    )
+    .await?;
+    assert_eq!(ok_backup.code, DecisionCode::Ok);
+    assert_eq!(
+        std::fs::metadata(&backup_file)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let ok_import = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::ImportBackup {
+            input_path: backup_file.display().to_string(),
+            material: BackupMaterial {
+                passphrase: None,
+                raw_key_b64url: Some(raw_key_b64),
+            },
+        },
+    )
+    .await?;
+    assert_eq!(ok_import.code, DecisionCode::Ok);
+
+    // S9: Signed BrowserFill lease bound to `(origin, item_id, nonce)` rejects mismatched nonce
+    // and succeeds for exact tuple!
+    let nonce_a = b64::encode(&[0xA1u8; 32]);
+    let nonce_b = b64::encode(&[0xB2u8; 32]);
+    let fill_needs: ResolveFillResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: "s9-1".to_owned(),
+            origin: "https://console.example.com".to_owned(),
+            frame_origin: "https://console.example.com".to_owned(),
+            form_action_origin: "https://console.example.com".to_owned(),
+            item_id: "item-console".to_owned(),
+            fields: vec!["password".to_owned()],
+            purpose: "bound fill".to_owned(),
+            session_id: "sess-s9".to_owned(),
+            tab_id: "tab-1".to_owned(),
+            nonce: nonce_a.clone(),
+        }),
+    )
+    .await?;
+    let fill_req_id = match fill_needs {
+        ResolveFillResponse::Err(e) => {
+            assert_eq!(e.code, FillFailureCode::NeedsApproval);
+            e.request_id.ok_or("missing request_id for s9 fill")?
+        }
+        ResolveFillResponse::Ok(_) => return Err("expected NeedsApproval for Tier 2 fill".into()),
+    };
+    let fill_payload = daemon
+        .state()
+        .pending_payload_bytes(&fill_req_id)
+        .ok_or("missing fill payload")?;
+    let fill_sig: DerSignature =
+        signing_key.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &fill_payload));
+    assert_eq!(
+        rpc_admin(
+            daemon.admin_socket_path(),
+            AdminRequest::DeliverApproval {
+                request_id: fill_req_id,
+                payload_b64url: b64::encode(&fill_payload),
+                response: ApprovalResponse {
+                    key_id: enrolled_key_id.clone(),
+                    alg: "es256-der".to_owned(),
+                    signature: b64::encode(fill_sig.as_bytes()),
+                    webauthn: None,
+                },
+            },
+        )
+        .await?
+        .code,
+        DecisionCode::Ok
+    );
+
+    // Mismatched nonce MUST fail (NeedsApproval / cannot consume lease bound to nonce_a)!
+    let fill_wrong_nonce: ResolveFillResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: "s9-2".to_owned(),
+            origin: "https://console.example.com".to_owned(),
+            frame_origin: "https://console.example.com".to_owned(),
+            form_action_origin: "https://console.example.com".to_owned(),
+            item_id: "item-console".to_owned(),
+            fields: vec!["password".to_owned()],
+            purpose: "wrong nonce".to_owned(),
+            session_id: "sess-s9".to_owned(),
+            tab_id: "tab-1".to_owned(),
+            nonce: nonce_b,
+        }),
+    )
+    .await?;
+    assert!(matches!(fill_wrong_nonce, ResolveFillResponse::Err(_)));
+
+    // Exact `(origin, item_id, nonce_a)` succeeds!
+    let fill_exact: ResolveFillResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: "s9-3".to_owned(),
+            origin: "https://console.example.com".to_owned(),
+            frame_origin: "https://console.example.com".to_owned(),
+            form_action_origin: "https://console.example.com".to_owned(),
+            item_id: "item-console".to_owned(),
+            fields: vec!["password".to_owned()],
+            purpose: "exact bound fill".to_owned(),
+            session_id: "sess-s9".to_owned(),
+            tab_id: "tab-1".to_owned(),
+            nonce: nonce_a,
+        }),
+    )
+    .await?;
+    assert!(matches!(fill_exact, ResolveFillResponse::Ok(_)));
+
+    // S21: `resolve_passkey` rejects `rp_id` that does not cover `origin`!
+    let bad_rpid: ResolvePasskeyResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolvePasskey(ResolvePasskeyRequest {
+            v: 1,
+            id: "s21-1".to_owned(),
+            origin: "https://console.example.com".to_owned(),
+            rp_id: "evil.example.org".to_owned(),
+            item_id: "item-console".to_owned(),
+            purpose: "bad rp_id".to_owned(),
+            session_id: "sess-s21".to_owned(),
+            nonce: b64::encode(&[0xC3u8; 32]),
+        }),
+    )
+    .await?;
+    match bad_rpid {
+        ResolvePasskeyResponse::Err(e) => assert_eq!(e.code, FillFailureCode::OriginMismatch),
+        ResolvePasskeyResponse::Ok(_) => return Err("S21: mismatched rp_id must fail".into()),
+    }
+
+    // S10: Surgical BodyField JSON substitution with different-length secret recomputes exact Content-Length
+    // and rejects placeholder exfiltration in a second JSON field!
+    let tok_body = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "sess-s10",
+        "s10.body",
+        CapVerb::HttpProxy,
+    )
+    .await?;
+    let body_ok = http
+        .post(format!("http://{rev_addr}/body/body-echo"))
+        .header("x-latch-lease", &tok_body)
+        .header("Content-Type", "application/json")
+        .body(r#"{"api_key":"ph","other":"safe"}"#)
+        .send()
+        .await?;
+    assert_eq!(body_ok.status(), StatusCode::OK);
+    let body_json: serde_json::Value = body_ok.json().await?;
+    assert_eq!(body_json["api_key_matches"], true);
+    assert_eq!(body_json["other_field"], "safe");
+    assert_eq!(
+        body_json["content_length_header"], body_json["actual_body_len"],
+        "S10: Content-Length must be recomputed to exact new byte length"
+    );
+
+    let body_exfil = http
+        .post(format!("http://{rev_addr}/body/body-echo"))
+        .header("x-latch-lease", &tok_body)
+        .header("Content-Type", "application/json")
+        .body(r#"{"api_key":"ph","other":"ph"}"#)
+        .send()
+        .await?;
+    assert_eq!(
+        body_exfil.status(),
+        StatusCode::FORBIDDEN,
+        "S10: placeholder outside bound field must be rejected"
+    );
+
+    // S14: Real betake cookie brokering via `betake_cookie_socket`!
+    let reauth_ok = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-s14",
+        AgentRequest::Reauth {
+            cap_id: CapId::new("s14.cookie")?,
+        },
+    )
+    .await?;
+    assert_eq!(reauth_ok.code, DecisionCode::Ok);
+    match reauth_ok.payload {
+        Some(AgentResponsePayload::ReauthStarted { expires_at, .. }) => {
+            assert_eq!(expires_at, Some(1_900_000_000));
+        }
+        other => return Err(format!("S14: expected ReauthStarted, got {other:?}").into()),
+    }
+    cookie_mode.store(1, Ordering::SeqCst);
+    let reauth_expired = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-s14",
+        AgentRequest::Reauth {
+            cap_id: CapId::new("s14.cookie")?,
+        },
+    )
+    .await?;
+    assert_eq!(reauth_expired.code, DecisionCode::ReauthRequired);
+
+    // S20: Denial cooldown keyed by caller UID (rotating session_id does NOT bypass cooldown!)
+    // Also verify S8: delivering approval after denial is rejected!
+    let req_deny = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-cd-1",
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new("s3.methods")?,
+            verb: CapVerb::HttpProxy,
+            purpose: "will be denied".to_owned(),
+            host: None,
+            methods: Some(vec!["GET".to_owned()]),
+            ttl_secs: Some(60),
+            max_uses: Some(1),
+        },
+    )
+    .await?;
+    let deny_req_id = req_deny.request_id.ok_or("missing deny_req_id")?;
+    let deny_payload = daemon
+        .state()
+        .pending_payload_bytes(&deny_req_id)
+        .ok_or("missing deny payload")?;
+    daemon
+        .state()
+        .deny_pending_approval(&deny_req_id, "user denied");
+    // S8: Delivering a valid signature after denial MUST be rejected!
+    let deny_sig: DerSignature =
+        signing_key.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &deny_payload));
+    assert_eq!(
+        rpc_admin(
+            daemon.admin_socket_path(),
+            AdminRequest::DeliverApproval {
+                request_id: deny_req_id,
+                payload_b64url: b64::encode(&deny_payload),
+                response: ApprovalResponse {
+                    key_id: enrolled_key_id,
+                    alg: "es256-der".to_owned(),
+                    signature: b64::encode(deny_sig.as_bytes()),
+                    webauthn: None,
+                },
+            },
+        )
+        .await?
+        .code,
+        DecisionCode::Denied
+    );
+    // S20: Requesting the same cap with a BRAND-NEW session_id from the same UID hits cooldown!
+    let req_rotated = rpc_agent(
+        daemon.agent_socket_path(),
+        "sess-cd-2-rotated",
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new("s3.methods")?,
+            verb: CapVerb::HttpProxy,
+            purpose: "try bypassing cooldown by rotating session_id".to_owned(),
+            host: None,
+            methods: Some(vec!["GET".to_owned()]),
+            ttl_secs: Some(60),
+            max_uses: Some(1),
+        },
+    )
+    .await?;
+    assert_eq!(req_rotated.code, DecisionCode::Denied);
+    assert!(
+        req_rotated
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("cooldown")),
+        "S20: expected UID-keyed cooldown, got {req_rotated:?}"
+    );
+
+    // S25: Metadata fields (`app_id`, `installation_id`, `region`, `oci_key_id`) are NOT redacted!
+    let tok_meta = mint_auto_lease(
+        daemon.agent_socket_path(),
+        "sess-s25",
+        "s25.meta",
+        CapVerb::HttpProxy,
+    )
+    .await?;
+    let meta_resp = http
+        .get(format!("http://{rev_addr}/meta/metadata-echo"))
+        .header("x-latch-lease", &tok_meta)
+        .send()
+        .await?;
+    assert_eq!(meta_resp.status(), StatusCode::OK);
+    let meta_text = meta_resp.text().await?;
+    assert!(meta_text.contains("app_id=12345"));
+    assert!(meta_text.contains("installation_id=99"));
+    assert!(meta_text.contains("region=us-east-1"));
+    assert!(meta_text.contains(OCI_KEY_ID));
+
+    // S26: Proxy audit event records the authenticated lease's `caller_uid` (not daemon's own UID)!
+    let distinct_uid: u32 = 42_424;
+    let distinct_tok = match daemon.state().request_capability(
+        distinct_uid,
+        "sess-s26",
+        CapId::new("s25.meta")?,
+        CapVerb::HttpProxy,
+        None,
+        None,
+        Some(60),
+        Some(5),
+        None,
+    )? {
+        latch_daemon::state::RequestOutcome::Granted { lease_token, .. } => lease_token,
+        latch_daemon::state::RequestOutcome::Pending { .. }
+        | latch_daemon::state::RequestOutcome::Cooldown { .. } => {
+            return Err("expected Granted for S26".into());
+        }
+    };
+    assert_eq!(
+        http.get(format!("http://{rev_addr}/meta/metadata-echo"))
+            .header("x-latch-lease", &distinct_tok)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let audit_contents = std::fs::read_to_string(tmp.path().join("audit.jsonl"))?;
+    let found_distinct_uid = audit_contents.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .is_some_and(|v| {
+                v["session_id"].as_str() == Some("sess-s26")
+                    && v["caller_uid"].as_u64() == Some(u64::from(distinct_uid))
+                    && v["method"].as_str() == Some("GET")
+            })
+    });
+    assert!(
+        found_distinct_uid,
+        "S26: expected proxy audit entry with authenticated lease caller_uid={distinct_uid}"
+    );
+
+    // S4 cancel test: confirm `{"type":"cancel"}` from elevation.sock closes without `result` and denies!
+    let cancel_sock = tmp.path().join("t3-cancel.sock");
+    let cancel_listener = UnixListener::bind(&cancel_sock)?;
+    let saw_result_after_cancel = Arc::new(AtomicUsize::new(0));
+    let saw_res_clone = Arc::clone(&saw_result_after_cancel);
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = cancel_listener.accept().await {
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line).await;
+            let _ = w
+                .write_all(b"{\"type\":\"cancel\",\"reason\":\"interrupted\"}\n")
+                .await;
+            let _ = w.flush().await;
+            let mut extra = String::new();
+            if reader.read_line(&mut extra).await.unwrap_or(0) > 0 {
+                saw_res_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let cancel_outcome = latch_daemon::elevation::exchange_elevation_relay(
+        &cancel_sock,
+        &b64::encode(b"{}"),
+        std::time::Duration::from_secs(5),
+        |_resp| Ok(()),
+    )
+    .await;
+    assert!(matches!(
+        cancel_outcome,
+        latch_daemon::elevation::ElevationRelayOutcome::Cancelled(_)
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        saw_result_after_cancel.load(Ordering::SeqCst),
+        0,
+        "S4: latchd must not send `result` after `cancel`"
+    );
+
+    daemon.shutdown().await;
+    let _ = http_up_stop.send(());
+    let _ = cookie_stop.send(());
     Ok(())
 }

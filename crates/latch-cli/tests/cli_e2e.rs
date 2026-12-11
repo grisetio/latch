@@ -47,12 +47,15 @@ async fn cli_catalog_run_masked_audit_exit_codes_and_mcp_elicitation() -> TestRe
         header_prefix: None,
         oci_key_id: None,
         aws_region: None,
+        aws_allowed_regions: Vec::new(),
         aws_service: None,
         aws_endpoint_override: None,
         github_app_id: None,
         github_installation_id: None,
         github_api_base: None,
         tailscale_api_base: None,
+        cookie_domain: None,
+        allowed_cookie_names: Vec::new(),
         env_var: Some("DEMO_INJECTED_SECRET".to_owned()),
         ssh_allow_sshsig: false,
         ssh_allow_login: false,
@@ -98,6 +101,10 @@ async fn cli_catalog_run_masked_audit_exit_codes_and_mcp_elicitation() -> TestRe
             agent_allowed_uids: Vec::new(),
             betake_allowed_uids: Vec::new(),
             admin_allowed_uids: Vec::new(),
+            ssh_allowed_uids: Vec::new(),
+            agent_socket_group: None,
+            agent_socket_mode: Some(0o600),
+            ssh_socket_mode: Some(0o600),
             age_se_identity_path: None,
             sealed_master_key_path: None,
         },
@@ -252,7 +259,81 @@ async fn cli_catalog_run_masked_audit_exit_codes_and_mcp_elicitation() -> TestRe
     assert_eq!(denied_out.status.code(), Some(4));
     assert!(String::from_utf8(denied_out.stderr)?.starts_with("latch: "));
 
-    // 6. `latch vault lock` -> `latch status` exits with fixed exit code 3 (locked)!
+    // 6. S1 + S11: `latch request` on Auto cap returns `lease_token` and prefers `T3CODE_THREAD_ID` over `T3_THREAD_ID`!
+    let req_out = Command::new(latch_bin)
+        .env("T3CODE_THREAD_ID", "t3code-thread-primary")
+        .env("T3_THREAD_ID", "legacy-thread-fallback")
+        .args([
+            "--agent-socket",
+            &agent_sock,
+            "request",
+            "demo.exec",
+            "--why",
+            "cli regression test",
+            "--json",
+        ])
+        .output()?;
+    assert!(req_out.status.success());
+    let req_json: serde_json::Value = serde_json::from_slice(&req_out.stdout)?;
+    assert!(
+        req_json["payload"]["lease_token"]
+            .as_str()
+            .is_some_and(|t| t.len() >= 32),
+        "expected minted lease_token in LeaseGranted JSON: {req_json}"
+    );
+    assert_eq!(
+        req_json["payload"]["lease"]["thread_id"].as_str(),
+        Some("t3code-thread-primary")
+    );
+
+    // 7. S6: `latch vault backup --passphrase-stdin` writes 0600 file and rejects empty stdin!
+    let backup_path = tmp.path().join("cli-backup.latch");
+    let mut empty_backup = Command::new(latch_bin)
+        .args([
+            "--admin-socket",
+            &admin_sock,
+            "vault",
+            "backup",
+            &backup_path.display().to_string(),
+            "--passphrase-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = empty_backup.stdin.take() {
+        writeln!(stdin)?;
+    }
+    let empty_backup_out = empty_backup.wait_with_output()?;
+    assert!(!empty_backup_out.status.success());
+    assert!(!backup_path.exists());
+
+    let mut good_backup = Command::new(latch_bin)
+        .args([
+            "--admin-socket",
+            &admin_sock,
+            "vault",
+            "backup",
+            &backup_path.display().to_string(),
+            "--passphrase-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = good_backup.stdin.take() {
+        writeln!(stdin, "strong-cli-backup-passphrase-2026")?;
+    }
+    let good_backup_out = good_backup.wait_with_output()?;
+    assert!(
+        good_backup_out.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&good_backup_out.stderr)
+    );
+    let backup_mode = std::fs::metadata(&backup_path)?.permissions().mode() & 0o777;
+    assert_eq!(backup_mode, 0o600);
+
+    // 8. `latch vault lock` -> `latch status` exits with fixed exit code 3 (locked)!
     let lock_out = Command::new(latch_bin)
         .args(["--admin-socket", &admin_sock, "vault", "lock"])
         .output()?;
@@ -263,6 +344,139 @@ async fn cli_catalog_run_masked_audit_exit_codes_and_mcp_elicitation() -> TestRe
         .output()?;
     assert_eq!(locked_status.status.code(), Some(3));
     assert!(String::from_utf8(locked_status.stderr)?.starts_with("latch: "));
+
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_passphrase_unlock_rejects_wrong_passphrase_and_imports_backup() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    std::fs::create_dir(&keys_dir)?;
+    std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o755))?;
+
+    let cfg = DaemonConfig {
+        daemon: DaemonSection {
+            agent_socket: tmp.path().join("agent.sock"),
+            betake_socket: tmp.path().join("betake.sock"),
+            admin_socket: tmp.path().join("admin.sock"),
+            ssh_agent_socket: tmp.path().join("ssh-agent.sock"),
+            reverse_proxy_addr: "127.0.0.1:0".parse()?,
+            forward_proxy_addr: "127.0.0.1:0".parse()?,
+            vault_db_path: tmp.path().join("vault.sqlite"),
+            audit_log_path: tmp.path().join("audit.jsonl"),
+            audit_head_path: tmp.path().join("audit.head"),
+            keys_dir,
+            backup_dir: None,
+            user: "kgriset".to_owned(),
+            hostname: "macbook-pro".to_owned(),
+            machine_id: b64::encode(&[0x22u8; 32]),
+            t3_elevation_socket: None,
+            betake_cookie_socket: None,
+            allow_synced_passkeys: false,
+            allow_loopback_http: false,
+            allow_non_root_keys_dir: true,
+            allow_debugger_attach: true,
+            allow_loopback_proxy_targets: true,
+            strict_forward_proxy: true,
+            global_oauth_capture_guard: false,
+            allowlisted_tunnel_hosts: Vec::new(),
+            agent_allowed_uids: Vec::new(),
+            betake_allowed_uids: Vec::new(),
+            admin_allowed_uids: Vec::new(),
+            ssh_allowed_uids: Vec::new(),
+            agent_socket_group: None,
+            agent_socket_mode: Some(0o600),
+            ssh_socket_mode: Some(0o600),
+            age_se_identity_path: None,
+            sealed_master_key_path: None,
+        },
+        bitwarden: None,
+        capabilities: Vec::new(),
+    };
+
+    // Start locked (no hardware unsealer) to test S7 passphrase KDF + key verification via CLI!
+    let daemon = LatchDaemon::start(cfg, None, None, Vec::new()).await?;
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let agent_sock = daemon.agent_socket_path().display().to_string();
+    let admin_sock = daemon.admin_socket_path().display().to_string();
+
+    // First unlock initializes the Argon2id salt + encrypted key-check sentinel in SQLite.
+    let mut init_unlock = Command::new(latch_bin)
+        .args([
+            "--admin-socket",
+            &admin_sock,
+            "vault",
+            "unlock",
+            "--passphrase-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = init_unlock.stdin.take() {
+        writeln!(stdin, "correct-vault-passphrase-2026")?;
+    }
+    assert!(init_unlock.wait_with_output()?.status.success());
+
+    // Lock, then try wrong passphrase: must fail and remain locked!
+    assert!(
+        Command::new(latch_bin)
+            .args(["--admin-socket", &admin_sock, "vault", "lock"])
+            .output()?
+            .status
+            .success()
+    );
+
+    let mut wrong_unlock = Command::new(latch_bin)
+        .args([
+            "--admin-socket",
+            &admin_sock,
+            "vault",
+            "unlock",
+            "--passphrase-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = wrong_unlock.stdin.take() {
+        writeln!(stdin, "wrong-vault-passphrase")?;
+    }
+    let wrong_out = wrong_unlock.wait_with_output()?;
+    assert!(!wrong_out.status.success());
+
+    // Confirm vault is STILL locked (exit code 3) after wrong passphrase!
+    let still_locked = Command::new(latch_bin)
+        .args(["--agent-socket", &agent_sock, "status"])
+        .output()?;
+    assert_eq!(still_locked.status.code(), Some(3));
+
+    // Unlock again with the correct passphrase: succeeds!
+    let mut right_unlock = Command::new(latch_bin)
+        .args([
+            "--admin-socket",
+            &admin_sock,
+            "vault",
+            "unlock",
+            "--passphrase-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = right_unlock.stdin.take() {
+        writeln!(stdin, "correct-vault-passphrase-2026")?;
+    }
+    assert!(right_unlock.wait_with_output()?.status.success());
+    assert!(
+        Command::new(latch_bin)
+            .args(["--agent-socket", &agent_sock, "status"])
+            .output()?
+            .status
+            .success()
+    );
 
     daemon.shutdown().await;
     Ok(())

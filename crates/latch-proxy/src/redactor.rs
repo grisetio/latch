@@ -16,6 +16,7 @@ struct RegisteredSecret {
     id: String,
     raw: SecretString,
     variants: Vec<Vec<u8>>,
+    runtime: bool,
 }
 
 /// Holds all known real secret values currently in memory along with their encoded variants
@@ -49,11 +50,27 @@ impl SecretRegistry {
     }
 
     pub fn register(&mut self, id: impl Into<String>, value: &SecretString) {
+        self.register_inner(id, value, false);
+    }
+
+    /// Registers a runtime-minted or captured secret (GitHub App token, Tailscale token,
+    /// captured OAuth token, or brokered cookie) that persists across static binding rebuilds
+    /// until `clear()` is called on vault lock.
+    pub fn register_runtime(&mut self, id: impl Into<String>, value: &SecretString) {
+        self.register_inner(id, value, true);
+    }
+
+    fn register_inner(&mut self, id: impl Into<String>, value: &SecretString, runtime: bool) {
         if value.len() < MIN_SECRET_SCAN_LEN {
             return;
         }
         let id = id.into();
-        if self.secrets.iter().any(|s| s.id == id && s.raw == *value) {
+        if let Some(existing) = self
+            .secrets
+            .iter_mut()
+            .find(|s| s.id == id && s.raw == *value)
+        {
+            existing.runtime |= runtime;
             return;
         }
         let variants = compute_secret_variants(value.as_str());
@@ -61,7 +78,33 @@ impl SecretRegistry {
             id,
             raw: value.clone(),
             variants,
+            runtime,
         });
+    }
+
+    /// Replaces static vault-bound secrets while preserving all runtime-minted/captured secrets.
+    pub fn replace_static_from(&mut self, mut static_registry: SecretRegistry) {
+        let mut preserved: Vec<RegisteredSecret> = Vec::new();
+        for entry in self.secrets.drain(..) {
+            if entry.runtime {
+                preserved.push(entry);
+            } else {
+                let mut e = entry;
+                for v in &mut e.variants {
+                    v.zeroize();
+                }
+            }
+        }
+        self.secrets = std::mem::take(&mut static_registry.secrets);
+        for rt in preserved {
+            if !self
+                .secrets
+                .iter()
+                .any(|s| s.id == rt.id && s.raw == rt.raw)
+            {
+                self.secrets.push(rt);
+            }
+        }
     }
 
     pub fn register_str(&mut self, id: impl Into<String>, value: &str) {

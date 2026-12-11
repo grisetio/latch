@@ -240,6 +240,8 @@ pub enum AgentResponsePayload {
     },
     LeaseGranted {
         lease: LeaseSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
     },
     Leases {
         leases: Vec<LeaseSummary>,
@@ -283,6 +285,43 @@ impl fmt::Debug for UnlockMaterial {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct BackupMaterial {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_key_b64url: Option<String>,
+}
+
+impl fmt::Debug for BackupMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupMaterial")
+            .field("has_passphrase", &self.passphrase.is_some())
+            .field("has_raw_key", &self.raw_key_b64url.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct BitwardenSyncCredentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_client_secret: Option<String>,
+}
+
+impl fmt::Debug for BitwardenSyncCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitwardenSyncCredentials")
+            .field("has_master_password", &self.master_password.is_some())
+            .field("has_api_client_id", &self.api_client_id.is_some())
+            .field("has_api_client_secret", &self.api_client_secret.is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AdminRequest {
@@ -290,15 +329,17 @@ pub enum AdminRequest {
         material: UnlockMaterial,
     },
     Lock,
-    Sync,
+    Sync {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<BitwardenSyncCredentials>,
+    },
     Backup {
         output_path: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        material: Option<UnlockMaterial>,
+        material: BackupMaterial,
     },
     ImportBackup {
         input_path: String,
-        material: UnlockMaterial,
+        material: BackupMaterial,
     },
     ListLeases,
     RevokeLease {
@@ -324,6 +365,8 @@ pub enum AdminRequest {
 pub struct AdminResponse {
     pub v: u32,
     pub id: String,
+    #[serde(default)]
+    pub ok: bool,
     pub code: DecisionCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,

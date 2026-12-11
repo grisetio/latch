@@ -53,6 +53,9 @@ pub struct AwsSignerConfig {
     pub session_token: Option<SecretString>,
     pub default_region: String,
     pub default_service: String,
+    /// Optional list of allowed regions (when empty and `endpoint_override` is `None`,
+    /// `policy.host` pins the exact `{service}.{region}.amazonaws.com` host).
+    pub allowed_regions: Vec<String>,
     /// Optional upstream override (`scheme://host:port`) used ONLY in local test configs;
     /// when `None`, upstream host is derived strictly from SigV4 scope (`*.amazonaws.com`).
     pub endpoint_override: Option<String>,
@@ -428,6 +431,7 @@ mod tests {
             session_token: None,
             default_region: "us-east-1".to_owned(),
             default_service: "s3".to_owned(),
+            allowed_regions: Vec::new(),
             endpoint_override: None,
         };
 

@@ -367,4 +367,5 @@ pub struct SyncReport {
     pub items_synced: usize,
     pub items_skipped_out_of_scope: usize,
     pub items_skipped_deleted: usize,
+    pub items_pruned: usize,
 }

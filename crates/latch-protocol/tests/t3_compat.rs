@@ -342,11 +342,11 @@ fn capability_approval_canonical_roundtrip_and_domain_separation() -> TestResult
         session_id: "thread-abc".to_owned(),
         capability: CapabilityApprovalSpec {
             id: CapId::new("cloudflare.dns.write")?,
-            verb: CapVerb::HttpProxy,
+            verb: CapVerb::HttpProxy.as_str().to_owned(),
             target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*".to_owned(),
             methods: vec!["POST".to_owned(), "PUT".to_owned(), "PATCH".to_owned()],
             lease_ttl_secs: 900,
-            max_uses: Some(20),
+            max_uses: 20,
         },
         key_ids: vec![enrolled.key_id.clone()],
     };
@@ -570,5 +570,153 @@ fn protocol_md_wire_examples_roundtrip_exactly() -> TestResult {
     let admin_line = encode_ndjson_line(&admin_env)?;
     let decoded_admin: AdminEnvelope = decode_ndjson_line(&admin_line)?;
     assert_eq!(decoded_admin, admin_env);
+    Ok(())
+}
+
+#[test]
+fn t3code_capability_approval_test_vectors_match() -> TestResult {
+    let fixture = load_fixture()?;
+    let map = build_enrolled_map(&fixture)?;
+    let enrolled_keys = vec![
+        map.get("doBaY6aYDBgHVCShPzJ3LQ")
+            .ok_or("missing enrolled")?
+            .clone(),
+        map.get("xSUbKpia35yr1zVk4gdg9Q")
+            .ok_or("missing webauthn")?
+            .clone(),
+    ];
+
+    // Official `basic` and `no_methods_hostile_text` payloads from t3code/capability-approval.json
+    let basic_b64 = "eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg1MDAsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJicm9rZXJLZXlJZCI6IkVCRVNFeFFWRmhjWUdSb2JIQjBlSHciLCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQtN2MxZiIsImNhcGFiaWxpdHkiOnsiaWQiOiJjbG91ZGZsYXJlLmRucy53cml0ZSIsInZlcmIiOiJodHRwX3Byb3h5IiwidGFyZ2V0IjoiaHR0cHM6Ly9hcGkuY2xvdWRmbGFyZS5jb20vY2xpZW50L3Y0L3pvbmVzLyovZG5zX3JlY29yZHMqIiwibWV0aG9kcyI6WyJQT1NUIiwiUFVUIiwiUEFUQ0giXSwibGVhc2VUdGxTZWNzIjo5MDAsIm1heFVzZXMiOjIwfSwia2V5SWRzIjpbImRvQmFZNmFZREJnSFZDU2hQekozTFEiLCJ4U1ViS3BpYTM1eXIxelZrNGdkZzlRIl19";
+    let basic_bytes = b64::decode(basic_b64).ok_or("bad basic b64")?;
+    let parsed_basic = CapabilityApprovalPayload::from_canonical_bytes(&basic_bytes)?;
+    assert_eq!(parsed_basic.capability.id.as_str(), "cloudflare.dns.write");
+    assert_eq!(parsed_basic.capability.max_uses, 20);
+    assert_eq!(parsed_basic.to_canonical_bytes()?, basic_bytes);
+
+    let hostile_b64 = "eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg1MDAsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJicm9rZXJLZXlJZCI6IkVCRVNFeFFWRmhjWUdSb2JIQjBlSHciLCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQt4oCuZXZpbCIsImNhcGFiaWxpdHkiOnsiaWQiOiJnaXRodWIuYXBwLnRva2VuIiwidmVyYiI6ImV4ZWNfZW52IiwidGFyZ2V0IjoiZ2hcbnJlcG8iLCJtZXRob2RzIjpbXSwibGVhc2VUdGxTZWNzIjo2MCwibWF4VXNlcyI6MX0sImtleUlkcyI6WyJkb0JhWTZhWURCZ0hWQ1NoUHpKM0xRIiwieFNVYktwaWEzNXlyMXpWazRnZGc5USJdfQ";
+    let hostile_bytes = b64::decode(hostile_b64).ok_or("bad hostile b64")?;
+    let parsed_hostile = CapabilityApprovalPayload::from_canonical_bytes(&hostile_bytes)?;
+    assert_eq!(parsed_hostile.capability.verb, "exec_env");
+    assert_eq!(parsed_hostile.capability.max_uses, 1);
+
+    // Invalid parse vectors from t3code/capability-approval.json must all be rejected
+    let invalid_vectors = [
+        // missing_max_uses
+        "eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg1MDAsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJicm9rZXJLZXlJZCI6IkVCRVNFeFFWRmhjWUdSb2JIQjBlSHciLCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQtN2MxZiIsImNhcGFiaWxpdHkiOnsiaWQiOiJjbG91ZGZsYXJlLmRucy53cml0ZSIsInZlcmIiOiJodHRwX3Byb3h5IiwidGFyZ2V0IjoiaHR0cHM6Ly9hcGkuY2xvdWRmbGFyZS5jb20vY2xpZW50L3Y0L3pvbmVzLyovZG5zX3JlY29yZHMqIiwibWV0aG9kcyI6WyJQT1NUIiwiUFVUIiwiUEFUQ0giXSwibGVhc2VUdGxTZWNzIjo5MDB9LCJrZXlJZHMiOlsiZG9CYVk2YVlEQmdIVkNTaFB6SjNMUSIsInhTVWJLcGlhMzV5cjF6Vms0Z2RnOVEiXX0",
+        // window_over_300
+        "eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg3MDEsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJicm9rZXJLZXlJZCI6IkVCRVNFeFFWRmhjWUdSb2JIQjBlSHciLCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQtN2MxZiIsImNhcGFiaWxpdHkiOnsiaWQiOiJjbG91ZGZsYXJlLmRucy53cml0ZSIsInZlcmIiOiJodHRwX3Byb3h5IiwidGFyZ2V0IjoiaHR0cHM6Ly9hcGkuY2xvdWRmbGFyZS5jb20vY2xpZW50L3Y0L3pvbmVzLyovZG5zX3JlY29yZHMqIiwibWV0aG9kcyI6WyJQT1NUIiwiUFVUIiwiUEFUQ0giXSwibGVhc2VUdGxTZWNzIjo5MDAsIm1heFVzZXMiOjIwfSwia2V5SWRzIjpbImRvQmFZNmFZREJnSFZDU2hQekozTFEiLCJ4U1ViS3BpYTM1eXIxelZrNGdkZzlRIl19",
+        // key_order
+        "eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg1MDAsImJyb2tlcktleUlkIjoiRUJFU0V4UVZGaGNZR1JvYkhCMGVIdyIsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQtN2MxZiIsImNhcGFiaWxpdHkiOnsiaWQiOiJjbG91ZGZsYXJlLmRucy53cml0ZSIsInZlcmIiOiJodHRwX3Byb3h5IiwidGFyZ2V0IjoiaHR0cHM6Ly9hcGkuY2xvdWRmbGFyZS5jb20vY2xpZW50L3Y0L3pvbmVzLyovZG5zX3JlY29yZHMqIiwibWV0aG9kcyI6WyJQT1NUIiwiUFVUIiwiUEFUQ0giXSwibGVhc2VUdGxTZWNzIjo5MDAsIm1heFVzZXMiOjIwfSwia2V5SWRzIjpbImRvQmFZNmFZREJnSFZDU2hQekozTFEiLCJ4U1ViS3BpYTM1eXIxelZrNGdkZzlRIl19",
+        // bom
+        "77u_eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg1MDAsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJicm9rZXJLZXlJZCI6IkVCRVNFeFFWRmhjWUdSb2JIQjBlSHciLCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQtN2MxZiIsImNhcGFiaWxpdHkiOnsiaWQiOiJjbG91ZGZsYXJlLmRucy53cml0ZSIsInZlcmIiOiJodHRwX3Byb3h5IiwidGFyZ2V0IjoiaHR0cHM6Ly9hcGkuY2xvdWRmbGFyZS5jb20vY2xpZW50L3Y0L3pvbmVzLyovZG5zX3JlY29yZHMqIiwibWV0aG9kcyI6WyJQT1NUIiwiUFVUIiwiUEFUQ0giXSwibGVhc2VUdGxTZWNzIjo5MDAsIm1heFVzZXMiOjIwfSwia2V5SWRzIjpbImRvQmFZNmFZREJnSFZDU2hQekozTFEiLCJ4U1ViS3BpYTM1eXIxelZrNGdkZzlRIl19",
+        // empty_method
+        "eyJ2IjoxLCJraW5kIjoiY2FwYWJpbGl0eSIsIm5vbmNlIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EeEFSRWhNVUZSWVhHQmthR3h3ZEhoOCIsImlzc3VlZEF0IjoxNzkzMzE4NDAwLCJleHBpcmVzQXQiOjE3OTMzMTg1MDAsImhvc3QiOnsibmFtZSI6Im1hY2Jvb2stcHJvIiwibWFjaGluZUlkIjoiUHJHOVE1bEg2M1lwbU9WbXpNTGdtY2VSRVlzdlFGZWN4UGZhSzFCaHRfayJ9LCJicm9rZXJLZXlJZCI6IkVCRVNFeFFWRmhjWUdSb2JIQjBlSHciLCJ1c2VyIjoia2dyaXNldCIsImNhbGxlclVpZCI6NTAyLCJzZXNzaW9uSWQiOiJ0aHJlYWQtN2MxZiIsImNhcGFiaWxpdHkiOnsiaWQiOiJjbG91ZGZsYXJlLmRucy53cml0ZSIsInZlcmIiOiJodHRwX3Byb3h5IiwidGFyZ2V0IjoiaHR0cHM6Ly9hcGkuY2xvdWRmbGFyZS5jb20vY2xpZW50L3Y0L3pvbmVzLyovZG5zX3JlY29yZHMqIiwibWV0aG9kcyI6WyJHRVQiLCIiXSwibGVhc2VUdGxTZWNzIjo5MDAsIm1heFVzZXMiOjIwfSwia2V5SWRzIjpbImRvQmFZNmFZREJnSFZDU2hQekozTFEiLCJ4U1ViS3BpYTM1eXIxelZrNGdkZzlRIl19",
+    ];
+    for raw_b64 in invalid_vectors {
+        let bytes = b64::decode(raw_b64).ok_or("bad invalid vector b64")?;
+        assert!(CapabilityApprovalPayload::from_canonical_bytes(&bytes).is_err());
+    }
+
+    // Verify vectors from t3code/capability-approval.json:
+    let now = 1_793_318_450;
+    let expires_at = 1_793_318_500;
+    // 1. es256-der ok
+    let ok_resp = ApprovalResponse {
+        key_id: "doBaY6aYDBgHVCShPzJ3LQ".to_owned(),
+        alg: "es256-der".to_owned(),
+        signature: "MEYCIQDYEkljnYALoeGCGpq2WigIHowyMlXmZnybnY8jJBB-XwIhALWolOQy1u8jBHN59SiEHKLxRQ_chBzS4eRuC4PYa7X1".to_owned(),
+        webauthn: None,
+    };
+    assert_eq!(
+        verify_capability(
+            &basic_bytes,
+            expires_at,
+            &ok_resp,
+            &enrolled_keys,
+            now,
+            false
+        ),
+        Ok("doBaY6aYDBgHVCShPzJ3LQ".to_owned())
+    );
+
+    // 2. sudo_context rejected
+    let sudo_ctx_resp = ApprovalResponse {
+        key_id: "doBaY6aYDBgHVCShPzJ3LQ".to_owned(),
+        alg: "es256-der".to_owned(),
+        signature: "MEUCIQCcr1ALRAe6ME73a4ZMcQ4ep33bqPK5YaQfl7q24e3JxwIgRHcl-iVSVwTeK6kgeS_zNQV-26RT1SHzDnBK6KcZliE".to_owned(),
+        webauthn: None,
+    };
+    assert_eq!(
+        verify_capability(
+            &basic_bytes,
+            expires_at,
+            &sudo_ctx_resp,
+            &enrolled_keys,
+            now,
+            false
+        )
+        .err()
+        .map(|e| e.as_str()),
+        Some("bad_signature")
+    );
+
+    // 3. webauthn_ok passes
+    let wa_ok_resp = ApprovalResponse {
+        key_id: "xSUbKpia35yr1zVk4gdg9Q".to_owned(),
+        alg: "webauthn-es256".to_owned(),
+        signature: "MEYCIQDhILKnIRRvmSBJu_8Whfu3dsauPFqBSfEHBWVr_6qSwAIhAJNlA1IgeOxPQhTB9dwZgaNKGInPsXuRpCwhUDEmuUsP".to_owned(),
+        webauthn: Some(WebauthnAssertion {
+            authenticator_data: "figgsGFRH9p2q8cBXkhMMNWI4Ge2l7aJC1dzEyF0TyEFAAAAAA".to_owned(),
+            client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUnhIMmg1eEVSM0JLTWJzc0JKM2syc1YwRHlKWFdWRFhad0loVnp3dWJDSSIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwLnQzLmNvZGVzIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ".to_owned(),
+        }),
+    };
+    assert_eq!(
+        verify_capability(
+            &basic_bytes,
+            expires_at,
+            &wa_ok_resp,
+            &enrolled_keys,
+            now,
+            false
+        ),
+        Ok("xSUbKpia35yr1zVk4gdg9Q".to_owned())
+    );
+
+    // 4. webauthn_backup_eligible rejected when allow_synced_passkeys=false, passes when true
+    let wa_be_resp = ApprovalResponse {
+        key_id: "xSUbKpia35yr1zVk4gdg9Q".to_owned(),
+        alg: "webauthn-es256".to_owned(),
+        signature: "MEUCIQC84zwwqmIDIjOMWBJMxtGbIHnHr9WIR1JU0p1XN6FPbwIgbdXYiLxK6v1El2I7hVnS6shG4tKcrmpewzJDGDlbBLU".to_owned(),
+        webauthn: Some(WebauthnAssertion {
+            authenticator_data: "figgsGFRH9p2q8cBXkhMMNWI4Ge2l7aJC1dzEyF0TyENAAAAAA".to_owned(),
+            client_data_json: "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUnhIMmg1eEVSM0JLTWJzc0JKM2syc1YwRHlKWFdWRFhad0loVnp3dWJDSSIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwLnQzLmNvZGVzIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ".to_owned(),
+        }),
+    };
+    assert_eq!(
+        verify_capability(
+            &basic_bytes,
+            expires_at,
+            &wa_be_resp,
+            &enrolled_keys,
+            now,
+            false
+        )
+        .err()
+        .map(|e| e.as_str()),
+        Some("bad_signature")
+    );
+    assert_eq!(
+        verify_capability(
+            &basic_bytes,
+            expires_at,
+            &wa_be_resp,
+            &enrolled_keys,
+            now,
+            true
+        ),
+        Ok("xSUbKpia35yr1zVk4gdg9Q".to_owned())
+    );
+
     Ok(())
 }

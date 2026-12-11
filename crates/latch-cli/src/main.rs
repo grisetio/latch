@@ -8,9 +8,10 @@ use clap::{Parser, Subcommand};
 use client::{default_runtime_dir, send_admin_request, send_agent_request};
 use latch_policy::AuditLedger;
 use latch_protocol::{
-    AdminRequest, AgentRequest, AgentResponse, AgentResponsePayload, CapId, CapVerb, DecisionCode,
-    UnlockMaterial, format_latch_error,
+    AdminRequest, AgentRequest, AgentResponse, AgentResponsePayload, BackupMaterial,
+    BitwardenSyncCredentials, CapId, CapVerb, DecisionCode, UnlockMaterial, format_latch_error,
 };
+use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -107,21 +108,38 @@ enum AuditCommands {
 
 #[derive(Subcommand, Debug)]
 enum VaultCommands {
+    /// Unlock the local vault (reads passphrase from TTY without echo or `--passphrase-stdin`; never argv).
     Unlock {
-        #[arg(long, env = "LATCH_UNLOCK_PASSPHRASE", default_value = "")]
-        passphrase: String,
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     Lock,
-    Sync,
+    /// Sync items from Bitwarden (pass master password via `--passphrase-stdin` or `--prompt`, or omit to reuse sealed vault credentials).
+    Sync {
+        #[arg(long)]
+        passphrase_stdin: bool,
+        #[arg(long)]
+        api_client_id: Option<String>,
+        #[arg(long)]
+        api_secret_stdin: bool,
+        #[arg(long)]
+        prompt: bool,
+    },
+    /// Export an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
     Backup {
         output_path: PathBuf,
-        #[arg(long, env = "LATCH_BACKUP_PASSPHRASE")]
-        passphrase: Option<String>,
+        #[arg(long, conflicts_with = "recovery_key_stdin")]
+        passphrase_stdin: bool,
+        #[arg(long, conflicts_with = "passphrase_stdin")]
+        recovery_key_stdin: bool,
     },
+    /// Import an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
     Import {
         input_path: PathBuf,
-        #[arg(long, env = "LATCH_BACKUP_PASSPHRASE")]
-        passphrase: String,
+        #[arg(long, conflicts_with = "recovery_key_stdin")]
+        passphrase_stdin: bool,
+        #[arg(long, conflicts_with = "passphrase_stdin")]
+        recovery_key_stdin: bool,
     },
 }
 
@@ -141,10 +159,16 @@ fn main() -> ExitCode {
     let admin_sock = cli
         .admin_socket
         .unwrap_or_else(|| rt_dir.join("admin.sock"));
+    // S11: Prefer `T3CODE_THREAD_ID`, fall back to `T3_THREAD_ID`, then `"cli-session"`.
     let session_id = cli
         .session_id
-        .or_else(|| std::env::var("T3_THREAD_ID").ok())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("T3CODE_THREAD_ID")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| std::env::var("T3_THREAD_ID").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "cli-session".to_owned());
 
     let code = dispatch(cli.command, &agent_sock, &admin_sock, &session_id, cli.json);
@@ -262,11 +286,18 @@ fn dispatch(
                 print_json(&resp);
             } else {
                 match &resp.payload {
-                    Some(AgentResponsePayload::LeaseGranted { lease }) => {
-                        println!(
-                            "granted lease_id={} cap={} ttl={}s",
-                            lease.lease_id, lease.cap_id, lease.remaining_ttl_secs
-                        );
+                    Some(AgentResponsePayload::LeaseGranted { lease, lease_token }) => {
+                        if let Some(tok) = lease_token {
+                            println!(
+                                "granted lease_id={} cap={} ttl={}s lease_token={}",
+                                lease.lease_id, lease.cap_id, lease.remaining_ttl_secs, tok
+                            );
+                        } else {
+                            println!(
+                                "granted lease_id={} cap={} ttl={}s",
+                                lease.lease_id, lease.cap_id, lease.remaining_ttl_secs
+                            );
+                        }
                     }
                     Some(AgentResponsePayload::ApprovalPending {
                         request_id,
@@ -296,13 +327,25 @@ fn dispatch(
             };
             if json_mode {
                 print_json(&resp);
-            } else if let Some(AgentResponsePayload::LeaseGranted { lease }) = &resp.payload {
-                println!(
-                    "approved lease_id={} cap={} key_id={}",
-                    lease.lease_id,
-                    lease.cap_id,
-                    lease.approved_by_key_id.as_deref().unwrap_or("-")
-                );
+            } else if let Some(AgentResponsePayload::LeaseGranted { lease, lease_token }) =
+                &resp.payload
+            {
+                if let Some(tok) = lease_token {
+                    println!(
+                        "approved lease_id={} cap={} key_id={} lease_token={}",
+                        lease.lease_id,
+                        lease.cap_id,
+                        lease.approved_by_key_id.as_deref().unwrap_or("-"),
+                        tok
+                    );
+                } else {
+                    println!(
+                        "approved lease_id={} cap={} key_id={}",
+                        lease.lease_id,
+                        lease.cap_id,
+                        lease.approved_by_key_id.as_deref().unwrap_or("-")
+                    );
+                }
             }
             decision_to_exit_code(&resp)
         }
@@ -439,25 +482,135 @@ fn dispatch(
         },
         Commands::Vault { action } => {
             let req = match action {
-                VaultCommands::Unlock { passphrase } => AdminRequest::Unlock {
-                    material: UnlockMaterial { passphrase },
-                },
+                VaultCommands::Unlock { passphrase_stdin } => {
+                    let passphrase =
+                        match read_secret_input(passphrase_stdin, "Vault unlock passphrase: ") {
+                            Ok(p) if !p.is_empty() => p,
+                            Ok(_) => {
+                                eprintln!("latch: unlock passphrase must not be empty");
+                                return EXIT_ERROR;
+                            }
+                            Err(e) => {
+                                eprintln!("latch: failed reading passphrase: {e}");
+                                return EXIT_ERROR;
+                            }
+                        };
+                    AdminRequest::Unlock {
+                        material: UnlockMaterial { passphrase },
+                    }
+                }
                 VaultCommands::Lock => AdminRequest::Lock,
-                VaultCommands::Sync => AdminRequest::Sync,
+                VaultCommands::Sync {
+                    passphrase_stdin,
+                    api_client_id,
+                    api_secret_stdin,
+                    prompt,
+                } => {
+                    let credentials = if passphrase_stdin
+                        || api_client_id.is_some()
+                        || api_secret_stdin
+                        || prompt
+                    {
+                        let mut stdin_lines = if passphrase_stdin || api_secret_stdin {
+                            Some(std::io::stdin().lock().lines())
+                        } else {
+                            None
+                        };
+                        let master_password = if passphrase_stdin {
+                            match stdin_lines.as_mut().and_then(Iterator::next) {
+                                Some(Ok(line)) => Some(trim_line_endings(line)),
+                                Some(Err(e)) => {
+                                    eprintln!("latch: failed reading master password: {e}");
+                                    return EXIT_ERROR;
+                                }
+                                None => None,
+                            }
+                        } else if prompt {
+                            match latch_platform::read_secret_line("Bitwarden master password: ") {
+                                Ok(p) if !p.is_empty() => Some(p),
+                                Ok(_) => None,
+                                Err(e) => {
+                                    eprintln!("latch: failed reading master password: {e}");
+                                    return EXIT_ERROR;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let api_client_secret = if api_secret_stdin {
+                            match stdin_lines.as_mut().and_then(Iterator::next) {
+                                Some(Ok(line)) => Some(trim_line_endings(line)),
+                                Some(Err(e)) => {
+                                    eprintln!("latch: failed reading API client secret: {e}");
+                                    return EXIT_ERROR;
+                                }
+                                None => None,
+                            }
+                        } else if prompt && api_client_id.is_some() {
+                            match latch_platform::read_secret_line("Bitwarden API client secret: ")
+                            {
+                                Ok(s) if !s.is_empty() => Some(s),
+                                Ok(_) => None,
+                                Err(e) => {
+                                    eprintln!("latch: failed reading API client secret: {e}");
+                                    return EXIT_ERROR;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        Some(BitwardenSyncCredentials {
+                            master_password,
+                            api_client_id,
+                            api_client_secret,
+                        })
+                    } else {
+                        None
+                    };
+                    AdminRequest::Sync { credentials }
+                }
                 VaultCommands::Backup {
                     output_path,
-                    passphrase,
-                } => AdminRequest::Backup {
-                    output_path: output_path.display().to_string(),
-                    material: passphrase.map(|p| UnlockMaterial { passphrase: p }),
-                },
+                    passphrase_stdin,
+                    recovery_key_stdin,
+                } => {
+                    let material = match read_backup_material(
+                        passphrase_stdin,
+                        recovery_key_stdin,
+                        "Backup passphrase: ",
+                    ) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            eprintln!("latch: {msg}");
+                            return EXIT_ERROR;
+                        }
+                    };
+                    AdminRequest::Backup {
+                        output_path: output_path.display().to_string(),
+                        material,
+                    }
+                }
                 VaultCommands::Import {
                     input_path,
-                    passphrase,
-                } => AdminRequest::ImportBackup {
-                    input_path: input_path.display().to_string(),
-                    material: UnlockMaterial { passphrase },
-                },
+                    passphrase_stdin,
+                    recovery_key_stdin,
+                } => {
+                    let material = match read_backup_material(
+                        passphrase_stdin,
+                        recovery_key_stdin,
+                        "Backup passphrase: ",
+                    ) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            eprintln!("latch: {msg}");
+                            return EXIT_ERROR;
+                        }
+                    };
+                    AdminRequest::ImportBackup {
+                        input_path: input_path.display().to_string(),
+                        material,
+                    }
+                }
             };
             let resp = match send_admin_request(admin_sock, req) {
                 Ok(r) => r,
@@ -587,5 +740,51 @@ fn admin_decision_exit_code(code: DecisionCode, message: Option<&str>) -> u8 {
 fn print_json<T: serde::Serialize>(val: &T) {
     if let Ok(s) = serde_json::to_string_pretty(val) {
         println!("{s}");
+    }
+}
+
+fn trim_line_endings(mut s: String) -> String {
+    while s.ends_with('\n') || s.ends_with('\r') {
+        s.pop();
+    }
+    s
+}
+
+fn read_secret_input(from_stdin: bool, prompt: &str) -> Result<String, String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        Ok(trim_line_endings(line))
+    } else {
+        latch_platform::read_secret_line(prompt).map_err(|e| e.to_string())
+    }
+}
+
+fn read_backup_material(
+    passphrase_stdin: bool,
+    recovery_key_stdin: bool,
+    prompt: &str,
+) -> Result<BackupMaterial, String> {
+    if recovery_key_stdin {
+        let key = read_secret_input(true, "")?;
+        if key.trim().is_empty() {
+            return Err("backup recovery key must not be empty".to_owned());
+        }
+        Ok(BackupMaterial {
+            passphrase: None,
+            raw_key_b64url: Some(key.trim().to_owned()),
+        })
+    } else {
+        let pass = read_secret_input(passphrase_stdin, prompt)?;
+        if pass.is_empty() {
+            return Err("backup passphrase must not be empty".to_owned());
+        }
+        Ok(BackupMaterial {
+            passphrase: Some(pass),
+            raw_key_b64url: None,
+        })
     }
 }

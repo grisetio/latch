@@ -1,4 +1,4 @@
-//! Native Bitwarden v1 (Type 2, Types 4/6) and v2 (Type 7 COSE Encrypt0 / XAES-256-GCM) ciphers.
+//! Native Bitwarden v1 (Type 2, Types 4/6) and v2 (Type 7 COSE Encrypt0: XAES-256-GCM / XChaCha20-Poly1305) ciphers.
 
 use crate::secret::SecretBytes;
 use crate::{CryptoError, random_bytes, xaes};
@@ -7,6 +7,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut as _, BlockEncryptMut as _, KeyIvInit as _};
+use chacha20poly1305::aead::{Aead as _, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value as CborValue;
 use coset::{
     CborSerializable as _, CoseEncrypt0, CoseEncrypt0Builder, HeaderBuilder, Label,
@@ -25,8 +27,33 @@ type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
-/// Bitwarden v2 COSE algorithm ID for XAES-256-GCM (RFC 9052 private-use range, <= -65537).
-pub const COSE_ALG_XAES_256_GCM: i64 = -65_537;
+/// Official Bitwarden v2 COSE algorithm ID for XChaCha20-Poly1305 (`bitwarden-crypto/src/cose/mod.rs`).
+pub const COSE_ALG_XCHACHA20_POLY1305: i64 = -70_000;
+/// Official Bitwarden v2 COSE algorithm ID for XAES-256-GCM (`bitwarden-crypto/src/cose/mod.rs`).
+pub const COSE_ALG_XAES_256_GCM: i64 = -70_010;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type7CoseAlg {
+    XChaCha20Poly1305,
+    Xaes256Gcm,
+}
+
+impl Type7CoseAlg {
+    pub const fn cose_id(self) -> i64 {
+        match self {
+            Self::XChaCha20Poly1305 => COSE_ALG_XCHACHA20_POLY1305,
+            Self::Xaes256Gcm => COSE_ALG_XAES_256_GCM,
+        }
+    }
+
+    pub const fn from_cose_id(id: i64) -> Option<Self> {
+        match id {
+            COSE_ALG_XCHACHA20_POLY1305 => Some(Self::XChaCha20Poly1305),
+            COSE_ALG_XAES_256_GCM => Some(Self::Xaes256Gcm),
+            _ => None,
+        }
+    }
+}
 
 /// Symmetric key used by Bitwarden v1 (64-byte enc+mac) or v2 (32-byte XAES-256-GCM).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -319,9 +346,27 @@ pub fn unwrap_rsa_key(
     }
 }
 
-/// Encrypts `plaintext` as a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using XAES-256-GCM.
+/// Encrypts `plaintext` as a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using XAES-256-GCM (`-70010`).
 pub fn encrypt_type7_cose(
     key: &[u8; 32],
+    key_id: Option<&[u8]>,
+    external_aad: &[u8],
+    plaintext: &[u8],
+) -> Result<String, CryptoError> {
+    encrypt_type7_cose_with_alg(
+        key,
+        Type7CoseAlg::Xaes256Gcm,
+        key_id,
+        external_aad,
+        plaintext,
+    )
+}
+
+/// Encrypts `plaintext` as a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using the specified algorithm
+/// (`Xaes256Gcm` = `-70010` or `XChaCha20Poly1305` = `-70000`).
+pub fn encrypt_type7_cose_with_alg(
+    key: &[u8; 32],
+    alg: Type7CoseAlg,
     key_id: Option<&[u8]>,
     external_aad: &[u8],
     plaintext: &[u8],
@@ -329,9 +374,7 @@ pub fn encrypt_type7_cose(
     let nonce = random_bytes::<24>()?;
 
     let protected_header = coset::Header {
-        alg: Some(coset::RegisteredLabelWithPrivate::PrivateUse(
-            COSE_ALG_XAES_256_GCM,
-        )),
+        alg: Some(coset::RegisteredLabelWithPrivate::PrivateUse(alg.cose_id())),
         key_id: key_id.map(<[u8]>::to_vec).unwrap_or_default(),
         ..Default::default()
     };
@@ -347,7 +390,21 @@ pub fn encrypt_type7_cose(
         protected.clone(),
         external_aad,
     );
-    let ciphertext = xaes::encrypt(key, &nonce, &aad, plaintext)?;
+    let ciphertext = match alg {
+        Type7CoseAlg::Xaes256Gcm => xaes::encrypt(key, &nonce, &aad, plaintext)?,
+        Type7CoseAlg::XChaCha20Poly1305 => {
+            let cipher = <XChaCha20Poly1305 as chacha20poly1305::KeyInit>::new(key.into());
+            cipher
+                .encrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: plaintext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| CryptoError::EncryptionFailed(e.to_string()))?
+        }
+    };
 
     let cose = CoseEncrypt0Builder::new()
         .protected(protected.header)
@@ -361,6 +418,24 @@ pub fn encrypt_type7_cose(
     Ok(format!("7.{}", STANDARD.encode(cose_bytes)))
 }
 
+fn extract_cose_alg(cose: &CoseEncrypt0) -> Option<Type7CoseAlg> {
+    if let Some(coset::RegisteredLabelWithPrivate::PrivateUse(v)) = &cose.protected.header.alg
+        && let Some(alg) = Type7CoseAlg::from_cose_id(*v)
+    {
+        return Some(alg);
+    }
+    for (label, val) in &cose.protected.header.rest {
+        if *label == Label::Int(1)
+            && let CborValue::Integer(i) = val
+            && let Ok(v) = i64::try_from(i128::from(*i))
+            && let Some(alg) = Type7CoseAlg::from_cose_id(v)
+        {
+            return Some(alg);
+        }
+    }
+    None
+}
+
 fn decrypt_type7_cose_bytes(
     key: &[u8; 32],
     external_aad: &[u8],
@@ -370,21 +445,12 @@ fn decrypt_type7_cose_bytes(
         .or_else(|_| CoseEncrypt0::from_tagged_slice(cose_bytes))
         .map_err(|e| CryptoError::Cose(e.to_string()))?;
 
-    // Verify protected algorithm is XAES-256-GCM.
-    let alg_matches = cose.protected.header.alg.as_ref().is_some_and(|a| {
-        matches!(
-            a,
-            coset::RegisteredLabelWithPrivate::PrivateUse(v) if *v == COSE_ALG_XAES_256_GCM
+    let alg = extract_cose_alg(&cose).ok_or_else(|| {
+        CryptoError::Cose(
+            "COSE_Encrypt0 protected header missing supported Bitwarden algorithm (-70000 or -70010)"
+                .to_owned(),
         )
-    }) || cose.protected.header.rest.iter().any(|(label, val)| {
-        *label == Label::Int(1)
-            && matches!(val, CborValue::Integer(i) if i128::from(*i) == i128::from(COSE_ALG_XAES_256_GCM))
-    });
-    if !alg_matches {
-        return Err(CryptoError::Cose(
-            "COSE_Encrypt0 protected header missing XAES-256-GCM algorithm".to_owned(),
-        ));
-    }
+    })?;
 
     let iv_bytes = if !cose.unprotected.iv.is_empty() {
         cose.unprotected.iv.as_slice()
@@ -408,7 +474,22 @@ fn decrypt_type7_cose_bytes(
         cose.protected.clone(),
         external_aad,
     );
-    xaes::decrypt(key, &nonce, &aad, ciphertext)
+    match alg {
+        Type7CoseAlg::Xaes256Gcm => xaes::decrypt(key, &nonce, &aad, ciphertext),
+        Type7CoseAlg::XChaCha20Poly1305 => {
+            let cipher = <XChaCha20Poly1305 as chacha20poly1305::KeyInit>::new(key.into());
+            let pt = cipher
+                .decrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| CryptoError::AuthenticationFailed)?;
+            Ok(SecretBytes::new(pt))
+        }
+    }
 }
 
 /// Decrypts a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using XAES-256-GCM.
@@ -556,6 +637,62 @@ mod tests {
         let other_vault_key = SymmetricKey::generate_v2()?;
         assert!(matches!(
             decrypt_v2_data_envelope(&other_vault_key, &wrapped_item_key, aad, &data_env),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn type7_cose_official_xaes_and_xchacha20_alg_ids() -> TestResult {
+        assert_eq!(COSE_ALG_XCHACHA20_POLY1305, -70_000);
+        assert_eq!(COSE_ALG_XAES_256_GCM, -70_010);
+
+        let key = random_bytes::<32>()?;
+        let aad = b"bitwarden-item-aad";
+        let pt = b"official-bitwarden-v2-secret";
+
+        // 1. XAES-256-GCM (-70010)
+        let enc_xaes = encrypt_type7_cose_with_alg(&key, Type7CoseAlg::Xaes256Gcm, None, aad, pt)?;
+        assert!(enc_xaes.starts_with("7."));
+        let EncString::CoseEncrypt0 { cose_bytes } = EncString::parse(&enc_xaes)? else {
+            return Err("expected Type 7".into());
+        };
+        let parsed = CoseEncrypt0::from_slice(&cose_bytes)?;
+        assert_eq!(
+            parsed.protected.header.alg,
+            Some(coset::RegisteredLabelWithPrivate::PrivateUse(-70_010))
+        );
+        assert_eq!(decrypt_type7_cose(&key, aad, &enc_xaes)?.as_slice(), pt);
+        assert!(matches!(
+            decrypt_type7_cose(&key, b"wrong-aad", &enc_xaes),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // 2. XChaCha20-Poly1305 (-70000)
+        let enc_xchacha =
+            encrypt_type7_cose_with_alg(&key, Type7CoseAlg::XChaCha20Poly1305, None, aad, pt)?;
+        assert!(enc_xchacha.starts_with("7."));
+        let EncString::CoseEncrypt0 {
+            cose_bytes: xc_bytes,
+        } = EncString::parse(&enc_xchacha)?
+        else {
+            return Err("expected Type 7".into());
+        };
+        let parsed_xc = CoseEncrypt0::from_slice(&xc_bytes)?;
+        assert_eq!(
+            parsed_xc.protected.header.alg,
+            Some(coset::RegisteredLabelWithPrivate::PrivateUse(-70_000))
+        );
+        assert_eq!(decrypt_type7_cose(&key, aad, &enc_xchacha)?.as_slice(), pt);
+        assert!(matches!(
+            decrypt_type7_cose(&key, b"wrong-aad", &enc_xchacha),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Wrong key for XChaCha20-Poly1305 fails authentication
+        let wrong_key = random_bytes::<32>()?;
+        assert!(matches!(
+            decrypt_type7_cose(&wrong_key, aad, &enc_xchacha),
             Err(CryptoError::AuthenticationFailed)
         ));
         Ok(())

@@ -4,7 +4,7 @@
 use crate::DaemonError;
 use crate::state::{DaemonState, PendingResolution, RequestOutcome};
 use chrono::Utc;
-use latch_platform::{PeerIdentity, current_uid, peer_identity, set_socket_permissions};
+use latch_platform::{PeerIdentity, bind_unix_socket_secure, current_uid, peer_identity};
 use latch_policy::{AuditEvent, PolicyError};
 use latch_protocol::{
     AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
@@ -45,16 +45,11 @@ pub async fn start_socket(
     kind: SocketKind,
     path: PathBuf,
     mode: u32,
+    group_gid: Option<u32>,
     state: Arc<DaemonState>,
 ) -> Result<RunningSocket, DaemonError> {
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    set_socket_permissions(&path, mode)?;
+    let std_listener = bind_unix_socket_secure(&path, mode, group_gid)?;
+    let listener = UnixListener::from_std(std_listener)?;
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
@@ -238,14 +233,18 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                     methods,
                     ttl_secs,
                     max_uses,
+                    None,
                 ) {
-                    Ok(RequestOutcome::Granted(lease)) => AgentResponse {
+                    Ok(RequestOutcome::Granted { lease, lease_token }) => AgentResponse {
                         v: 1,
                         id: env.id,
                         code: DecisionCode::Ok,
                         request_id: None,
                         message: None,
-                        payload: Some(AgentResponsePayload::LeaseGranted { lease }),
+                        payload: Some(AgentResponsePayload::LeaseGranted {
+                            lease,
+                            lease_token: Some(lease_token),
+                        }),
                     },
                     Ok(RequestOutcome::Pending {
                         request_id,
@@ -298,13 +297,13 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             request_id,
             timeout_secs,
         } => match state.wait_for_approval(&request_id, timeout_secs).await {
-            PendingResolution::Approved(lease) => AgentResponse {
+            PendingResolution::Approved { lease, lease_token } => AgentResponse {
                 v: 1,
                 id: env.id,
                 code: DecisionCode::Ok,
                 request_id: Some(request_id),
                 message: None,
-                payload: Some(AgentResponsePayload::LeaseGranted { lease }),
+                payload: Some(AgentResponsePayload::LeaseGranted { lease, lease_token }),
             },
             PendingResolution::Denied(reason) => AgentResponse {
                 v: 1,
@@ -314,7 +313,9 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                 message: Some(reason),
                 payload: None,
             },
-            PendingResolution::Expired | PendingResolution::Pending => AgentResponse {
+            PendingResolution::Expired
+            | PendingResolution::Pending
+            | PendingResolution::InFlight => AgentResponse {
                 v: 1,
                 id: env.id,
                 code: DecisionCode::Expired,
@@ -375,31 +376,37 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             }
         }
         AgentRequest::Reauth { cap_id } => {
-            state.append_audit(AuditEvent {
-                seq: 0,
-                timestamp_unix: Utc::now().timestamp(),
-                thread_id: env.session_id.clone(),
-                caller_uid: peer.uid,
-                session_id: env.session_id,
-                cap_id: cap_id.as_str().to_owned(),
-                dest_host: None,
-                method: Some("reauth".to_owned()),
-                path_template: None,
-                header_slot: None,
-                decision: DecisionCode::Ok,
-                lease_id: None,
-                approving_key_id: None,
-            });
-            AgentResponse {
-                v: 1,
-                id: env.id,
-                code: DecisionCode::Ok,
-                request_id: None,
-                message: Some("reauth session initiated".to_owned()),
-                payload: Some(AgentResponsePayload::ReauthStarted {
-                    cap_id,
-                    expires_at: Some(Utc::now().timestamp().saturating_add(3600)),
-                }),
+            if state.is_locked() {
+                AgentResponse {
+                    v: 1,
+                    id: env.id,
+                    code: DecisionCode::BrokerDown,
+                    request_id: None,
+                    message: Some("vault is locked".to_owned()),
+                    payload: None,
+                }
+            } else {
+                match state
+                    .reauth_capability(peer.uid, &env.session_id, &cap_id)
+                    .await
+                {
+                    Ok(expires_at) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: DecisionCode::Ok,
+                        request_id: None,
+                        message: Some("reauth cookies brokered from betake".to_owned()),
+                        payload: Some(AgentResponsePayload::ReauthStarted { cap_id, expires_at }),
+                    },
+                    Err((code, msg)) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code,
+                        request_id: None,
+                        message: Some(msg),
+                        payload: None,
+                    },
+                }
             }
         }
     };
@@ -459,6 +466,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             let resp = AdminResponse {
                 v: 1,
                 id: "err".to_owned(),
+                ok: false,
                 code: DecisionCode::Denied,
                 message: Some(format!("malformed admin request: {e}")),
                 details: BTreeMap::new(),
@@ -480,7 +488,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             details.insert("leases_wiped".to_owned(), serde_json::json!(wiped));
             ok_admin(env.id, "vault locked and leases wiped", details)
         }
-        AdminRequest::Sync => match state.sync_bitwarden().await {
+        AdminRequest::Sync { credentials } => match state.sync_bitwarden(credentials).await {
             Ok(report) => {
                 let mut details = BTreeMap::new();
                 details.insert("user_id".to_owned(), serde_json::json!(report.user_id));
@@ -492,6 +500,10 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                     "items_skipped_out_of_scope".to_owned(),
                     serde_json::json!(report.items_skipped_out_of_scope),
                 );
+                details.insert(
+                    "items_pruned".to_owned(),
+                    serde_json::json!(report.items_pruned),
+                );
                 ok_admin(env.id, "bitwarden vault synced", details)
             }
             Err(e) => err_admin(env.id, DecisionCode::BrokerDown, e.to_string()),
@@ -499,21 +511,18 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         AdminRequest::Backup {
             output_path,
             material,
-        } => {
-            let pass = material.as_ref().map(|m| m.passphrase.as_str());
-            match state.export_backup(Path::new(&output_path), pass) {
-                Ok(bytes) => {
-                    let mut details = BTreeMap::new();
-                    details.insert("bytes_written".to_owned(), serde_json::json!(bytes));
-                    ok_admin(env.id, "encrypted backup exported", details)
-                }
-                Err(e) => err_admin(env.id, DecisionCode::BrokerDown, e.to_string()),
+        } => match state.export_backup(Path::new(&output_path), &material) {
+            Ok(bytes) => {
+                let mut details = BTreeMap::new();
+                details.insert("bytes_written".to_owned(), serde_json::json!(bytes));
+                ok_admin(env.id, "encrypted backup exported", details)
             }
-        }
+            Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
+        },
         AdminRequest::ImportBackup {
             input_path,
             material,
-        } => match state.import_backup(Path::new(&input_path), &material.passphrase) {
+        } => match state.import_backup(Path::new(&input_path), &material) {
             Ok(count) => {
                 let mut details = BTreeMap::new();
                 details.insert("items_imported".to_owned(), serde_json::json!(count));
@@ -644,6 +653,7 @@ fn ok_admin(id: String, msg: &str, details: BTreeMap<String, serde_json::Value>)
     AdminResponse {
         v: 1,
         id,
+        ok: true,
         code: DecisionCode::Ok,
         message: Some(msg.to_owned()),
         details,
@@ -654,6 +664,7 @@ fn err_admin(id: String, code: DecisionCode, msg: String) -> AdminResponse {
     AdminResponse {
         v: 1,
         id,
+        ok: false,
         code,
         message: Some(msg),
         details: BTreeMap::new(),

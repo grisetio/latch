@@ -24,6 +24,12 @@ pub enum PolicyError {
         granted: CapVerb,
         requested: CapVerb,
     },
+    #[error("capability mismatch: lease grants `{granted}`, request requires `{requested}`")]
+    CapabilityMismatch { granted: CapId, requested: CapId },
+    #[error("HTTP method `{0}` is not allowed by the approved lease")]
+    MethodNotAllowed(String),
+    #[error("target `{actual}` is outside approved lease scope `{expected}`")]
+    ScopeMismatch { expected: String, actual: String },
     #[error("attenuation error: {0}")]
     InvalidAttenuation(String),
     #[error("capability `{0}` requires hardware approval before lease minting")]
@@ -36,9 +42,11 @@ impl PolicyError {
     pub const fn decision_code(&self) -> DecisionCode {
         match self {
             Self::Rng => DecisionCode::BrokerDown,
-            Self::UnknownCapability(_) | Self::PendingOnboarding(_) | Self::VerbMismatch { .. } => {
-                DecisionCode::NoCapability
-            }
+            Self::UnknownCapability(_)
+            | Self::PendingOnboarding(_)
+            | Self::VerbMismatch { .. }
+            | Self::CapabilityMismatch { .. } => DecisionCode::NoCapability,
+            Self::MethodNotAllowed(_) | Self::ScopeMismatch { .. } => DecisionCode::PathDenied,
             Self::InvalidToken | Self::LeaseRevoked(_) => DecisionCode::LeaseRevoked,
             Self::LeaseExpired(_) | Self::UsesExhausted(_) => DecisionCode::Expired,
             Self::InvalidAttenuation(_) | Self::Denied(_) => DecisionCode::Denied,

@@ -2,9 +2,12 @@
 //! `SO_PEERCRED` on Linux) and socket file permissions.
 
 use crate::PlatformError;
+use std::ffi::CString;
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _, chown};
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerIdentity {
@@ -30,6 +33,223 @@ pub fn set_socket_permissions(path: &Path, mode: u32) -> Result<(), PlatformErro
     let perms = std::fs::Permissions::from_mode(mode);
     std::fs::set_permissions(path, perms)?;
     Ok(())
+}
+
+/// Resolves a group name or numeric GID string to a POSIX `gid_t` (`u32`).
+pub fn resolve_group_gid(group: &str) -> Result<u32, PlatformError> {
+    let trimmed = group.trim();
+    if trimmed.is_empty() {
+        return Err(PlatformError::Unseal(
+            "group name must not be empty".to_owned(),
+        ));
+    }
+    if let Ok(gid) = trimmed.parse::<u32>() {
+        return Ok(gid);
+    }
+    let c_name = CString::new(trimmed)
+        .map_err(|_| PlatformError::Unseal("group name contains interior NUL".to_owned()))?;
+    #[expect(
+        unsafe_code,
+        reason = "getgrnam_r resolves a POSIX group name safely into caller buffer"
+    )]
+    unsafe {
+        let mut grp: libc::group = std::mem::zeroed();
+        let mut buf = vec![0u8; 4096];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        let rc = libc::getgrnam_r(
+            c_name.as_ptr(),
+            &mut grp,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 {
+            return Err(PlatformError::OsCall {
+                op: "getgrnam_r",
+                source: std::io::Error::from_raw_os_error(rc),
+            });
+        }
+        if result.is_null() {
+            return Err(PlatformError::Unseal(format!("unknown group `{trimmed}`")));
+        }
+        Ok(grp.gr_gid)
+    }
+}
+
+/// Changes the group ownership of `path` to `gid` while leaving owner UID unchanged.
+pub fn chown_socket_group(path: &Path, gid: u32) -> Result<(), PlatformError> {
+    chown(path, None, Some(gid))?;
+    Ok(())
+}
+
+/// Ensures `dir` exists with mode `0700` (private) or `0750` (when `group_gid` is set),
+/// optionally chowning the directory's group as well.
+pub fn ensure_socket_dir(dir: &Path, group_gid: Option<u32>) -> Result<(), PlatformError> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(PlatformError::InsecurePath {
+            path: dir.display().to_string(),
+            reason: "socket directory must be a real directory, not a symlink".to_owned(),
+        });
+    }
+    if meta.uid() == current_uid() {
+        let dir_mode = if group_gid.is_some() { 0o750 } else { 0o700 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
+        if let Some(gid) = group_gid {
+            let _ = chown(dir, None, Some(gid));
+        }
+    }
+    Ok(())
+}
+
+/// Binds a Unix domain listener without exposing default-umask permissions before `chmod`/`chown`.
+/// Stages the socket inside a private `0700` subdirectory when path length permits, sets mode and
+/// optional group ownership, then atomically renames the socket into place.
+pub fn bind_unix_socket_secure(
+    path: &Path,
+    mode: u32,
+    group_gid: Option<u32>,
+) -> Result<StdUnixListener, PlatformError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_socket_dir(parent, group_gid)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_socket() || meta.file_type().is_symlink())
+    {
+        let _ = std::fs::remove_file(path);
+    }
+
+    let rand_suffix = latch_crypto::random_bytes::<4>()
+        .map(hex::encode)
+        .unwrap_or_else(|_| format!("{}", std::process::id()));
+    let stage_dir: PathBuf = parent.join(format!(".s{rand_suffix}"));
+    let stage_sock = stage_dir.join("s");
+
+    // macOS sun_path limit is 104 bytes; use staging dir whenever the staged path fits safely.
+    if stage_sock.as_os_str().len() < 96 && std::fs::create_dir(&stage_dir).is_ok() {
+        let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+        let bind_res = StdUnixListener::bind(&stage_sock);
+        match bind_res {
+            Ok(listener) => {
+                let setup_res = (|| -> Result<(), PlatformError> {
+                    if let Some(gid) = group_gid {
+                        chown_socket_group(&stage_sock, gid)?;
+                    }
+                    set_socket_permissions(&stage_sock, mode)?;
+                    std::fs::rename(&stage_sock, path)?;
+                    Ok(())
+                })();
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                setup_res?;
+                listener.set_nonblocking(true)?;
+                return Ok(listener);
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+            }
+        }
+    }
+
+    let listener = StdUnixListener::bind(path)?;
+    if let Some(gid) = group_gid {
+        chown_socket_group(path, gid)?;
+    }
+    set_socket_permissions(path, mode)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Verifies that `path` is a real Unix socket (not a symlink) owned by `expected_uid`.
+pub fn verify_socket_owner(path: &Path, expected_uid: u32) -> Result<(), PlatformError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| PlatformError::InsecurePath {
+        path: path.display().to_string(),
+        reason: format!("cannot stat socket: {e}"),
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(PlatformError::InsecurePath {
+            path: path.display().to_string(),
+            reason: "target is not a real Unix socket".to_owned(),
+        });
+    }
+    if meta.uid() != expected_uid {
+        return Err(PlatformError::InsecurePath {
+            path: path.display().to_string(),
+            reason: format!(
+                "socket is owned by uid {}, expected uid {expected_uid}",
+                meta.uid()
+            ),
+        });
+    }
+    Ok(())
+}
+
+struct TermiosEchoGuard {
+    fd: libc::c_int,
+    original: libc::termios,
+}
+
+impl Drop for TermiosEchoGuard {
+    fn drop(&mut self) {
+        #[expect(
+            unsafe_code,
+            reason = "restores original terminal echo settings on drop"
+        )]
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+/// Reads a secret passphrase from stdin without echoing when attached to a TTY.
+pub fn read_secret_line(prompt: &str) -> Result<String, PlatformError> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    let _guard = if is_tty {
+        let mut stderr = std::io::stderr();
+        let _ = write!(stderr, "{prompt}");
+        let _ = stderr.flush();
+
+        let fd = stdin.as_raw_fd();
+        #[expect(
+            unsafe_code,
+            reason = "tcgetattr/tcsetattr disables TTY echo while reading a passphrase"
+        )]
+        let guard = unsafe {
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut orig) != 0 {
+                return Err(PlatformError::OsCall {
+                    op: "tcgetattr",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            let mut no_echo = orig;
+            no_echo.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &no_echo) != 0 {
+                return Err(PlatformError::OsCall {
+                    op: "tcsetattr",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            TermiosEchoGuard { fd, original: orig }
+        };
+        Some(guard)
+    } else {
+        None
+    };
+
+    let mut line = String::new();
+    let mut handle = stdin.lock();
+    handle.read_line(&mut line)?;
+    if is_tty {
+        let _ = writeln!(std::io::stderr());
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
 }
 
 /// Extracts OS-verified peer credentials from a connected Unix domain socket.
@@ -171,6 +391,27 @@ mod tests {
         assert_eq!(ident.pid, Some(std::process::id()));
         #[cfg(target_os = "macos")]
         assert!(ident.audit_token_bytes.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn secure_bind_sets_dir_and_socket_permissions_and_verifies_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("rt");
+        let sock = sub.join("agent.sock");
+        let listener = bind_unix_socket_secure(&sock, 0o600, None)?;
+        listener.set_nonblocking(false)?;
+
+        let dir_mode = std::fs::symlink_metadata(&sub)?.mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let sock_mode = std::fs::symlink_metadata(&sock)?.mode() & 0o777;
+        assert_eq!(sock_mode, 0o600);
+        verify_socket_owner(&sock, current_uid())?;
+
+        let _client = UnixStream::connect(&sock)?;
+        let (server, _) = listener.accept()?;
+        assert_eq!(peer_identity(&server)?.uid, current_uid());
         Ok(())
     }
 }

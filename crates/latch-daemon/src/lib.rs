@@ -10,7 +10,7 @@ pub use config::{
     BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection, SignerKind, default_runtime_dir,
 };
 pub use daemon::{DaemonHandle, LatchDaemon};
-pub use elevation::{RelayReply, RelayRequest};
+pub use elevation::{ElevationSocketMessage, ElevationSocketRequest, ElevationSocketResult};
 pub use state::DaemonState;
 
 use thiserror::Error;

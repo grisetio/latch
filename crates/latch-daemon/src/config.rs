@@ -27,7 +27,7 @@ pub fn default_runtime_dir() -> PathBuf {
             return PathBuf::from(home).join(".cache/latch");
         }
     }
-    PathBuf::from("/tmp/latch")
+    PathBuf::from(format!("/tmp/latch-{}", latch_platform::current_uid()))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,12 +83,24 @@ pub struct DaemonSection {
     /// Allowed peer UIDs on `agent.sock`. When empty, allows daemon's own UID.
     #[serde(default)]
     pub agent_allowed_uids: Vec<u32>,
+    /// Allowed peer UIDs on `ssh.sock`. When empty, allows daemon's own UID only.
+    #[serde(default)]
+    pub ssh_allowed_uids: Vec<u32>,
     /// Allowed peer UIDs on `betake.sock`. When empty, allows daemon's own UID only.
     #[serde(default)]
     pub betake_allowed_uids: Vec<u32>,
     /// Allowed peer UIDs on `admin.sock`. When empty, allows daemon's own UID only.
     #[serde(default)]
     pub admin_allowed_uids: Vec<u32>,
+    /// Optional POSIX group name or numeric GID to chown `agent.sock` and `ssh.sock`.
+    #[serde(default)]
+    pub agent_socket_group: Option<String>,
+    /// Optional octal mode for `agent.sock` (defaults to `0o660` when group is set, else `0o600`).
+    #[serde(default)]
+    pub agent_socket_mode: Option<u32>,
+    /// Optional octal mode for `ssh.sock` (defaults to `0o660` when group is set, else `0o600`).
+    #[serde(default)]
+    pub ssh_socket_mode: Option<u32>,
     /// Optional `age-plugin-se` identity path (macOS Secure Enclave).
     #[serde(default)]
     pub age_se_identity_path: Option<PathBuf>,
@@ -113,7 +125,9 @@ const fn default_true() -> bool {
     true
 }
 
+/// Declarative Bitwarden server coordinates (S16: NEVER stores plaintext passwords or API secrets).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BitwardenConfig {
     pub base_url: String,
     pub device_identifier: String,
@@ -122,10 +136,6 @@ pub struct BitwardenConfig {
     pub email: Option<String>,
     #[serde(default)]
     pub api_client_id: Option<String>,
-    #[serde(default)]
-    pub api_client_secret: Option<String>,
-    #[serde(default)]
-    pub master_password: Option<String>,
     /// Enable fast test KDF floors ONLY in integration tests.
     #[serde(default)]
     pub test_kdf_policy: bool,
@@ -218,6 +228,8 @@ pub struct CapabilityConfig {
     #[serde(default)]
     pub aws_service: Option<String>,
     #[serde(default)]
+    pub aws_allowed_regions: Vec<String>,
+    #[serde(default)]
     pub aws_endpoint_override: Option<String>,
     #[serde(default)]
     pub github_app_id: Option<String>,
@@ -241,6 +253,10 @@ pub struct CapabilityConfig {
     pub ssh_allow_forwarding: bool,
     #[serde(default)]
     pub browser_fillable: bool,
+    #[serde(default)]
+    pub cookie_domain: Option<String>,
+    #[serde(default)]
+    pub allowed_cookie_names: Vec<String>,
     #[serde(default)]
     pub upstream_base_path: String,
 }
@@ -269,11 +285,25 @@ impl CapabilityConfig {
     pub fn to_catalog_rule(&self) -> Result<CatalogRule, DaemonError> {
         let cap_id = CapId::new(self.id.clone())
             .map_err(|e| DaemonError::Config(format!("invalid cap_id `{}`: {e}", self.id)))?;
+        let target = self.target.clone().or_else(|| {
+            self.to_http_policy_rule().map(|r| {
+                let default_port = if r.scheme.eq_ignore_ascii_case("https") {
+                    443
+                } else {
+                    80
+                };
+                if r.port == default_port {
+                    format!("{}://{}{}", r.scheme, r.host, r.path_glob)
+                } else {
+                    format!("{}://{}:{}{}", r.scheme, r.host, r.port, r.path_glob)
+                }
+            })
+        });
         Ok(CatalogRule {
             id: cap_id,
             verb: self.verb,
             description: self.description.clone(),
-            target: self.target.clone(),
+            target,
             methods: self.methods.clone(),
             approval_tier: self.approval_tier,
             state: self.state,

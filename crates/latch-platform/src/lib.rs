@@ -9,7 +9,9 @@ pub mod unsealer;
 pub use fs_guard::verify_root_owned_dir;
 pub use hardening::{HardeningOptions, HardeningReport, SENSITIVE_ENV_VARS, harden_process};
 pub use peer_cred::{
-    PeerIdentity, current_gid, current_uid, peer_identity, set_socket_permissions,
+    PeerIdentity, bind_unix_socket_secure, chown_socket_group, current_gid, current_uid,
+    ensure_socket_dir, peer_identity, read_secret_line, resolve_group_gid, set_socket_permissions,
+    verify_socket_owner,
 };
 pub use unsealer::{
     AgeSeUnsealer, KeyUnsealer, MemoryUnsealer, PassphraseUnsealer, seal_master_key_with_passphrase,

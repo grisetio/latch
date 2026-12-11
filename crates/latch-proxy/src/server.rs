@@ -9,12 +9,14 @@ use crate::signers::oauth_capture::{CapturedOAuthTokens, inspect_and_capture};
 use crate::signers::oci::{OciSignerConfig, sign_oci_request};
 use crate::signers::tailscale::TailscaleOAuthExchanger;
 use crate::ssrf::{SsrfPolicy, resolve_and_connect};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use futures_util::stream;
 use http::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HOST,
-    HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION, SET_COOKIE, TE, TRAILER,
-    TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+    COOKIE, HOST, HeaderName, HeaderValue, LOCATION, ORIGIN, PROXY_AUTHORIZATION, SET_COOKIE, TE,
+    TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
@@ -45,7 +47,10 @@ pub struct AuthContext {
     pub cap_id: CapId,
     pub verb: CapVerb,
     pub session_id: String,
+    pub lease_token: Option<String>,
+    pub caller_uid: Option<u32>,
     pub dest_host: String,
+    pub canonical_url: String,
     pub method: String,
     pub path: String,
     pub header_slot: Option<String>,
@@ -56,6 +61,8 @@ pub struct AuthDecision {
     pub allowed: bool,
     pub decision: DecisionCode,
     pub lease_id: Option<String>,
+    pub caller_uid: Option<u32>,
+    pub session_id: Option<String>,
     pub message: Option<String>,
 }
 
@@ -75,6 +82,8 @@ impl ProxyAuthorizer for AllowAllAuthorizer {
             allowed: true,
             decision: DecisionCode::Ok,
             lease_id: None,
+            caller_uid: None,
+            session_id: None,
             message: None,
         }
     }
@@ -207,6 +216,8 @@ impl ProxyRoutingTable {
 pub struct ProxySharedState {
     pub routing: Arc<RwLock<ProxyRoutingTable>>,
     pub secret_registry: Arc<RwLock<SecretRegistry>>,
+    /// Maps captured `latch_oauth_*` placeholder -> `(host_lowercase, real_secret)`.
+    pub oauth_tokens: Arc<RwLock<HashMap<String, (String, SecretString)>>>,
     pub ssrf_policy: SsrfPolicy,
     pub upstream_tls: Arc<ClientConfig>,
     pub session_ca: Arc<SessionCa>,
@@ -345,6 +356,27 @@ async fn handle_reverse_request(
     state: Arc<ProxySharedState>,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    // S1: Block browser CSRF (`Origin`) and DNS rebinding (non-loopback `Host`) on reverse proxy.
+    if req.headers().contains_key(ORIGIN) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "latch: denied: browser Origin header rejected on reverse proxy",
+        );
+    }
+    let Some(host_val) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "latch: denied: missing Host header on reverse proxy",
+        );
+    };
+    let (host_only, _) = split_host_port(host_val);
+    if !is_loopback_host(host_only) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: denied: non-loopback Host `{host_only}` rejected on reverse proxy"),
+        );
+    }
+
     let raw_path_and_query = req
         .uri()
         .path_and_query()
@@ -425,6 +457,8 @@ async fn handle_reverse_request(
         route.oauth_capture,
         global_oauth_guard,
         route.block_redirects,
+        None,
+        false,
     )
     .await
 }
@@ -433,6 +467,14 @@ async fn handle_forward_request(
     state: Arc<ProxySharedState>,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    // S1: Block browser CSRF (`Origin`) on forward proxy listener.
+    if req.headers().contains_key(ORIGIN) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "latch: denied: browser Origin header rejected on forward proxy",
+        );
+    }
+
     if req.method() == Method::CONNECT {
         return handle_connect_tunnel(state, req).await;
     }
@@ -491,6 +533,8 @@ async fn handle_forward_request(
             route.oauth_capture,
             global_oauth_guard,
             route.block_redirects,
+            None,
+            true,
         )
         .await;
     }
@@ -571,14 +615,21 @@ async fn handle_connect_tunnel(
     };
 
     if is_mitm {
+        let connect_lease_token = extract_lease_token(req.headers(), true);
         let st = Arc::clone(&state);
         let host_clone = connect_host.clone();
         tokio::spawn(async move {
             let Ok(upgraded) = hyper::upgrade::on(req).await else {
                 return;
             };
-            let _ =
-                serve_mitm_connection(st, TokioIo::new(upgraded), host_clone, connect_port).await;
+            let _ = serve_mitm_connection(
+                st,
+                TokioIo::new(upgraded),
+                host_clone,
+                connect_port,
+                connect_lease_token,
+            )
+            .await;
         });
         let mut resp = Response::new(full_body(Bytes::new()));
         *resp.status_mut() = StatusCode::OK;
@@ -626,6 +677,7 @@ async fn serve_mitm_connection<IO>(
     io: IO,
     connect_host: String,
     connect_port: u16,
+    connect_lease_token: Option<String>,
 ) -> Result<(), ProxyError>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -662,12 +714,21 @@ where
         .map_err(|e| ProxyError::Tls(format!("MITM TLS handshake failed: {e}")))?;
 
     let bound_host = Arc::new(connect_host);
+    let shared_connect_token = Arc::new(connect_lease_token);
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&state);
         let expected_host = Arc::clone(&bound_host);
+        let tok = Arc::clone(&shared_connect_token);
         async move {
             Ok::<_, Infallible>(
-                handle_mitm_inner_request(st, req, &expected_host, connect_port).await,
+                handle_mitm_inner_request(
+                    st,
+                    req,
+                    &expected_host,
+                    connect_port,
+                    tok.as_deref().map(str::to_owned),
+                )
+                .await,
             )
         }
     });
@@ -684,7 +745,14 @@ async fn handle_mitm_inner_request(
     req: Request<Incoming>,
     bound_host: &str,
     bound_port: u16,
+    connect_lease_token: Option<String>,
 ) -> Response<ProxyBody> {
+    if req.headers().contains_key(ORIGIN) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "latch: denied: browser Origin header rejected on forward MITM proxy",
+        );
+    }
     // Verify inner Host / :authority matches SNI & CONNECT host!
     let inner_host_header = req
         .headers()
@@ -755,6 +823,8 @@ async fn handle_mitm_inner_request(
         route.oauth_capture,
         global_oauth_guard,
         route.block_redirects,
+        connect_lease_token,
+        true,
     )
     .await
 }
@@ -774,6 +844,8 @@ async fn execute_guarded_proxy(
     oauth_capture: bool,
     global_oauth_guard: bool,
     block_redirects: bool,
+    connect_lease_token: Option<String>,
+    allow_proxy_auth_header: bool,
 ) -> Response<ProxyBody> {
     let method = req.method().clone();
     let session_id = req
@@ -782,6 +854,8 @@ async fn execute_guarded_proxy(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_default();
+    let lease_token =
+        extract_lease_token(req.headers(), allow_proxy_auth_header).or(connect_lease_token);
 
     let canonical_url =
         build_canonical_url(&policy.scheme, &policy.host, policy.port, path_and_query);
@@ -789,23 +863,27 @@ async fn execute_guarded_proxy(
     let mut headers = req.headers().clone();
     headers.remove("x-latch-session");
     headers.remove("x-latch-lease");
+    headers.remove(PROXY_AUTHORIZATION);
 
     let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
     };
 
-    let action_hint = extract_action_hint(&headers, &body);
+    let action_hints = extract_action_hints(&headers, &body);
     let slot_label = match &policy.slot {
         InjectionSlot::Header(h) => Some(h.clone()),
         InjectionSlot::BodyField(b) => Some(b.clone()),
     };
 
-    let auth_ctx = AuthContext {
+    let mut auth_ctx = AuthContext {
         cap_id: cap_id.clone(),
         verb,
         session_id,
+        lease_token,
+        caller_uid: None,
         dest_host: policy.host.clone(),
+        canonical_url: canonical_url.clone(),
         method: method.as_str().to_owned(),
         path: path_and_query
             .split_once('?')
@@ -834,11 +912,11 @@ async fn execute_guarded_proxy(
 
     // 2. Canonical HTTP policy matcher (smuggling, traversal, method override, minting denylist)
     let target = HttpRequestTarget {
-        raw_url: canonical_url.clone(),
+        raw_url: canonical_url,
         method: method.as_str().to_owned(),
         headers: headers_vec,
         slot: policy.slot.clone(),
-        action_hint,
+        action_hints,
     };
     if let Err(err) = match_http_request(policy, &target) {
         let code = err.decision_code();
@@ -846,8 +924,14 @@ async fn execute_guarded_proxy(
         return error_response(StatusCode::FORBIDDEN, format!("latch: {code}: {err}"));
     }
 
-    // 3. Capability / lease authorization
+    // 3. Capability / lease authorization (requires valid LeaseToken!)
     let auth_decision = state.authorizer.authorize(&auth_ctx);
+    if let Some(uid) = auth_decision.caller_uid {
+        auth_ctx.caller_uid = Some(uid);
+    }
+    if let Some(sess) = auth_decision.session_id {
+        auth_ctx.session_id = sess;
+    }
     if !auth_decision.allowed {
         state
             .authorizer
@@ -926,14 +1010,23 @@ async fn execute_guarded_proxy(
                         }
                     }
                 }
-                InjectionSlot::BodyField(_) => {
-                    if let Ok(text) = std::str::from_utf8(&body_out)
-                        && text.contains(placeholder.as_str())
-                    {
-                        body_out = Bytes::from(
-                            text.replace(placeholder.as_str(), secret.as_str())
-                                .into_bytes(),
-                        );
+                InjectionSlot::BodyField(field_name) => {
+                    match substitute_body_field(
+                        &mut headers,
+                        &body_out,
+                        field_name,
+                        placeholder,
+                        secret.as_str(),
+                    ) {
+                        Ok(updated) => body_out = updated,
+                        Err(resp) => {
+                            state.authorizer.record_event(
+                                &auth_ctx,
+                                DecisionCode::PathDenied,
+                                auth_decision.lease_id,
+                            );
+                            return resp;
+                        }
                     }
                 }
             }
@@ -991,7 +1084,34 @@ async fn execute_guarded_proxy(
                 &mut headers,
                 &body_out,
             ) {
-                Ok((_scope, derived_aws_host)) => {
+                Ok((scope, derived_aws_host)) => {
+                    // S5: Pin derived AWS service, region, and host to policy!
+                    let service_ok = scope.service.eq_ignore_ascii_case(&aws_cfg.default_service);
+                    let region_ok = aws_cfg.allowed_regions.is_empty()
+                        || aws_cfg
+                            .allowed_regions
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(&scope.region));
+                    let host_pinned = aws_cfg.endpoint_override.is_none()
+                        || policy.host.to_ascii_lowercase().ends_with(".amazonaws.com");
+                    let host_ok =
+                        !host_pinned || derived_aws_host.eq_ignore_ascii_case(&policy.host);
+
+                    if !service_ok || !region_ok || !host_ok {
+                        state.authorizer.record_event(
+                            &auth_ctx,
+                            DecisionCode::PathDenied,
+                            auth_decision.lease_id,
+                        );
+                        return error_response(
+                            StatusCode::FORBIDDEN,
+                            format!(
+                                "latch: path_denied: AWS SigV4 derived host `{derived_aws_host}` (service=`{}`, region=`{}`) does not match policy host `{}` / service `{}`",
+                                scope.service, scope.region, policy.host, aws_cfg.default_service
+                            ),
+                        );
+                    }
+
                     if let Some(override_url) = &aws_cfg.endpoint_override {
                         if let Ok(u) = url::Url::parse(override_url)
                             && let Some(h) = u.host_str()
@@ -1016,7 +1136,7 @@ async fn execute_guarded_proxy(
             match minter.get_installation_token().await {
                 Ok(tok) => {
                     if let Ok(mut reg) = state.secret_registry.write() {
-                        reg.register(format!("gh-app-{}", cap_id.as_str()), &tok);
+                        reg.register_runtime(format!("gh-app-{}", cap_id.as_str()), &tok);
                     }
                     let val = format!("Bearer {}", tok.as_str());
                     match HeaderValue::from_str(&val) {
@@ -1041,7 +1161,7 @@ async fn execute_guarded_proxy(
             match exchanger.get_access_token().await {
                 Ok(tok) => {
                     if let Ok(mut reg) = state.secret_registry.write() {
-                        reg.register(format!("ts-oauth-{}", cap_id.as_str()), &tok);
+                        reg.register_runtime(format!("ts-oauth-{}", cap_id.as_str()), &tok);
                     }
                     let val = format!("Bearer {}", tok.as_str());
                     match HeaderValue::from_str(&val) {
@@ -1062,6 +1182,77 @@ async fn execute_guarded_proxy(
             }
         }
         CredentialInjection::None => {}
+    }
+
+    // S17: Swap back any captured `latch_oauth_*` placeholders bound to this target host inside `policy.slot`
+    let host_key = policy.host.to_ascii_lowercase();
+    let captured_for_host: Vec<(String, SecretString)> = state
+        .oauth_tokens
+        .read()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, (h, _))| *h == host_key)
+                .map(|(ph, (_, sec))| (ph.clone(), sec.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !captured_for_host.is_empty() {
+        match &policy.slot {
+            InjectionSlot::Header(hdr_name) => {
+                if let Ok(name) = HeaderName::from_bytes(hdr_name.as_bytes())
+                    && let Some(existing) = headers.get(&name).and_then(|v| v.to_str().ok())
+                {
+                    let mut updated = existing.to_owned();
+                    let mut swapped = false;
+                    for (ph, sec) in &captured_for_host {
+                        if updated.contains(ph.as_str()) {
+                            updated = updated.replace(ph.as_str(), sec.as_str());
+                            swapped = true;
+                        }
+                    }
+                    if swapped {
+                        injected_credential = true;
+                        match HeaderValue::from_str(&updated) {
+                            Ok(hv) => {
+                                headers.insert(name, hv);
+                            }
+                            Err(_) => {
+                                return error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "latch: invalid captured OAuth header value",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            InjectionSlot::BodyField(field_name) => {
+                for (ph, sec) in &captured_for_host {
+                    if body_out.windows(ph.len()).any(|w| w == ph.as_bytes()) {
+                        match substitute_body_field(
+                            &mut headers,
+                            &body_out,
+                            field_name,
+                            ph,
+                            sec.as_str(),
+                        ) {
+                            Ok(updated) => {
+                                body_out = updated;
+                                injected_credential = true;
+                            }
+                            Err(resp) => {
+                                state.authorizer.record_event(
+                                    &auth_ctx,
+                                    DecisionCode::PathDenied,
+                                    auth_decision.lease_id,
+                                );
+                                return resp;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 6. Force Accept-Encoding: identity on all injected requests so compressed bodies never bypass redaction
@@ -1219,14 +1410,22 @@ async fn forward_single_http_request(
         );
     }
 
-    // Guard 2: Reject unrecognized Content-Encoding (only absent or `identity` allowed)
-    if let Some(ce) = upstream_resp.headers().get(CONTENT_ENCODING) {
-        let enc_str = ce.to_str().unwrap_or("").trim().to_ascii_lowercase();
-        if !enc_str.is_empty() && enc_str != "identity" {
+    // Guard 2 (S24): Check EVERY Content-Encoding header value and token (only absent or `identity` allowed)
+    for ce in upstream_resp.headers().get_all(CONTENT_ENCODING) {
+        let Ok(raw_ce) = ce.to_str() else {
             return error_response(
                 StatusCode::BAD_GATEWAY,
-                format!("latch: unrecognized upstream Content-Encoding `{enc_str}`; rejected"),
+                "latch: non-ASCII upstream Content-Encoding header; rejected",
             );
+        };
+        for token in raw_ce.split(',') {
+            let enc_str = token.trim().to_ascii_lowercase();
+            if !enc_str.is_empty() && enc_str != "identity" {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: unrecognized upstream Content-Encoding `{enc_str}`; rejected"),
+                );
+            }
         }
     }
 
@@ -1272,15 +1471,29 @@ async fn forward_single_http_request(
             Ok(captured) => {
                 if let Ok(mut reg) = state.secret_registry.write() {
                     if let Some((ph, tok)) = &captured.captured.access_token {
-                        reg.register(ph.clone(), tok);
+                        reg.register_runtime(ph.clone(), tok);
                     }
                     if let Some((ph, tok)) = &captured.captured.refresh_token {
-                        reg.register(ph.clone(), tok);
+                        reg.register_runtime(ph.clone(), tok);
+                    }
+                    if let Some((ph, tok)) = &captured.captured.id_token {
+                        reg.register_runtime(ph.clone(), tok);
+                    }
+                }
+                if let Ok(mut map) = state.oauth_tokens.write() {
+                    let host_lower = host.to_ascii_lowercase();
+                    if let Some((ph, tok)) = &captured.captured.access_token {
+                        map.insert(ph.clone(), (host_lower.clone(), tok.clone()));
+                    }
+                    if let Some((ph, tok)) = &captured.captured.refresh_token {
+                        map.insert(ph.clone(), (host_lower.clone(), tok.clone()));
+                    }
+                    if let Some((ph, tok)) = &captured.captured.id_token {
+                        map.insert(ph.clone(), (host_lower, tok.clone()));
                     }
                 }
                 if let (Some(cb), Some(cid)) = (&state.oauth_capture_cb, cap_id)
-                    && (captured.captured.access_token.is_some()
-                        || captured.captured.refresh_token.is_some())
+                    && !captured.captured.is_empty()
                 {
                     cb(cid, &captured.captured);
                 }
@@ -1488,18 +1701,245 @@ fn split_host_port(authority: &str) -> (&str, Option<u16>) {
     }
 }
 
-fn extract_action_hint(headers: &HeaderMap, body: &[u8]) -> Option<String> {
-    if let Some(target) = headers.get("x-amz-target").and_then(|v| v.to_str().ok()) {
-        return Some(target.to_owned());
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn extract_lease_token(headers: &HeaderMap, allow_proxy_auth: bool) -> Option<String> {
+    if let Some(raw) = headers.get("x-latch-lease").and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
     }
-    if let Ok(text) = std::str::from_utf8(body) {
-        for pair in text.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k.eq_ignore_ascii_case("action")
-            {
-                return Some(v.to_owned());
+    if allow_proxy_auth
+        && let Some(raw) = headers
+            .get(PROXY_AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = raw.trim();
+        if let Some(bearer) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let tok = bearer.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_owned());
+            }
+        } else if let Some(basic) = trimmed
+            .strip_prefix("Basic ")
+            .or_else(|| trimmed.strip_prefix("basic "))
+            && let Ok(decoded_bytes) = STANDARD.decode(basic.trim())
+            && let Ok(decoded) = String::from_utf8(decoded_bytes)
+        {
+            let tok = match decoded.split_once(':') {
+                Some((_, pass)) if !pass.is_empty() => pass,
+                Some((user, _)) => user,
+                None => decoded.as_str(),
+            };
+            if !tok.is_empty() {
+                return Some(tok.to_owned());
             }
         }
     }
     None
+}
+
+fn json_value_contains_substring(val: &serde_json::Value, needle: &str) -> bool {
+    match val {
+        serde_json::Value::String(s) => s.contains(needle),
+        serde_json::Value::Array(arr) => {
+            arr.iter().any(|v| json_value_contains_substring(v, needle))
+        }
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains(needle) || json_value_contains_substring(v, needle)),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
+}
+
+/// S10: Surgically substitutes `placeholder` -> `secret` ONLY inside the exact named JSON or
+/// `application/x-www-form-urlencoded` body field, rejecting placeholders outside that field
+/// and recomputing `Content-Length` to the exact new byte length.
+fn substitute_body_field(
+    headers: &mut HeaderMap,
+    body: &[u8],
+    field_name: &str,
+    placeholder: &str,
+    secret: &str,
+) -> Result<Bytes, Response<ProxyBody>> {
+    let media_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let new_bytes = if media_type == "application/json" || media_type.ends_with("+json") {
+        let mut val: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+            error_response(
+                StatusCode::FORBIDDEN,
+                "latch: path_denied: BodyField JSON injection requires valid JSON body",
+            )
+        })?;
+        let Some(obj) = val.as_object_mut() else {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "latch: path_denied: BodyField JSON injection requires top-level JSON object",
+            ));
+        };
+        for (k, v) in obj.iter() {
+            if k != field_name
+                && (k.contains(placeholder) || json_value_contains_substring(v, placeholder))
+            {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "latch: path_denied: placeholder detected outside bound BodyField `{field_name}`"
+                    ),
+                ));
+            }
+        }
+        if let Some(target_val) = obj.get_mut(field_name) {
+            if let serde_json::Value::String(s) = target_val {
+                if s.contains(placeholder) {
+                    *s = s.replace(placeholder, secret);
+                }
+            } else if json_value_contains_substring(target_val, placeholder) {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "latch: path_denied: bound BodyField `{field_name}` must be a JSON string"
+                    ),
+                ));
+            }
+        }
+        serde_json::to_vec(&val).map_err(|_| {
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "latch: failed re-encoding JSON body after substitution",
+            )
+        })?
+    } else if media_type == "application/x-www-form-urlencoded" {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in url::form_urlencoded::parse(body) {
+            if k.contains(placeholder) || (k != field_name && v.contains(placeholder)) {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "latch: path_denied: placeholder detected outside bound form BodyField `{field_name}`"
+                    ),
+                ));
+            }
+            if k == field_name && v.contains(placeholder) {
+                let replaced = v.replace(placeholder, secret);
+                serializer.append_pair(&k, &replaced);
+            } else {
+                serializer.append_pair(&k, &v);
+            }
+        }
+        serializer.finish().into_bytes()
+    } else {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            format!(
+                "latch: path_denied: unsupported Content-Type `{media_type}` for BodyField injection"
+            ),
+        ));
+    };
+
+    headers.remove(CONTENT_LENGTH);
+    if let Ok(hv) = HeaderValue::from_str(&new_bytes.len().to_string()) {
+        headers.insert(CONTENT_LENGTH, hv);
+    }
+    Ok(Bytes::from(new_bytes))
+}
+
+fn extract_action_hints(headers: &HeaderMap, body: &[u8]) -> Vec<String> {
+    let mut hints = Vec::new();
+    for val in headers.get_all("x-amz-target") {
+        if let Ok(s) = val.to_str() {
+            hints.push(s.to_owned());
+        }
+    }
+    if !body.is_empty() {
+        for (k, v) in url::form_urlencoded::parse(body) {
+            if k.eq_ignore_ascii_case("action") {
+                hints.push(v.into_owned());
+            }
+        }
+    }
+    hints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_field_substitution_is_surgical_and_recomputes_content_length()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("999"));
+
+        let placeholder = "ph_short";
+        let secret = "much-longer-real-secret-value-1234567890";
+        let body = br#"{"api_key":"ph_short","other":"keep-me"}"#;
+
+        let out = substitute_body_field(&mut headers, body, "api_key", placeholder, secret)
+            .map_err(|_| "expected surgical substitution to succeed")?;
+        let parsed: serde_json::Value = serde_json::from_slice(&out)?;
+        assert_eq!(parsed["api_key"], secret);
+        assert_eq!(parsed["other"], "keep-me");
+        assert_eq!(
+            headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some(out.len().to_string().as_str())
+        );
+
+        // Exfil attempt putting placeholder in another JSON field MUST be rejected!
+        let exfil_body = br#"{"api_key":"ph_short","leak":"ph_short"}"#;
+        let exfil_res =
+            substitute_body_field(&mut headers, exfil_body, "api_key", placeholder, secret);
+        assert!(exfil_res.is_err());
+
+        // Form-urlencoded surgical substitution + exfil rejection
+        let mut form_headers = HeaderMap::new();
+        form_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let form_out = substitute_body_field(
+            &mut form_headers,
+            b"client_secret=ph_short&grant_type=client_credentials",
+            "client_secret",
+            placeholder,
+            secret,
+        )
+        .map_err(|_| "expected form substitution to succeed")?;
+        let form_str = String::from_utf8(form_out.to_vec())?;
+        assert!(form_str.contains(secret));
+        assert_eq!(
+            form_headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(form_out.len().to_string().as_str())
+        );
+
+        let form_exfil = substitute_body_field(
+            &mut form_headers,
+            b"client_secret=ph_short&note=ph_short",
+            "client_secret",
+            placeholder,
+            secret,
+        );
+        assert!(form_exfil.is_err());
+        Ok(())
+    }
 }

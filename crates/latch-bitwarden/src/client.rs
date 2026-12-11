@@ -153,6 +153,23 @@ impl BitwardenClient {
         Ok(token)
     }
 
+    /// Fetches prelogin KDF params and derives the 32-byte Bitwarden master key for `email`.
+    /// Used alongside `login_api_key` so API-key authenticated sessions can decrypt the vault.
+    pub async fn derive_master_key_for_email(
+        &self,
+        email: &str,
+        master_password: &SecretString,
+    ) -> Result<SecretBytes, BitwardenError> {
+        let prelogin = self.prelogin(email).await?;
+        let spec = prelogin_to_kdf_spec(&prelogin)?;
+        Ok(derive_master_key_with_policy(
+            master_password.as_bytes(),
+            email,
+            spec,
+            self.config.kdf_policy,
+        )?)
+    }
+
     /// Authenticates with email + master password (`password` grant), deriving master key via prelogin KDF.
     pub async fn login_password(
         &mut self,
@@ -274,7 +291,10 @@ impl BitwardenClient {
         let mut items_synced = 0usize;
         let mut items_skipped_out_of_scope = 0usize;
         let mut items_skipped_deleted = 0usize;
+        let mut synced_ids: HashSet<String> = HashSet::new();
 
+        // Decrypt all in-scope items first so a partial/tampered sync never prunes valid local items.
+        let mut decrypted_batch: Vec<(StoredItemMetadata, Vec<u8>)> = Vec::new();
         for cipher in &sync.ciphers {
             if cipher.deleted_date.is_some() {
                 items_skipped_deleted += 1;
@@ -306,10 +326,23 @@ impl BitwardenClient {
                 browser_fillable: item.browser_fillable,
                 cipher_type: item.cipher_type,
             };
-            let mut item_json = serde_json::to_vec(&item)?;
+            let item_json = serde_json::to_vec(&item)?;
+            synced_ids.insert(item.id.clone());
+            decrypted_batch.push((meta, item_json));
+        }
+
+        for (meta, mut item_json) in decrypted_batch {
             store.upsert_item(&meta, &item_json)?;
             item_json.zeroize();
             items_synced += 1;
+        }
+
+        // Prune any previously cached items that were deleted or moved out of scope on the server.
+        let mut items_pruned = 0usize;
+        for existing in store.list_metadata()? {
+            if !synced_ids.contains(&existing.item_id) && store.delete_item(&existing.item_id)? {
+                items_pruned += 1;
+            }
         }
 
         store.set_sync_meta("user_id", &sync.profile.id)?;
@@ -321,6 +354,7 @@ impl BitwardenClient {
             items_synced,
             items_skipped_out_of_scope,
             items_skipped_deleted,
+            items_pruned,
         })
     }
 

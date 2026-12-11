@@ -1,6 +1,7 @@
 //! Strict canonical HTTP policy matcher, credential-minting denylist, and exact origin matcher.
 
 use latch_protocol::DecisionCode;
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -89,8 +90,8 @@ pub struct HttpRequestTarget {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub slot: InjectionSlot,
-    /// Optional action name (e.g. AWS IAM/STS `Action` parameter extracted from form/query).
-    pub action_hint: Option<String>,
+    /// All action names extracted from headers (`x-amz-target`) or form body (`Action=...`).
+    pub action_hints: Vec<String>,
 }
 
 /// Validates a raw HTTP request against smuggling rules, credential-minting denylist,
@@ -147,12 +148,7 @@ pub fn match_http_request(
     reject_path_traversal(path)?;
 
     if !rule.allow_credential_minting {
-        check_credential_minting_denylist(
-            &method,
-            path,
-            parsed.query(),
-            req.action_hint.as_deref(),
-        )?;
+        check_credential_minting_denylist(&method, path, parsed.query(), &req.action_hints)?;
     }
 
     if !path_glob_matches(&rule.path_glob, path) {
@@ -251,59 +247,116 @@ fn reject_path_traversal(path: &str) -> Result<(), MatchError> {
     Ok(())
 }
 
+fn normalize_path_for_denylist(path: &str) -> String {
+    let decoded = percent_decode_str(path).decode_utf8_lossy();
+    let mut collapsed = String::with_capacity(decoded.len());
+    let mut prev_slash = false;
+    for ch in decoded.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch.to_ascii_lowercase());
+            prev_slash = false;
+        }
+    }
+    collapsed.trim_end_matches('/').to_owned()
+}
+
+fn is_denied_action(raw_action: &str) -> bool {
+    const DENIED_ACTIONS: [&str; 26] = [
+        "iam:createaccesskey",
+        "createaccesskey",
+        "iam:createloginprofile",
+        "createloginprofile",
+        "iam:createuser",
+        "createuser",
+        "iam:createservicespecificcredential",
+        "createservicespecificcredential",
+        "iam:attachuserpolicy",
+        "attachuserpolicy",
+        "iam:attachrolepolicy",
+        "attachrolepolicy",
+        "iam:putuserpolicy",
+        "putuserpolicy",
+        "iam:putrolepolicy",
+        "putrolepolicy",
+        "sts:getfederationtoken",
+        "getfederationtoken",
+        "sts:assumerole",
+        "assumerole",
+        "sts:assumerolewithwebidentity",
+        "assumerolewithwebidentity",
+        "sts:assumerolewithsaml",
+        "assumerolewithsaml",
+        "sts:getsessiontoken",
+        "getsessiontoken",
+    ];
+
+    let decoded = percent_decode_str(raw_action).decode_utf8_lossy();
+    let lower = decoded.trim().to_ascii_lowercase();
+    if DENIED_ACTIONS.contains(&lower.as_str()) {
+        return true;
+    }
+    if let Some((_, suffix)) = lower.rsplit_once('.')
+        && DENIED_ACTIONS.contains(&suffix)
+    {
+        return true;
+    }
+    false
+}
+
 fn check_credential_minting_denylist(
     method: &str,
     path: &str,
     query: Option<&str>,
-    action_hint: Option<&str>,
+    action_hints: &[String],
 ) -> Result<(), MatchError> {
-    let normalized_path = path.trim_end_matches('/');
+    let normalized_path = normalize_path_for_denylist(path);
     if method == "POST" {
-        if normalized_path == "/user/keys" {
+        if normalized_path == "/user/keys" || normalized_path.ends_with("/user/keys") {
             return Err(MatchError::CredentialMintingDenied("POST /user/keys"));
         }
-        if normalized_path == "/user/gpg_keys" {
+        if normalized_path == "/user/gpg_keys" || normalized_path.ends_with("/user/gpg_keys") {
             return Err(MatchError::CredentialMintingDenied("POST /user/gpg_keys"));
         }
-        if normalized_path == "/user/ssh_signing_keys" {
+        if normalized_path == "/user/ssh_signing_keys"
+            || normalized_path.ends_with("/user/ssh_signing_keys")
+        {
             return Err(MatchError::CredentialMintingDenied(
                 "POST /user/ssh_signing_keys",
             ));
         }
-        if normalized_path == "/authorizations" {
+        if normalized_path == "/authorizations" || normalized_path.ends_with("/authorizations") {
             return Err(MatchError::CredentialMintingDenied("POST /authorizations"));
         }
-        if normalized_path == "/client/v4/user/tokens" {
+        if normalized_path == "/client/v4/user/tokens"
+            || normalized_path.ends_with("/client/v4/user/tokens")
+        {
             return Err(MatchError::CredentialMintingDenied(
                 "POST /client/v4/user/tokens",
             ));
         }
     }
 
-    const DENIED_ACTIONS: [&str; 6] = [
-        "iam:createaccesskey",
-        "createaccesskey",
-        "iam:createloginprofile",
-        "createloginprofile",
-        "iam:createuser",
-        "sts:getfederationtoken",
-    ];
-
-    if let Some(hint) = action_hint {
-        let lower = hint.to_ascii_lowercase();
-        if DENIED_ACTIONS.contains(&lower.as_str()) {
-            return Err(MatchError::CredentialMintingDenied("iam:CreateAccessKey"));
+    for hint in action_hints {
+        if is_denied_action(hint) {
+            return Err(MatchError::CredentialMintingDenied(
+                "credential-minting AWS action",
+            ));
         }
     }
 
     if let Some(q) = query {
         for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k.eq_ignore_ascii_case("action")
-            {
-                let lower = v.to_ascii_lowercase();
-                if DENIED_ACTIONS.contains(&lower.as_str()) {
-                    return Err(MatchError::CredentialMintingDenied("iam:CreateAccessKey"));
+            if let Some((k, v)) = pair.split_once('=') {
+                let k_dec = percent_decode_str(k).decode_utf8_lossy();
+                if k_dec.eq_ignore_ascii_case("action") && is_denied_action(v) {
+                    return Err(MatchError::CredentialMintingDenied(
+                        "credential-minting AWS action",
+                    ));
                 }
             }
         }
@@ -496,7 +549,7 @@ mod tests {
             method: "POST".to_owned(),
             headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
             slot: InjectionSlot::Header("authorization".to_owned()),
-            action_hint: None,
+            action_hints: Vec::new(),
         };
         assert!(match_http_request(&cf_rule(), &req).is_ok());
     }
@@ -520,7 +573,7 @@ mod tests {
                 method: "POST".to_owned(),
                 headers: Vec::new(),
                 slot: InjectionSlot::Header("Authorization".to_owned()),
-                action_hint: None,
+                action_hints: Vec::new(),
             };
             assert!(
                 matches!(
@@ -537,7 +590,7 @@ mod tests {
             method: "POST".to_owned(),
             headers: vec![("X-HTTP-Method-Override".to_owned(), "DELETE".to_owned())],
             slot: InjectionSlot::Header("Authorization".to_owned()),
-            action_hint: None,
+            action_hints: Vec::new(),
         };
         assert!(matches!(
             match_http_request(&rule, &override_req),
@@ -552,26 +605,37 @@ mod tests {
             host: "api.github.com".to_owned(),
             port: 443,
             methods: vec!["POST".to_owned()],
-            path_glob: "/user/**".to_owned(),
+            path_glob: "/**".to_owned(),
             slot: InjectionSlot::Header("Authorization".to_owned()),
             allow_credential_minting: false,
         };
 
-        for path in ["/user/keys", "/user/gpg_keys"] {
+        // Covers direct paths, percent-encoded unreserved chars (`%73` -> `s`), repeated slashes, and GHES prefix!
+        for path in [
+            "/user/keys",
+            "/user/gpg_keys",
+            "/user/key%73",
+            "//user//keys",
+            "/api/v3/user/keys",
+            "/api/v3/user/ssh_signing_keys",
+        ] {
             let req = HttpRequestTarget {
                 raw_url: format!("https://api.github.com{path}"),
                 method: "POST".to_owned(),
                 headers: Vec::new(),
                 slot: InjectionSlot::Header("Authorization".to_owned()),
-                action_hint: None,
+                action_hints: Vec::new(),
             };
-            assert!(matches!(
-                match_http_request(&gh_rule, &req),
-                Err(MatchError::CredentialMintingDenied(_))
-            ));
+            assert!(
+                matches!(
+                    match_http_request(&gh_rule, &req),
+                    Err(MatchError::CredentialMintingDenied(_))
+                ),
+                "expected credential-minting denial for {path}"
+            );
         }
 
-        // AWS IAM CreateAccessKey blocked
+        // AWS IAM/STS bare action names, percent-encoded actions, and SECOND Action parameter
         let aws_rule = HttpPolicyRule {
             scheme: "https".to_owned(),
             host: "iam.amazonaws.com".to_owned(),
@@ -581,15 +645,40 @@ mod tests {
             slot: InjectionSlot::Header("Authorization".to_owned()),
             allow_credential_minting: false,
         };
-        let iam_req = HttpRequestTarget {
-            raw_url: "https://iam.amazonaws.com/?Action=CreateAccessKey".to_owned(),
+        for query in [
+            "Action=CreateAccessKey",
+            "Action=CreateUser",
+            "Action=GetFederationToken",
+            "Action=AssumeRole",
+            "Action=GetCallerIdentity&Action=CreateUser",
+            "%41ction=Create%55ser",
+        ] {
+            let iam_req = HttpRequestTarget {
+                raw_url: format!("https://iam.amazonaws.com/?{query}"),
+                method: "POST".to_owned(),
+                headers: Vec::new(),
+                slot: InjectionSlot::Header("Authorization".to_owned()),
+                action_hints: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    match_http_request(&aws_rule, &iam_req),
+                    Err(MatchError::CredentialMintingDenied(_))
+                ),
+                "expected denial for query `{query}`"
+            );
+        }
+
+        // Multiple body Action hints: benign first, malicious second must STILL be blocked!
+        let multi_hint_req = HttpRequestTarget {
+            raw_url: "https://iam.amazonaws.com/".to_owned(),
             method: "POST".to_owned(),
             headers: Vec::new(),
             slot: InjectionSlot::Header("Authorization".to_owned()),
-            action_hint: Some("iam:CreateAccessKey".to_owned()),
+            action_hints: vec!["GetCallerIdentity".to_owned(), "CreateUser".to_owned()],
         };
         assert!(matches!(
-            match_http_request(&aws_rule, &iam_req),
+            match_http_request(&aws_rule, &multi_hint_req),
             Err(MatchError::CredentialMintingDenied(_))
         ));
 
@@ -600,7 +689,7 @@ mod tests {
             method: "POST".to_owned(),
             headers: Vec::new(),
             slot: InjectionSlot::Header("Authorization".to_owned()),
-            action_hint: None,
+            action_hints: Vec::new(),
         };
         assert!(match_http_request(&gh_rule, &allowed_req).is_ok());
     }
