@@ -9,16 +9,17 @@ mod run;
 mod service;
 mod sops;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use client::{send_admin_request, send_agent_request};
-use latch_daemon::{BackupKeyMode, VaultBackend};
+use latch_daemon::{BackupKeyMode, DaemonConfig, VaultBackend};
 use latch_policy::AuditLedger;
 use latch_protocol::{
     AdminRequest, AdminResponsePayload, AgentRequest, AgentResponse, AgentResponsePayload,
     BackupMaterial, BitwardenSyncCredentials, CapId, CapVerb, DecisionCode, UnlockMaterial,
     VaultItemKind, format_latch_error,
 };
-use profile::{DEFAULT_PROFILE, ProfileCreateArgs, resolve_profile_paths};
+use profile::{DEFAULT_PROFILE, ProfileCreateArgs, ProfilePaths, resolve_profile_paths};
 use std::collections::BTreeMap;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
@@ -382,8 +383,72 @@ enum LeaseCommands {
     RevokeThread { thread_id: String },
 }
 
+#[derive(Debug)]
+struct SocketArg {
+    value: Option<PathBuf>,
+    from_command_line: bool,
+}
+
+impl SocketArg {
+    fn from_matches(matches: &ArgMatches, id: &str, value: Option<PathBuf>) -> Self {
+        Self {
+            value,
+            from_command_line: matches.value_source(id) == Some(ValueSource::CommandLine),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SocketSelection {
+    agent_sock: PathBuf,
+    admin_sock: PathBuf,
+    explicit_admin_sock: Option<PathBuf>,
+}
+
+/// Picks the agent/admin sockets for `profile_name`. An explicit `--agent-socket` /
+/// `--admin-socket` flag always wins. `LATCH_AGENT_SOCKET` / `LATCH_ADMIN_SOCKET` describe
+/// the `personal` daemon, so they are honored only on that profile; a named profile resolves
+/// its own sockets from its `latch.toml` (when loadable) or its default runtime paths.
+fn select_sockets(
+    profile_name: &str,
+    agent: SocketArg,
+    admin: SocketArg,
+    profile_paths: &ProfilePaths,
+    profile_config: Option<&DaemonConfig>,
+) -> SocketSelection {
+    let honor_env = profile_name == DEFAULT_PROFILE;
+    let pick = |arg: SocketArg| arg.value.filter(|_| arg.from_command_line || honor_env);
+    let (default_agent, default_admin) = match profile_config.filter(|_| !honor_env) {
+        Some(cfg) => (
+            cfg.daemon.agent_socket.clone(),
+            cfg.daemon.admin_socket.clone(),
+        ),
+        None => (
+            profile_paths.agent_socket.clone(),
+            profile_paths.admin_socket.clone(),
+        ),
+    };
+    let explicit_admin_sock = pick(admin);
+    SocketSelection {
+        agent_sock: pick(agent).unwrap_or(default_agent),
+        admin_sock: explicit_admin_sock.clone().unwrap_or(default_admin),
+        explicit_admin_sock,
+    }
+}
+
+fn load_named_profile_config(profile_name: &str, paths: &ProfilePaths) -> Option<DaemonConfig> {
+    if profile_name == DEFAULT_PROFILE || !paths.config_path.exists() {
+        return None;
+    }
+    DaemonConfig::load_from_path(&paths.config_path).ok()
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     let profile_name = cli
         .profile
         .filter(|s| !s.is_empty())
@@ -395,13 +460,20 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_ERROR);
         }
     };
-    let explicit_admin_sock = cli.admin_socket.clone();
-    let agent_sock = cli
-        .agent_socket
-        .unwrap_or_else(|| profile_paths.agent_socket.clone());
-    let admin_sock = cli
-        .admin_socket
-        .unwrap_or_else(|| profile_paths.admin_socket.clone());
+    let agent_arg = SocketArg::from_matches(&matches, "agent_socket", cli.agent_socket);
+    let admin_arg = SocketArg::from_matches(&matches, "admin_socket", cli.admin_socket);
+    let profile_config = if agent_arg.from_command_line && admin_arg.from_command_line {
+        None
+    } else {
+        load_named_profile_config(&profile_name, &profile_paths)
+    };
+    let sockets = select_sockets(
+        &profile_name,
+        agent_arg,
+        admin_arg,
+        &profile_paths,
+        profile_config.as_ref(),
+    );
     // S11: Prefer `T3CODE_THREAD_ID`, fall back to `T3_THREAD_ID`, then `"cli-session"`.
     let session_id = cli
         .session_id
@@ -417,9 +489,9 @@ fn main() -> ExitCode {
     let code = dispatch(
         cli.command,
         &profile_name,
-        &agent_sock,
-        &admin_sock,
-        explicit_admin_sock.as_deref(),
+        &sockets.agent_sock,
+        &sockets.admin_sock,
+        sockets.explicit_admin_sock.as_deref(),
         &session_id,
         cli.json,
     );
@@ -1430,5 +1502,173 @@ fn read_backup_material(
             passphrase: Some(pass),
             raw_key_b64url: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn paths(runtime: &str) -> ProfilePaths {
+        let runtime_dir = PathBuf::from(runtime);
+        ProfilePaths {
+            config_dir: PathBuf::from("/cfg"),
+            config_path: PathBuf::from("/cfg/latch.toml"),
+            data_dir: PathBuf::from("/data"),
+            agent_socket: runtime_dir.join("agent.sock"),
+            betake_socket: runtime_dir.join("betake.sock"),
+            admin_socket: runtime_dir.join("admin.sock"),
+            ssh_agent_socket: runtime_dir.join("ssh-agent.sock"),
+            runtime_dir,
+        }
+    }
+
+    fn env_arg(path: &str) -> SocketArg {
+        SocketArg {
+            value: Some(PathBuf::from(path)),
+            from_command_line: false,
+        }
+    }
+
+    fn cli_arg(path: &str) -> SocketArg {
+        SocketArg {
+            value: Some(PathBuf::from(path)),
+            from_command_line: true,
+        }
+    }
+
+    fn unset() -> SocketArg {
+        SocketArg {
+            value: None,
+            from_command_line: false,
+        }
+    }
+
+    fn acme_config() -> Result<DaemonConfig, toml::de::Error> {
+        toml::from_str(
+            r#"
+[daemon]
+agent_socket = "/acme-cfg/agent.sock"
+betake_socket = "/acme-cfg/betake.sock"
+admin_socket = "/acme-cfg/admin.sock"
+ssh_agent_socket = "/acme-cfg/ssh.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "/acme-cfg/vault.db"
+audit_log_path = "/acme-cfg/audit.jsonl"
+audit_head_path = "/acme-cfg/audit.head"
+keys_dir = "/acme-cfg/keys"
+"#,
+        )
+    }
+
+    #[test]
+    fn named_profile_ignores_personal_socket_env() {
+        let sel = select_sockets(
+            "acme",
+            env_arg("/personal/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run/profiles/acme"),
+            None,
+        );
+        assert_eq!(
+            sel,
+            SocketSelection {
+                agent_sock: PathBuf::from("/run/profiles/acme/agent.sock"),
+                admin_sock: PathBuf::from("/run/profiles/acme/admin.sock"),
+                explicit_admin_sock: None,
+            }
+        );
+    }
+
+    #[test]
+    fn named_profile_prefers_its_config_sockets_over_env() -> TestResult {
+        let cfg = acme_config()?;
+        let sel = select_sockets(
+            "acme",
+            env_arg("/personal/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run/profiles/acme"),
+            Some(&cfg),
+        );
+        assert_eq!(sel.agent_sock, PathBuf::from("/acme-cfg/agent.sock"));
+        assert_eq!(sel.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
+        assert_eq!(sel.explicit_admin_sock, None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_cli_flags_win_on_named_profile() -> TestResult {
+        let cfg = acme_config()?;
+        let sel = select_sockets(
+            "acme",
+            cli_arg("/custom/agent.sock"),
+            cli_arg("/custom/admin.sock"),
+            &paths("/run/profiles/acme"),
+            Some(&cfg),
+        );
+        assert_eq!(
+            sel,
+            SocketSelection {
+                agent_sock: PathBuf::from("/custom/agent.sock"),
+                admin_sock: PathBuf::from("/custom/admin.sock"),
+                explicit_admin_sock: Some(PathBuf::from("/custom/admin.sock")),
+            }
+        );
+        let mixed = select_sockets(
+            "acme",
+            cli_arg("/custom/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run/profiles/acme"),
+            Some(&cfg),
+        );
+        assert_eq!(mixed.agent_sock, PathBuf::from("/custom/agent.sock"));
+        assert_eq!(mixed.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
+        assert_eq!(mixed.explicit_admin_sock, None);
+        Ok(())
+    }
+
+    #[test]
+    fn personal_profile_honors_socket_env() -> TestResult {
+        let cfg = acme_config()?;
+        let sel = select_sockets(
+            DEFAULT_PROFILE,
+            env_arg("/personal/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run"),
+            Some(&cfg),
+        );
+        assert_eq!(
+            sel,
+            SocketSelection {
+                agent_sock: PathBuf::from("/personal/agent.sock"),
+                admin_sock: PathBuf::from("/personal/admin.sock"),
+                explicit_admin_sock: Some(PathBuf::from("/personal/admin.sock")),
+            }
+        );
+        let fallback = select_sockets(DEFAULT_PROFILE, unset(), unset(), &paths("/run"), None);
+        assert_eq!(fallback.agent_sock, PathBuf::from("/run/agent.sock"));
+        assert_eq!(fallback.admin_sock, PathBuf::from("/run/admin.sock"));
+        assert_eq!(fallback.explicit_admin_sock, None);
+        Ok(())
+    }
+
+    #[test]
+    fn value_source_detects_command_line_flags_in_any_position() -> TestResult {
+        for argv in [
+            vec!["latch", "--agent-socket", "/custom/agent.sock", "status"],
+            vec!["latch", "status", "--agent-socket", "/custom/agent.sock"],
+        ] {
+            let matches = Cli::command().try_get_matches_from(&argv)?;
+            let cli = Cli::from_arg_matches(&matches)?;
+            let agent = SocketArg::from_matches(&matches, "agent_socket", cli.agent_socket);
+            assert!(agent.from_command_line, "{argv:?}");
+            assert_eq!(agent.value, Some(PathBuf::from("/custom/agent.sock")));
+            let admin = SocketArg::from_matches(&matches, "admin_socket", cli.admin_socket);
+            assert!(!admin.from_command_line, "{argv:?}");
+        }
+        Ok(())
     }
 }

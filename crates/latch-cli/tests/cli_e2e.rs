@@ -495,3 +495,136 @@ async fn cli_passphrase_unlock_rejects_wrong_passphrase_and_imports_backup() -> 
     daemon.shutdown().await;
     Ok(())
 }
+
+fn spawn_labeled_agent_socket(path: &std::path::Path, label: &str) -> std::io::Result<()> {
+    use std::io::{BufRead as _, BufReader};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    let reply = format!(
+        "{}\n",
+        serde_json::json!({ "v": 1, "id": "cli-1", "code": "ok", "message": label })
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut line = String::new();
+            let Ok(reader_stream) = stream.try_clone() else {
+                continue;
+            };
+            if BufReader::new(reader_stream).read_line(&mut line).is_ok() {
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn named_profile_ignores_personal_agent_socket_env() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    let runtime = tmp.path().join("run");
+    std::fs::create_dir_all(&home)?;
+
+    let personal_sock = tmp.path().join("personal-agent.sock");
+    let acme_sock = runtime.join("latch/profiles/acme/agent.sock");
+    let custom_sock = tmp.path().join("custom-agent.sock");
+    let beta_sock = tmp.path().join("beta-cfg-agent.sock");
+    spawn_labeled_agent_socket(&personal_sock, "personal-daemon")?;
+    spawn_labeled_agent_socket(&acme_sock, "acme-daemon")?;
+    spawn_labeled_agent_socket(&custom_sock, "custom-daemon")?;
+    spawn_labeled_agent_socket(&beta_sock, "beta-daemon")?;
+
+    let beta_dir = config_home.join("latch/profiles/beta");
+    std::fs::create_dir_all(&beta_dir)?;
+    let beta_state = tmp.path().join("beta-state");
+    std::fs::write(
+        beta_dir.join("latch.toml"),
+        format!(
+            r#"[daemon]
+agent_socket = "{agent}"
+betake_socket = "{state}/betake.sock"
+admin_socket = "{state}/admin.sock"
+ssh_agent_socket = "{state}/ssh.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "{state}/vault.db"
+audit_log_path = "{state}/audit.jsonl"
+audit_head_path = "{state}/audit.head"
+keys_dir = "{state}/keys"
+"#,
+            agent = beta_sock.display(),
+            state = beta_state.display(),
+        ),
+    )?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let run = |envs: &[(&str, &std::path::Path)], args: &[&str]| -> Result<String, String> {
+        let mut cmd = Command::new(latch_bin);
+        cmd.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env("LATCH_AGENT_SOCKET", &personal_sock)
+            .env("LATCH_ADMIN_SOCKET", tmp.path().join("personal-admin.sock"))
+            .env_remove("LATCH_PROFILE")
+            .env_remove("LATCH_CONFIG");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd
+            .args(["--json"])
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+        Ok(json["message"].as_str().unwrap_or_default().to_owned())
+    };
+
+    assert_eq!(run(&[], &["--profile", "acme", "status"])?, "acme-daemon");
+    assert_eq!(run(&[], &["status", "--profile", "acme"])?, "acme-daemon");
+    assert_eq!(run(&[], &["--profile", "acme", "catalog"])?, "acme-daemon");
+    let acme = std::path::Path::new("acme");
+    assert_eq!(run(&[("LATCH_PROFILE", acme)], &["status"])?, "acme-daemon");
+    assert_eq!(run(&[], &["--profile", "beta", "status"])?, "beta-daemon");
+
+    let custom = custom_sock.display().to_string();
+    assert_eq!(
+        run(
+            &[],
+            &["--profile", "acme", "--agent-socket", &custom, "status"]
+        )?,
+        "custom-daemon"
+    );
+    assert_eq!(
+        run(
+            &[],
+            &["--profile", "acme", "status", "--agent-socket", &custom]
+        )?,
+        "custom-daemon"
+    );
+    assert_eq!(
+        run(
+            &[("LATCH_PROFILE", acme)],
+            &["--agent-socket", &custom, "status"]
+        )?,
+        "custom-daemon"
+    );
+
+    assert_eq!(run(&[], &["status"])?, "personal-daemon");
+    assert_eq!(
+        run(&[], &["--profile", "personal", "status"])?,
+        "personal-daemon"
+    );
+    Ok(())
+}
