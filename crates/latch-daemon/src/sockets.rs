@@ -803,6 +803,34 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                 Err((code, msg)) => err_admin(env.id, code, msg),
             }
         }
+        AdminRequest::MigrateCollectionsToFolder { folder_name } => {
+            match state
+                .migrate_collections_to_folder(peer.uid, &folder_name)
+                .await
+            {
+                Ok((folder_id, items)) => {
+                    let created = items.iter().filter(|i| i.created).count();
+                    let mut details = BTreeMap::new();
+                    details.insert("folder_id".to_owned(), serde_json::json!(folder_id));
+                    details.insert("created_count".to_owned(), serde_json::json!(created));
+                    details.insert(
+                        "reused_count".to_owned(),
+                        serde_json::json!(items.len() - created),
+                    );
+                    ok_admin_payload(
+                        env.id,
+                        "collection items copied into personal folder",
+                        details,
+                        AdminResponsePayload::MigratedToFolder {
+                            folder_id,
+                            folder_name: folder_name.trim().to_owned(),
+                            items,
+                        },
+                    )
+                }
+                Err((code, msg)) => err_admin(env.id, code, msg),
+            }
+        }
         AdminRequest::HandoverManifest => match state.handover_manifest() {
             Ok(manifest) => ok_admin_payload(
                 env.id,

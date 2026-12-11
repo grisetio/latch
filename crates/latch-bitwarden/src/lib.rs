@@ -11,7 +11,9 @@ pub use client::{
 pub use error::BitwardenError;
 pub use models::{
     CipherFido2Credential, CipherField, CipherLogin, CipherLoginUri, CreateCipherRequest,
-    DecryptedField, DecryptedLogin, DecryptedPasskey, DecryptedUri, KdfType, PreloginRequest,
-    PreloginResponse, SyncCipher, SyncCollection, SyncFolder, SyncOrganization, SyncProfile,
+    CreateFolderRequest, CreatePersonalCipherRequest, DecryptedField, DecryptedLogin,
+    DecryptedPasskey, DecryptedUri, Fido2CredentialRequest, FolderMigrationEntry,
+    FolderMigrationReport, KdfType, LoginRequest, PreloginRequest, PreloginResponse,
+    SecureNoteRequest, SyncCipher, SyncCollection, SyncFolder, SyncOrganization, SyncProfile,
     SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem,
 };

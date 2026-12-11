@@ -37,7 +37,9 @@ This document defines the security boundaries, trust assumptions, and mitigation
   - Unauthenticated cipher types (Type 0) are unconditionally rejected.
   - Constant-time MAC verification (`subtle::ConstantTimeEq`) always runs before AES-CBC decryption for Type 2; AEAD tag verification gates all XAES-256-GCM / Type 7 COSE Encrypt0 decryptions.
   - Live KDF minimums are pinned (`PBKDF2 >= 600,000` iterations; `Argon2id >= 32 MiB`, `>= 3` iterations).
-  - Sync strictly scopes agent-visible vault items to explicitly configured Bitwarden collection IDs. The opt-in `[bitwarden].include_personal_logins = true` also admits personal (no organization) Login items; personal Secure Notes, Cards, Identities, and SSH Keys stay out of scope.
+  - Sync strictly scopes agent-visible vault items to explicitly configured Bitwarden collection IDs (`allowed_collection_ids`) and personal folder IDs (`allowed_folder_ids`, every item type in the folder). The opt-in `[bitwarden].include_personal_logins = true` also admits personal (no organization) Login items; other personal Secure Notes, Cards, Identities, and SSH Keys stay out of scope unless they sit in an allowed folder.
+  - Organization keys reach the client wrapped in RSA-2048-OAEP, which is not quantum-resistant. Personal folder items are encrypted only with the symmetric AES-256 user key. When `allowed_collection_ids` is empty, sync decrypts neither the RSA private key nor any organization key or collection name.
+  - `latch vault migrate-to-folder` runs inside latchd with the sealed API key and user key, so no master password or secret value crosses `admin.sock`. Its response and audit entry carry only item IDs, item names, and counts.
 
 ### Local Disk Inspection, Clock Manipulation, and Log Tampering
 - **Goal**: Read plaintext secrets from SQLite or memory dumps, roll back the system clock to extend expired leases, or erase audit entries.

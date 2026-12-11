@@ -29,4 +29,14 @@ pub enum BitwardenError {
     Crypto(#[from] CryptoError),
     #[error("invalid UTF-8 in decrypted vault field")]
     InvalidUtf8,
+    #[error(
+        "cipher {item_id} has type {cipher_type}; only Login (1) and Secure Note (2) items can be copied into a personal folder"
+    )]
+    UnsupportedCipherType { item_id: String, cipher_type: u8 },
+    #[error(
+        "{count} collection items share the name `{name}`; rename them so each personal copy maps to exactly one source"
+    )]
+    DuplicateItemName { name: String, count: usize },
+    #[error("folder name must not be empty")]
+    EmptyFolderName,
 }

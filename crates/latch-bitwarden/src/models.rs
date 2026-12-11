@@ -272,6 +272,80 @@ pub struct UpdateCipherRequest {
     pub fields: Vec<CipherField>,
 }
 
+/// `POST /api/folders` body: a personal folder whose name is encrypted with the user key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFolderRequest {
+    pub name: String,
+}
+
+/// `POST /api/ciphers` v1 body for a personal cipher (`organizationId: null`) whose fields are
+/// each encrypted with the user key. Absent values serialize as explicit `null`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePersonalCipherRequest {
+    #[serde(rename = "type")]
+    pub cipher_type: u8,
+    pub organization_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub name: String,
+    pub notes: Option<String>,
+    pub login: Option<LoginRequest>,
+    pub secure_note: Option<SecureNoteRequest>,
+    pub fields: Vec<CipherField>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequest {
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub totp: Option<String>,
+    pub uris: Vec<CipherLoginUri>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fido2_credentials: Vec<Fido2CredentialRequest>,
+}
+
+/// Encrypted passkey for cipher creation. Every value except `creationDate` is an EncString.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fido2CredentialRequest {
+    pub credential_id: String,
+    pub key_type: String,
+    pub key_algorithm: String,
+    pub key_curve: String,
+    pub key_value: String,
+    pub rp_id: String,
+    pub user_handle: String,
+    pub counter: String,
+    pub discoverable: String,
+    pub creation_date: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecureNoteRequest {
+    #[serde(rename = "type")]
+    pub note_type: u8,
+}
+
+/// Value-free result of copying collection items into a personal folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderMigrationReport {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub folder_created: bool,
+    pub items: Vec<FolderMigrationEntry>,
+}
+
+/// One source item: `created == false` means a personal copy with the same name already existed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderMigrationEntry {
+    pub old_id: String,
+    pub new_id: String,
+    pub name: String,
+    pub created: bool,
+}
+
 /// Decrypted v2 `data` envelope payload (plaintext JSON encrypted inside `cipher.data`).
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]

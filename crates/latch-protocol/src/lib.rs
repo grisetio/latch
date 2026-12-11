@@ -29,8 +29,8 @@ pub use capability::{ApprovalTier, CapId, CapVerb, CatalogEntry, LeaseSummary, P
 pub use rpc::{
     AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, AgentEnvelope, AgentRequest,
     AgentResponse, AgentResponsePayload, BackupMaterial, BitwardenSyncCredentials, DecisionCode,
-    DestructiveAction, HandoverBackupTargetSummary, HandoverManifest, ProtocolError,
-    RedactedExecEnv, UnlockMaterial, VaultItemKind, VaultItemSummary, decode_ndjson_line,
-    decode_ndjson_line_with_limit, encode_ndjson_line, encode_ndjson_line_with_limit,
-    format_latch_error,
+    DestructiveAction, HandoverBackupTargetSummary, HandoverManifest, MigratedCipherSummary,
+    ProtocolError, RedactedExecEnv, UnlockMaterial, VaultItemKind, VaultItemSummary,
+    decode_ndjson_line, decode_ndjson_line_with_limit, encode_ndjson_line,
+    encode_ndjson_line_with_limit, format_latch_error,
 };

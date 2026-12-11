@@ -3,8 +3,10 @@
 use crate::error::BitwardenError;
 use crate::models::{
     CipherFido2Credential, CipherField, CipherLogin, CipherLoginUri, CreateCipherRequest,
-    DecryptedField, DecryptedLogin, DecryptedPasskey, DecryptedUri, PreloginRequest,
-    PreloginResponse, SyncCipher, SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest,
+    CreateFolderRequest, CreatePersonalCipherRequest, DecryptedField, DecryptedLogin,
+    DecryptedPasskey, DecryptedUri, Fido2CredentialRequest, FolderMigrationEntry,
+    FolderMigrationReport, LoginRequest, PreloginRequest, PreloginResponse, SecureNoteRequest,
+    SyncCipher, SyncFolder, SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest,
     V2CipherDataPayload, VaultItem,
 };
 use base64::Engine as _;
@@ -22,12 +24,18 @@ use latch_crypto::store::{StoredItemMetadata, VaultStore};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use rsa::RsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use zeroize::Zeroize as _;
 
 const BROWSER_FILLABLE_FIELD: &str = "latch.browser_fillable";
 const CIPHER_TYPE_LOGIN: u8 = 1;
+const CIPHER_TYPE_SECURE_NOTE: u8 = 2;
+const SECURE_NOTE_TYPE_GENERIC: u8 = 0;
+const PASSKEY_KEY_TYPE: &str = "public-key";
+const PASSKEY_KEY_ALGORITHM: &str = "ECDSA";
+const PASSKEY_KEY_CURVE: &str = "P-256";
+const PASSKEY_DISCOVERABLE: &str = "true";
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -75,6 +83,9 @@ pub struct SyncOptions {
     /// Strict collection ID allowlist. Only ciphers belonging to at least one
     /// listed collection are decrypted and persisted into the local `VaultStore`.
     pub allowed_collection_ids: HashSet<String>,
+    /// Personal folder ID allowlist. Personal (no organization) ciphers of any type in a listed
+    /// folder are decrypted with the user key alone, so no RSA-wrapped organization key is used.
+    pub allowed_folder_ids: HashSet<String>,
     /// Also include personal (no organization) Login items (`cipher_type == 1`), decrypted
     /// with the user key. Other personal item types stay out of scope unless allowlisted.
     pub include_personal_logins: bool,
@@ -86,10 +97,15 @@ impl SyncOptions {
             .collection_ids
             .iter()
             .any(|cid| self.allowed_collection_ids.contains(cid));
+        let in_allowed_folder = cipher.organization_id.is_none()
+            && cipher
+                .folder_id
+                .as_deref()
+                .is_some_and(|fid| self.allowed_folder_ids.contains(fid));
         let personal_login = self.include_personal_logins
             && cipher.organization_id.is_none()
             && cipher.cipher_type == CIPHER_TYPE_LOGIN;
-        in_allowed_collection || personal_login
+        in_allowed_collection || in_allowed_folder || personal_login
     }
 }
 
@@ -315,39 +331,14 @@ impl BitwardenClient {
         store: &VaultStore,
         options: &SyncOptions,
     ) -> Result<SyncReport, BitwardenError> {
-        let rsa_private_key = match &sync.profile.private_key {
-            Some(enc_priv) => {
-                let der = user_key.decrypt(enc_priv)?;
-                let pk = RsaPrivateKey::from_pkcs8_der(der.as_slice()).map_err(|e| {
-                    BitwardenError::Crypto(latch_crypto::CryptoError::Rsa(e.to_string()))
-                })?;
-                Some(pk)
-            }
-            None => None,
+        // Organization keys are only needed for collection-scoped items. With no allowed
+        // collections every in-scope cipher is personal, so the RSA private key is never
+        // decrypted and no RSA-wrapped organization key is unwrapped.
+        let org_keys = if options.allowed_collection_ids.is_empty() {
+            HashMap::new()
+        } else {
+            unwrap_org_keys(sync, user_key, |_| true)?
         };
-
-        let mut org_keys: HashMap<String, SymmetricKey> = HashMap::new();
-        for org in &sync.profile.organizations {
-            if org.key.is_empty() {
-                continue;
-            }
-            let parsed = EncString::parse(&org.key)?;
-            let raw_key = match parsed {
-                EncString::Rsa2048OaepSha1 { .. } | EncString::Rsa2048OaepSha256 { .. } => {
-                    let pk = rsa_private_key
-                        .as_ref()
-                        .ok_or(BitwardenError::MissingPrivateKey)?;
-                    unwrap_rsa_key(pk, &org.key)?
-                }
-                EncString::AesCbc256HmacSha256 { .. } | EncString::CoseEncrypt0 { .. } => {
-                    user_key.decrypt(&org.key)?
-                }
-            };
-            org_keys.insert(
-                org.id.clone(),
-                SymmetricKey::from_bytes(raw_key.as_slice())?,
-            );
-        }
 
         // Verify folder and collection encryption integrity as part of sync.
         let mut folders_decrypted = 0usize;
@@ -356,12 +347,14 @@ impl BitwardenClient {
             folders_decrypted += 1;
         }
         let mut collections_decrypted = 0usize;
-        for col in &sync.collections {
-            let key = org_keys
-                .get(&col.organization_id)
-                .ok_or_else(|| BitwardenError::MissingOrgKey(col.organization_id.clone()))?;
-            let _ = decrypt_utf8(key, &col.name)?;
-            collections_decrypted += 1;
+        if !options.allowed_collection_ids.is_empty() {
+            for col in &sync.collections {
+                let key = org_keys
+                    .get(&col.organization_id)
+                    .ok_or_else(|| BitwardenError::MissingOrgKey(col.organization_id.clone()))?;
+                let _ = decrypt_utf8(key, &col.name)?;
+                collections_decrypted += 1;
+            }
         }
 
         let mut items_synced = 0usize;
@@ -533,6 +526,173 @@ impl BitwardenClient {
         }
         parse_json_response(resp).await
     }
+
+    /// Creates a personal folder via `POST /api/folders` with `name` encrypted by the user key.
+    pub async fn create_folder(
+        &self,
+        user_key: &UserKey,
+        name: &str,
+    ) -> Result<SyncFolder, BitwardenError> {
+        let req = CreateFolderRequest {
+            name: user_key.encrypt(name.as_bytes())?,
+        };
+        let url = format!("{}/api/folders", self.config.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.bearer_headers()?)
+            .json(&req)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Creates a personal v1 cipher (`organizationId: null`) in `folder_id` via `POST /api/ciphers`.
+    /// Every field is encrypted directly with the user key (Type 2 for a v1 user key), so reading
+    /// it back never touches an RSA-wrapped organization key.
+    pub async fn create_personal_cipher_v1(
+        &self,
+        user_key: &UserKey,
+        folder_id: &str,
+        item: &VaultItem,
+    ) -> Result<SyncCipher, BitwardenError> {
+        let req = personal_cipher_request(user_key, folder_id, item)?;
+        let url = format!("{}/api/ciphers", self.config.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.bearer_headers()?)
+            .json(&req)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// Copies every active cipher in `allowed_collection_ids` into the personal folder named
+    /// `folder_name` (found by decrypted name, else created), re-encrypted with the user key.
+    ///
+    /// Non-destructive and idempotent: organization items are never modified, and a source whose
+    /// name already exists as a personal cipher in the folder is reported with `created: false`
+    /// instead of being copied again. Every source is decrypted and validated before the first
+    /// write, so an unsupported type or ambiguous name fails without creating anything.
+    pub async fn migrate_collections_to_folder(
+        &self,
+        sync: &SyncResponse,
+        user_key: &UserKey,
+        allowed_collection_ids: &HashSet<String>,
+        folder_name: &str,
+    ) -> Result<FolderMigrationReport, BitwardenError> {
+        let folder_name = folder_name.trim();
+        if folder_name.is_empty() {
+            return Err(BitwardenError::EmptyFolderName);
+        }
+
+        let mut sources: Vec<&SyncCipher> = sync
+            .ciphers
+            .iter()
+            .filter(|c| {
+                c.deleted_date.is_none()
+                    && c.collection_ids
+                        .iter()
+                        .any(|cid| allowed_collection_ids.contains(cid))
+            })
+            .collect();
+        sources.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let needed_orgs: HashSet<&str> = sources
+            .iter()
+            .filter_map(|c| c.organization_id.as_deref())
+            .collect();
+        let org_keys = unwrap_org_keys(sync, user_key, |org_id| needed_orgs.contains(org_id))?;
+
+        let mut items = Vec::with_capacity(sources.len());
+        for cipher in sources {
+            if cipher.cipher_type != CIPHER_TYPE_LOGIN
+                && cipher.cipher_type != CIPHER_TYPE_SECURE_NOTE
+            {
+                return Err(BitwardenError::UnsupportedCipherType {
+                    item_id: cipher.id.clone(),
+                    cipher_type: cipher.cipher_type,
+                });
+            }
+            let key = match &cipher.organization_id {
+                Some(org_id) => org_keys
+                    .get(org_id)
+                    .ok_or_else(|| BitwardenError::MissingOrgKey(org_id.clone()))?,
+                None => user_key,
+            };
+            items.push(decrypt_cipher(cipher, key)?);
+        }
+
+        let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for item in &items {
+            *name_counts.entry(item.name.as_str()).or_default() += 1;
+        }
+        if let Some((name, count)) = name_counts.into_iter().find(|(_, count)| *count > 1) {
+            return Err(BitwardenError::DuplicateItemName {
+                name: name.to_owned(),
+                count,
+            });
+        }
+
+        let mut folders: Vec<&SyncFolder> = sync.folders.iter().collect();
+        folders.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut existing_folder_id = None;
+        for folder in folders {
+            if decrypt_utf8(user_key, &folder.name)? == folder_name {
+                existing_folder_id = Some(folder.id.clone());
+                break;
+            }
+        }
+        let (folder_id, folder_created) = match existing_folder_id {
+            Some(id) => (id, false),
+            None => (self.create_folder(user_key, folder_name).await?.id, true),
+        };
+
+        let mut copies: Vec<&SyncCipher> = sync
+            .ciphers
+            .iter()
+            .filter(|c| {
+                c.deleted_date.is_none()
+                    && c.organization_id.is_none()
+                    && c.folder_id.as_deref() == Some(folder_id.as_str())
+            })
+            .collect();
+        copies.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut existing_copies: HashMap<String, String> = HashMap::new();
+        for cipher in copies {
+            let copy = decrypt_cipher(cipher, user_key)?;
+            existing_copies
+                .entry(copy.name.clone())
+                .or_insert_with(|| copy.id.clone());
+        }
+
+        let mut entries = Vec::with_capacity(items.len());
+        for item in &items {
+            let (new_id, created) = match existing_copies.get(&item.name) {
+                Some(existing_id) => (existing_id.clone(), false),
+                None => (
+                    self.create_personal_cipher_v1(user_key, &folder_id, item)
+                        .await?
+                        .id,
+                    true,
+                ),
+            };
+            entries.push(FolderMigrationEntry {
+                old_id: item.id.clone(),
+                new_id,
+                name: item.name.clone(),
+                created,
+            });
+        }
+
+        Ok(FolderMigrationReport {
+            folder_id,
+            folder_name: folder_name.to_owned(),
+            folder_created,
+            items: entries,
+        })
+    }
 }
 
 /// Reads and decrypts a `VaultItem` offline from `VaultStore` (zero network access).
@@ -592,6 +752,152 @@ fn unlock_user_key(
             )),
         ),
     }
+}
+
+/// Unwraps the symmetric key of every organization accepted by `wanted`. The RSA private key is
+/// decrypted only when one of those organization keys is RSA-wrapped.
+fn unwrap_org_keys(
+    sync: &SyncResponse,
+    user_key: &UserKey,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, SymmetricKey>, BitwardenError> {
+    let mut rsa_private_key: Option<RsaPrivateKey> = None;
+    let mut org_keys: HashMap<String, SymmetricKey> = HashMap::new();
+    for org in &sync.profile.organizations {
+        if org.key.is_empty() || !wanted(&org.id) {
+            continue;
+        }
+        let raw_key = match EncString::parse(&org.key)? {
+            EncString::Rsa2048OaepSha1 { .. } | EncString::Rsa2048OaepSha256 { .. } => {
+                if rsa_private_key.is_none() {
+                    rsa_private_key = Some(decrypt_private_key(sync, user_key)?);
+                }
+                let pk = rsa_private_key
+                    .as_ref()
+                    .ok_or(BitwardenError::MissingPrivateKey)?;
+                unwrap_rsa_key(pk, &org.key)?
+            }
+            EncString::AesCbc256HmacSha256 { .. } | EncString::CoseEncrypt0 { .. } => {
+                user_key.decrypt(&org.key)?
+            }
+        };
+        org_keys.insert(
+            org.id.clone(),
+            SymmetricKey::from_bytes(raw_key.as_slice())?,
+        );
+    }
+    Ok(org_keys)
+}
+
+fn decrypt_private_key(
+    sync: &SyncResponse,
+    user_key: &UserKey,
+) -> Result<RsaPrivateKey, BitwardenError> {
+    let enc_priv = sync
+        .profile
+        .private_key
+        .as_deref()
+        .ok_or(BitwardenError::MissingPrivateKey)?;
+    let der = user_key.decrypt(enc_priv)?;
+    RsaPrivateKey::from_pkcs8_der(der.as_slice())
+        .map_err(|e| BitwardenError::Crypto(latch_crypto::CryptoError::Rsa(e.to_string())))
+}
+
+fn personal_cipher_request(
+    user_key: &UserKey,
+    folder_id: &str,
+    item: &VaultItem,
+) -> Result<CreatePersonalCipherRequest, BitwardenError> {
+    let secure_note = match item.cipher_type {
+        CIPHER_TYPE_LOGIN => None,
+        CIPHER_TYPE_SECURE_NOTE => Some(SecureNoteRequest {
+            note_type: SECURE_NOTE_TYPE_GENERIC,
+        }),
+        other => {
+            return Err(BitwardenError::UnsupportedCipherType {
+                item_id: item.id.clone(),
+                cipher_type: other,
+            });
+        }
+    };
+    let login = match &item.login {
+        Some(login) => Some(encrypt_login(user_key, login)?),
+        None if item.cipher_type == CIPHER_TYPE_LOGIN => Some(LoginRequest {
+            username: None,
+            password: None,
+            totp: None,
+            uris: Vec::new(),
+            fido2_credentials: Vec::new(),
+        }),
+        None => None,
+    };
+    let mut fields = Vec::with_capacity(item.fields.len());
+    for field in &item.fields {
+        fields.push(CipherField {
+            name: Some(user_key.encrypt(field.name.as_bytes())?),
+            value: Some(user_key.encrypt(field.value.as_bytes())?),
+            field_type: field.field_type,
+        });
+    }
+    Ok(CreatePersonalCipherRequest {
+        cipher_type: item.cipher_type,
+        organization_id: None,
+        folder_id: Some(folder_id.to_owned()),
+        name: user_key.encrypt(item.name.as_bytes())?,
+        notes: encrypt_opt(user_key, item.notes.as_deref())?,
+        login,
+        secure_note,
+        fields,
+    })
+}
+
+fn encrypt_login(key: &UserKey, login: &DecryptedLogin) -> Result<LoginRequest, BitwardenError> {
+    let mut uris = Vec::with_capacity(login.uris.len());
+    for uri in &login.uris {
+        uris.push(CipherLoginUri {
+            uri: Some(key.encrypt(uri.uri.as_bytes())?),
+            r#match: uri.match_type,
+        });
+    }
+    let creation_date = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let mut fido2_credentials = Vec::with_capacity(login.passkeys.len());
+    for passkey in &login.passkeys {
+        fido2_credentials.push(encrypt_passkey(key, passkey, &creation_date)?);
+    }
+    Ok(LoginRequest {
+        username: encrypt_opt(key, login.username.as_deref())?,
+        password: encrypt_opt(key, login.password.as_deref())?,
+        totp: encrypt_opt(key, login.totp.as_deref())?,
+        uris,
+        fido2_credentials,
+    })
+}
+
+/// The decrypted passkey keeps only what latch signs with, so key type, algorithm, curve, and
+/// discoverability take the values of the P-256 ES256 passkeys latch supports.
+fn encrypt_passkey(
+    key: &UserKey,
+    passkey: &DecryptedPasskey,
+    creation_date: &str,
+) -> Result<Fido2CredentialRequest, BitwardenError> {
+    Ok(Fido2CredentialRequest {
+        credential_id: key.encrypt(passkey.credential_id.as_bytes())?,
+        key_type: key.encrypt(PASSKEY_KEY_TYPE.as_bytes())?,
+        key_algorithm: key.encrypt(PASSKEY_KEY_ALGORITHM.as_bytes())?,
+        key_curve: key.encrypt(PASSKEY_KEY_CURVE.as_bytes())?,
+        key_value: key.encrypt(passkey.private_key_pkcs8.as_bytes())?,
+        rp_id: key.encrypt(passkey.rp_id.as_bytes())?,
+        user_handle: key.encrypt(passkey.user_handle.as_bytes())?,
+        counter: key.encrypt(passkey.sign_count.to_string().as_bytes())?,
+        discoverable: key.encrypt(PASSKEY_DISCOVERABLE.as_bytes())?,
+        creation_date: creation_date.to_owned(),
+    })
+}
+
+fn encrypt_opt(key: &UserKey, value: Option<&str>) -> Result<Option<String>, BitwardenError> {
+    value
+        .map(|v| key.encrypt(v.as_bytes()).map_err(BitwardenError::from))
+        .transpose()
 }
 
 fn decrypt_cipher(
@@ -801,6 +1107,7 @@ mod tests {
     fn options(include_personal_logins: bool) -> SyncOptions {
         SyncOptions {
             allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+            allowed_folder_ids: HashSet::new(),
             include_personal_logins,
         }
     }
@@ -828,9 +1135,325 @@ mod tests {
 
         let personal_only = SyncOptions {
             allowed_collection_ids: HashSet::new(),
+            allowed_folder_ids: HashSet::new(),
             include_personal_logins: true,
         };
         assert!(personal_only.in_scope(&cipher(None, 1, &[])));
         assert!(!personal_only.in_scope(&cipher(None, 2, &[])));
+    }
+
+    use crate::models::{SyncCollection, SyncFolder, SyncOrganization, SyncProfile};
+    use latch_crypto::store::VaultMasterKey;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn in_folder(mut c: SyncCipher, id: &str, folder: Option<&str>) -> SyncCipher {
+        c.id = id.to_owned();
+        c.folder_id = folder.map(str::to_owned);
+        c
+    }
+
+    fn folder_options(folders: &[&str]) -> SyncOptions {
+        SyncOptions {
+            allowed_collection_ids: HashSet::new(),
+            allowed_folder_ids: folders.iter().map(|f| (*f).to_owned()).collect(),
+            include_personal_logins: false,
+        }
+    }
+
+    #[test]
+    fn allowed_folder_admits_every_personal_type_but_never_org_ciphers() {
+        let opts = folder_options(&["folder-latch"]);
+        for t in 1..=5 {
+            assert!(
+                opts.in_scope(&in_folder(cipher(None, t, &[]), "p", Some("folder-latch"))),
+                "type {t}"
+            );
+            assert!(
+                !opts.in_scope(&in_folder(cipher(None, t, &[]), "p", Some("folder-other"))),
+                "type {t}"
+            );
+            assert!(
+                !opts.in_scope(&in_folder(cipher(None, t, &[]), "p", None)),
+                "type {t}"
+            );
+        }
+        assert!(!opts.in_scope(&in_folder(
+            cipher(Some("org"), 1, &["col-agents"]),
+            "o",
+            Some("folder-latch")
+        )));
+    }
+
+    fn personal_v1(
+        key: &SymmetricKey,
+        id: &str,
+        cipher_type: u8,
+        folder: Option<&str>,
+    ) -> Result<SyncCipher, Box<dyn std::error::Error>> {
+        let login = if cipher_type == CIPHER_TYPE_LOGIN {
+            Some(CipherLogin {
+                username: Some(key.encrypt(format!("{id}-user").as_bytes())?),
+                password: Some(key.encrypt(format!("{id}-pw").as_bytes())?),
+                totp: None,
+                uris: Vec::new(),
+                fido2_credentials: Vec::new(),
+            })
+        } else {
+            None
+        };
+        Ok(SyncCipher {
+            id: id.to_owned(),
+            cipher_type,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            deleted_date: None,
+            organization_id: None,
+            folder_id: folder.map(str::to_owned),
+            collection_ids: Vec::new(),
+            key: None,
+            data: None,
+            name: Some(key.encrypt(id.as_bytes())?),
+            notes: Some(key.encrypt(format!("{id}-notes").as_bytes())?),
+            login,
+            fields: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn folder_only_sync_never_touches_rsa_or_organization_keys() -> TestResult {
+        let user_key = SymmetricKey::generate_v1()?;
+        let org_key = SymmetricKey::generate_v1()?;
+        let mut org_cipher = personal_v1(&org_key, "org-item", 1, None)?;
+        org_cipher.organization_id = Some("org-1".to_owned());
+        org_cipher.collection_ids = vec!["col-agents".to_owned()];
+        let sync = SyncResponse {
+            profile: SyncProfile {
+                id: "u1".to_owned(),
+                email: "u@example.invalid".to_owned(),
+                key: String::new(),
+                private_key: None,
+                organizations: vec![SyncOrganization {
+                    id: "org-1".to_owned(),
+                    name: "Org".to_owned(),
+                    key: "4.AAAA".to_owned(),
+                }],
+            },
+            folders: vec![SyncFolder {
+                id: "folder-latch".to_owned(),
+                name: user_key.encrypt(b"latch")?,
+                revision_date: String::new(),
+            }],
+            collections: vec![SyncCollection {
+                id: "col-agents".to_owned(),
+                organization_id: "org-1".to_owned(),
+                name: "2.not|a|collection".to_owned(),
+            }],
+            ciphers: vec![
+                personal_v1(&user_key, "folder-login", 1, Some("folder-latch"))?,
+                personal_v1(&user_key, "folder-note", 2, Some("folder-latch"))?,
+                personal_v1(&user_key, "loose-note", 2, None)?,
+                personal_v1(&user_key, "other-folder-note", 2, Some("folder-other"))?,
+                org_cipher,
+            ],
+        };
+
+        let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+        let report = BitwardenClient::apply_sync_response_with_user_key(
+            &sync,
+            &user_key,
+            &store,
+            &folder_options(&["folder-latch"]),
+        )?;
+        assert_eq!(report.org_keys_unwrapped, 0);
+        assert_eq!(report.collections_decrypted, 0);
+        assert_eq!(report.folders_decrypted, 1);
+        assert_eq!(report.items_synced, 2);
+        assert_eq!(report.items_skipped_out_of_scope, 3);
+        let login = load_cached_item(&store, "folder-login")?.ok_or("folder-login")?;
+        assert_eq!(
+            login.login.as_ref().and_then(|l| l.password.as_deref()),
+            Some("folder-login-pw")
+        );
+        assert_eq!(login.folder_id.as_deref(), Some("folder-latch"));
+        let note = load_cached_item(&store, "folder-note")?.ok_or("folder-note")?;
+        assert_eq!(note.notes.as_deref(), Some("folder-note-notes"));
+        for skipped in ["loose-note", "other-folder-note", "org-item"] {
+            assert!(load_cached_item(&store, skipped)?.is_none(), "{skipped}");
+        }
+
+        let with_collections = SyncOptions {
+            allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+            ..folder_options(&["folder-latch"])
+        };
+        let err = BitwardenClient::apply_sync_response_with_user_key(
+            &sync,
+            &user_key,
+            &store,
+            &with_collections,
+        );
+        assert!(
+            matches!(err, Err(BitwardenError::MissingPrivateKey)),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    fn sample_login_item() -> VaultItem {
+        VaultItem {
+            id: "org-hf".to_owned(),
+            cipher_type: CIPHER_TYPE_LOGIN,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            organization_id: Some("org-1".to_owned()),
+            folder_id: None,
+            collection_ids: vec!["col-agents".to_owned()],
+            browser_fillable: true,
+            name: "latch: hf".to_owned(),
+            notes: Some("hf notes".to_owned()),
+            login: Some(DecryptedLogin {
+                username: Some("hf-user".to_owned()),
+                password: Some("hf-password".to_owned()),
+                totp: Some("otpauth://totp/hf?secret=JBSWY3DPEHPK3PXP".to_owned()),
+                uris: vec![
+                    DecryptedUri::new("https://huggingface.co", Some(0)),
+                    DecryptedUri::new("https://hf.co/api", None),
+                ],
+                passkeys: vec![DecryptedPasskey {
+                    credential_id: "cred-1".to_owned(),
+                    rp_id: "huggingface.co".to_owned(),
+                    user_handle: "handle-1".to_owned(),
+                    private_key_pkcs8: "pkcs8-value".to_owned(),
+                    sign_count: 7,
+                }],
+            }),
+            fields: vec![
+                DecryptedField {
+                    name: "api_key".to_owned(),
+                    value: "hf_secret_token".to_owned(),
+                    field_type: 1,
+                },
+                DecryptedField {
+                    name: "enabled".to_owned(),
+                    value: "true".to_owned(),
+                    field_type: 2,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn personal_cipher_request_is_user_key_v1_and_round_trips() -> TestResult {
+        let user_key = SymmetricKey::generate_v1()?;
+        let mut note = sample_login_item();
+        note.id = "org-cf".to_owned();
+        note.cipher_type = CIPHER_TYPE_SECURE_NOTE;
+        note.name = "latch: cloudflare.dns".to_owned();
+        note.login = None;
+        note.browser_fillable = false;
+
+        for item in [sample_login_item(), note] {
+            let req = personal_cipher_request(&user_key, "folder-latch", &item)?;
+            let mut json = serde_json::to_value(&req)?;
+            assert_eq!(json["organizationId"], serde_json::Value::Null);
+            assert_eq!(json["folderId"], "folder-latch");
+            assert_eq!(json["type"], item.cipher_type);
+            assert!(json.get("collectionIds").is_none());
+            for enc in [&json["name"], &json["notes"], &json["fields"][0]["value"]] {
+                assert!(enc.as_str().is_some_and(|s| s.starts_with("2.")), "{enc}");
+            }
+            if item.cipher_type == CIPHER_TYPE_SECURE_NOTE {
+                assert_eq!(json["secureNote"], serde_json::json!({"type": 0}));
+                assert_eq!(json["login"], serde_json::Value::Null);
+            } else {
+                assert_eq!(json["secureNote"], serde_json::Value::Null);
+                assert_eq!(json["login"]["uris"][0]["match"], 0);
+                assert_eq!(json["login"]["uris"][1]["match"], serde_json::Value::Null);
+                let passkey = &json["login"]["fido2Credentials"][0];
+                assert!(passkey["creationDate"].as_str().is_some());
+                assert_eq!(
+                    decrypt_utf8(&user_key, passkey["keyCurve"].as_str().ok_or("curve")?)?,
+                    "P-256"
+                );
+            }
+
+            json["id"] = serde_json::json!("personal-copy");
+            let created: SyncCipher = serde_json::from_value(json)?;
+            let copy = decrypt_cipher(&created, &user_key)?;
+            assert_eq!(copy.organization_id, None);
+            assert_eq!(copy.folder_id.as_deref(), Some("folder-latch"));
+            assert_eq!(copy.cipher_type, item.cipher_type);
+            assert_eq!(copy.browser_fillable, item.browser_fillable);
+            assert_eq!(copy.name, item.name);
+            assert_eq!(copy.notes, item.notes);
+            assert_eq!(copy.login, item.login);
+            assert_eq!(copy.fields, item.fields);
+        }
+
+        let mut card = sample_login_item();
+        card.cipher_type = 3;
+        assert!(matches!(
+            personal_cipher_request(&user_key, "folder-latch", &card),
+            Err(BitwardenError::UnsupportedCipherType { cipher_type: 3, .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migration_refuses_ambiguous_or_unsupported_sources_before_any_request() -> TestResult {
+        let user_key = SymmetricKey::generate_v1()?;
+        let org_key = SymmetricKey::generate_v1()?;
+        let org_cipher = |id: &str, name: &str, cipher_type: u8| {
+            let mut c = personal_v1(&org_key, id, cipher_type, None)?;
+            c.name = Some(org_key.encrypt(name.as_bytes())?);
+            c.organization_id = Some("org-1".to_owned());
+            c.collection_ids = vec!["col-agents".to_owned()];
+            Ok::<_, Box<dyn std::error::Error>>(c)
+        };
+        let mut sync = SyncResponse {
+            profile: SyncProfile {
+                id: "u1".to_owned(),
+                email: "u@example.invalid".to_owned(),
+                key: String::new(),
+                private_key: None,
+                organizations: vec![SyncOrganization {
+                    id: "org-1".to_owned(),
+                    name: "Org".to_owned(),
+                    key: user_key.encrypt(org_key.to_secret_bytes().as_slice())?,
+                }],
+            },
+            folders: Vec::new(),
+            collections: Vec::new(),
+            ciphers: vec![
+                org_cipher("a", "latch: hf", 1)?,
+                org_cipher("b", "latch: hf", 2)?,
+            ],
+        };
+        let client = BitwardenClient::new(ClientConfig::new("http://127.0.0.1:9", "dev"))?;
+        let allowed = HashSet::from(["col-agents".to_owned()]);
+
+        let dup = client
+            .migrate_collections_to_folder(&sync, &user_key, &allowed, "latch")
+            .await;
+        assert!(
+            matches!(&dup, Err(BitwardenError::DuplicateItemName { name, count: 2 }) if name == "latch: hf"),
+            "{dup:?}"
+        );
+
+        sync.ciphers = vec![
+            org_cipher("a", "latch: hf", 1)?,
+            org_cipher("c", "latch: card", 3)?,
+        ];
+        let card = client
+            .migrate_collections_to_folder(&sync, &user_key, &allowed, "latch")
+            .await;
+        assert!(
+            matches!(&card, Err(BitwardenError::UnsupportedCipherType { item_id, cipher_type: 3 }) if item_id == "c"),
+            "{card:?}"
+        );
+
+        let blank = client
+            .migrate_collections_to_folder(&sync, &user_key, &allowed, "  ")
+            .await;
+        assert!(matches!(blank, Err(BitwardenError::EmptyFolderName)));
+        Ok(())
     }
 }

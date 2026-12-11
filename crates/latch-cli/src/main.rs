@@ -374,6 +374,11 @@ enum VaultCommands {
         #[arg(long, conflicts_with = "passphrase_stdin")]
         recovery_key_stdin: bool,
     },
+    /// Copy every `[bitwarden].allowed_collection_ids` item into a personal Bitwarden folder,
+    /// re-encrypted inside latchd with the sealed UserKey (non-destructive, idempotent, value-free output).
+    MigrateToFolder {
+        folder_name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -977,6 +982,9 @@ fn dispatch(
                         material,
                     }
                 }
+                VaultCommands::MigrateToFolder { folder_name } => {
+                    AdminRequest::MigrateCollectionsToFolder { folder_name }
+                }
             };
             let resp = match send_admin_request(admin_sock, req) {
                 Ok(r) => r,
@@ -984,6 +992,18 @@ fn dispatch(
             };
             if json_mode {
                 print_json(&resp);
+            } else if let Some(AdminResponsePayload::MigratedToFolder {
+                folder_id,
+                folder_name,
+                items,
+            }) = &resp.payload
+            {
+                println!("folder_id: {folder_id}");
+                println!("folder_name: {folder_name}");
+                for item in items {
+                    let state = if item.created { "created" } else { "existing" };
+                    println!("{} -> {} ({state}) {}", item.old_id, item.new_id, item.name);
+                }
             } else {
                 println!("{}", resp.message.as_deref().unwrap_or("ok"));
             }

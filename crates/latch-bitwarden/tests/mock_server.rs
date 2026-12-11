@@ -445,6 +445,7 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let options = SyncOptions {
         allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+        allowed_folder_ids: HashSet::new(),
         include_personal_logins: false,
     };
     let fetched_sync = client.fetch_sync().await?;
@@ -865,6 +866,7 @@ async fn personal_logins_sync_only_when_opted_in_and_never_other_personal_types(
 
     let collections_only = SyncOptions {
         allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+        allowed_folder_ids: HashSet::new(),
         include_personal_logins: false,
     };
     let scoped_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;

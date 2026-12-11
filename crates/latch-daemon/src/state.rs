@@ -14,8 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use latch_bitwarden::{
-    BitwardenClient, ClientConfig, DecryptedField, DecryptedLogin, DecryptedUri, UserKey,
-    VaultItem, load_cached_item,
+    BitwardenClient, BitwardenError, ClientConfig, DecryptedField, DecryptedLogin, DecryptedUri,
+    UserKey, VaultItem, load_cached_item,
 };
 use latch_crypto::random_bytes;
 use latch_crypto::secret::SecretString;
@@ -34,8 +34,8 @@ use latch_protocol::{
     CapVerb, CapabilityApprovalSpec, CatalogEntry, CookieReadRequest, CookieReadResponse,
     DecisionCode, DestructiveAction, FillFailureCode, FillFailureResponse,
     HandoverBackupTargetSummary, HandoverManifest, ItemCandidate, LeaseSummary,
-    ListForOriginRequest, ListForOriginResponse, MAX_NDJSON_LINE_BYTES, OriginItemSummary,
-    PendingState, ResolveFillRequest, ResolveFillResponse, ResolveFillSuccess,
+    ListForOriginRequest, ListForOriginResponse, MAX_NDJSON_LINE_BYTES, MigratedCipherSummary,
+    OriginItemSummary, PendingState, ResolveFillRequest, ResolveFillResponse, ResolveFillSuccess,
     ResolvePasskeyRequest, ResolvePasskeyResponse, ResolvePasskeySuccess, ResolvedFillValues,
     VaultItemKind, VaultItemSummary, VerifyError, b64, decode_ndjson_line, encode_ndjson_line,
     key_id, webauthn_site,
@@ -51,7 +51,7 @@ use p256::ecdsa::SigningKey;
 use p256::pkcs8::EncodePublicKey as _;
 use rand::rngs::OsRng;
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -76,6 +76,8 @@ struct CachedBitwardenAutoSyncCreds {
     server_url: String,
     #[serde(default)]
     allowed_collection_ids: Vec<String>,
+    #[serde(default)]
+    allowed_folder_ids: Vec<String>,
     client_id: String,
     client_secret: String,
     user_key_b64: String,
@@ -558,6 +560,7 @@ impl DaemonState {
                 let cached = CachedBitwardenAutoSyncCreds {
                     server_url: bw_cfg.base_url.clone(),
                     allowed_collection_ids: bw_cfg.allowed_collection_ids.clone(),
+                    allowed_folder_ids: bw_cfg.allowed_folder_ids.clone(),
                     client_id: cid,
                     client_secret: csec,
                     user_key_b64: STANDARD.encode(uk_bytes.as_slice()),
@@ -777,6 +780,151 @@ impl DaemonState {
                 Ok(true)
             }
         }
+    }
+
+    /// Copies every active item in `[bitwarden].allowed_collection_ids` into the personal folder
+    /// `folder_name`, re-encrypted with the sealed `UserKey`, and returns the folder ID with a
+    /// value-free `old_id -> new_id` mapping.
+    ///
+    /// Runs entirely inside latchd on the sealed API key and `UserKey`, so no master password or
+    /// secret value crosses `admin.sock`. Non-destructive and idempotent: organization items,
+    /// local `vault.sqlite` items, and capability bindings stay untouched, and a re-run reuses
+    /// copies already in the folder.
+    pub async fn migrate_collections_to_folder(
+        &self,
+        actor_uid: u32,
+        folder_name: &str,
+    ) -> Result<(String, Vec<MigratedCipherSummary>), (DecisionCode, String)> {
+        let folder_name = folder_name.trim();
+        if folder_name.is_empty() {
+            return Err((
+                DecisionCode::Denied,
+                "folder name must not be empty".to_owned(),
+            ));
+        }
+        let bw_cfg = {
+            let cfg = self
+                .config
+                .read()
+                .map_err(|_| (DecisionCode::BrokerDown, "config lock poisoned".to_owned()))?;
+            if cfg.effective_vault_backend() != VaultBackend::Bitwarden {
+                return Err((
+                    DecisionCode::Denied,
+                    "migrate-to-folder requires the bitwarden vault backend".to_owned(),
+                ));
+            }
+            cfg.bitwarden.clone().ok_or_else(|| {
+                (
+                    DecisionCode::Denied,
+                    "bitwarden section not configured".to_owned(),
+                )
+            })?
+        };
+        if bw_cfg.allowed_collection_ids.is_empty() {
+            return Err((
+                DecisionCode::Denied,
+                "[bitwarden].allowed_collection_ids is empty; there are no collection items to migrate".to_owned(),
+            ));
+        }
+        if self.is_locked() {
+            return Err((
+                DecisionCode::BrokerDown,
+                "vault is locked; unlock latchd first".to_owned(),
+            ));
+        }
+        let cached = self
+            .load_cached_auto_sync_creds()
+            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?
+            .ok_or_else(|| {
+                (
+                    DecisionCode::Denied,
+                    "no sealed Bitwarden API key and UserKey in vault.sqlite; run `latch vault sync --api-client-id <id> --prompt` first".to_owned(),
+                )
+            })?;
+        let cached_url = normalize_bitwarden_base_url(&cached.server_url);
+        let live_url = normalize_bitwarden_base_url(&bw_cfg.base_url);
+        if !cached_url.is_empty() && cached_url != live_url {
+            return Err((
+                DecisionCode::Denied,
+                format!(
+                    "sealed bitwarden credentials belong to `{cached_url}` but bitwarden.base_url is now `{live_url}`; run a fresh credentialed `latch vault sync`"
+                ),
+            ));
+        }
+
+        let mut uk_raw = STANDARD.decode(&cached.user_key_b64).map_err(|_| {
+            (
+                DecisionCode::BrokerDown,
+                "invalid sealed user_key encoding".to_owned(),
+            )
+        })?;
+        let user_key = UserKey::from_bytes(&uk_raw);
+        uk_raw.zeroize();
+        let user_key = user_key.map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+
+        let bw_err = |e: BitwardenError| {
+            let refused = matches!(
+                e,
+                BitwardenError::UnsupportedCipherType { .. }
+                    | BitwardenError::DuplicateItemName { .. }
+                    | BitwardenError::EmptyFolderName
+            );
+            let code = if refused {
+                DecisionCode::Denied
+            } else {
+                DecisionCode::BrokerDown
+            };
+            (code, e.to_string())
+        };
+        let mut client_cfg = ClientConfig::new(&bw_cfg.base_url, &bw_cfg.device_identifier);
+        client_cfg.kdf_policy = bw_cfg.kdf_policy();
+        let mut client = BitwardenClient::new(client_cfg).map_err(bw_err)?;
+        let _ = client
+            .login_api_key(
+                &cached.client_id,
+                &SecretString::from(cached.client_secret.as_str()),
+            )
+            .await
+            .map_err(bw_err)?;
+        let sync = client.fetch_sync().await.map_err(bw_err)?;
+        let allowed: HashSet<String> = bw_cfg.allowed_collection_ids.iter().cloned().collect();
+        let report = client
+            .migrate_collections_to_folder(&sync, &user_key, &allowed, folder_name)
+            .await
+            .map_err(bw_err)?;
+
+        let created_count = report.items.iter().filter(|i| i.created).count();
+        let reused_count = report.items.len() - created_count;
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: "admin".to_owned(),
+            caller_uid: actor_uid,
+            session_id: "admin".to_owned(),
+            cap_id: "admin.vault.migrate_to_folder".to_owned(),
+            dest_host: None,
+            method: Some("vault.migrate_to_folder".to_owned()),
+            path_template: Some(format!(
+                "folder_id={} folder_created={} created_count={created_count} reused_count={reused_count}",
+                report.folder_id, report.folder_created
+            )),
+            header_slot: None,
+            decision: DecisionCode::Ok,
+            lease_id: None,
+            approving_key_id: None,
+        });
+
+        let items = report
+            .items
+            .into_iter()
+            .map(|i| MigratedCipherSummary {
+                old_id: i.old_id,
+                new_id: i.new_id,
+                name: i.name,
+                created: i.created,
+            })
+            .collect();
+        Ok((report.folder_id, items))
     }
 
     /// Exports an encrypted offline backup using `BackupKey::live_passphrase` (Argon2id >= 32 MiB,

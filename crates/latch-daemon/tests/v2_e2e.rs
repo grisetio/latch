@@ -3,16 +3,17 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use latch_bitwarden::{
-    CipherLogin, CipherLoginUri, DecryptedField, DecryptedLogin, DecryptedPasskey, DecryptedUri,
-    PreloginRequest, PreloginResponse, SyncCipher, SyncCollection, SyncOrganization, SyncProfile,
-    SyncResponse, TokenResponse, VaultItem, load_cached_item,
+    BitwardenClient, CipherLogin, CipherLoginUri, DecryptedField, DecryptedLogin, DecryptedPasskey,
+    DecryptedUri, PreloginRequest, PreloginResponse, SyncCipher, SyncCollection, SyncFolder,
+    SyncOptions, SyncOrganization, SyncProfile, SyncResponse, TokenResponse, VaultItem,
+    load_cached_item,
 };
 use latch_crypto::bitwarden::{RsaCipherType, SymmetricKey, encrypt_type2, wrap_rsa_key};
 use latch_crypto::kdf::{
     KdfPolicy, KdfSpec, derive_master_key_with_policy, derive_master_password_hash,
     stretch_master_key,
 };
-use latch_crypto::store::VaultMasterKey;
+use latch_crypto::store::{VaultMasterKey, VaultStore};
 use latch_daemon::elevation::build_capability_approval_payload;
 use latch_daemon::{
     BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection, ElevationSocketRequest,
@@ -34,7 +35,7 @@ use p256::pkcs8::EncodePublicKey as _;
 use rand::rngs::OsRng;
 use rsa::pkcs8::EncodePrivateKey as _;
 use rsa::{RsaPrivateKey, RsaPublicKey};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -645,6 +646,7 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
             base_url: format!("http://{addr}"),
             device_identifier: "latch-auto-sync-dev".to_owned(),
             allowed_collection_ids: vec!["col-agents".to_owned()],
+            allowed_folder_ids: Vec::new(),
             include_personal_logins: false,
             email: Some(email.to_owned()),
             api_client_id: Some("user.auto-id".to_owned()),
@@ -1776,6 +1778,7 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
             base_url: format!("http://{addr_a}"),
             device_identifier: "dev-mig".to_owned(),
             allowed_collection_ids: vec!["col-a".to_owned()],
+            allowed_folder_ids: Vec::new(),
             include_personal_logins: false,
             email: Some(email.to_owned()),
             api_client_id: Some("user.v1".to_owned()),
@@ -1888,6 +1891,7 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
             base_url: format!("http://{addr_a}"),
             device_identifier: "dev-slow".to_owned(),
             allowed_collection_ids: vec!["col-b".to_owned()],
+            allowed_folder_ids: Vec::new(),
             include_personal_logins: false,
             email: Some(email.to_owned()),
             api_client_id: Some("user.v1".to_owned()),
@@ -2495,6 +2499,7 @@ async fn bitwarden_personal_logins_opt_in_sync_auto_sync_and_origin_matching() -
                 base_url: format!("http://{addr}"),
                 device_identifier: "latch-personal-dev".to_owned(),
                 allowed_collection_ids: vec!["col-agents".to_owned()],
+                allowed_folder_ids: Vec::new(),
                 include_personal_logins,
                 email: Some(email.to_owned()),
                 api_client_id: Some("user.personal".to_owned()),
@@ -2664,5 +2669,623 @@ async fn bitwarden_personal_logins_opt_in_sync_auto_sync_and_origin_matching() -
 
     let _ = bw_tx.send(());
     on.shutdown().await;
+    Ok(())
+}
+
+struct LoginFixture<'a> {
+    username: &'a str,
+    password: &'a str,
+    totp: &'a str,
+    uris: &'a [(&'a str, Option<u8>)],
+}
+
+struct OrgItemFixture<'a> {
+    id: &'a str,
+    cipher_type: u8,
+    collection: &'a str,
+    name: &'a str,
+    notes: &'a str,
+    login: Option<LoginFixture<'a>>,
+    fields: &'a [(&'a str, Option<&'a str>, u8)],
+}
+
+fn org_v1_cipher(
+    org_key: &SymmetricKey,
+    item_key: Option<&SymmetricKey>,
+    item: &OrgItemFixture<'_>,
+) -> Result<SyncCipher, Box<dyn std::error::Error>> {
+    let key = item_key.unwrap_or(org_key);
+    let login = match &item.login {
+        Some(login) => Some(CipherLogin {
+            username: Some(key.encrypt(login.username.as_bytes())?),
+            password: Some(key.encrypt(login.password.as_bytes())?),
+            totp: Some(key.encrypt(login.totp.as_bytes())?),
+            uris: login
+                .uris
+                .iter()
+                .map(|(uri, match_type)| {
+                    Ok(CipherLoginUri {
+                        uri: Some(key.encrypt(uri.as_bytes())?),
+                        r#match: *match_type,
+                    })
+                })
+                .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?,
+            fido2_credentials: Vec::new(),
+        }),
+        None => None,
+    };
+    let fields = item
+        .fields
+        .iter()
+        .map(|(name, value, field_type)| {
+            Ok(latch_bitwarden::CipherField {
+                name: Some(key.encrypt(name.as_bytes())?),
+                value: value.map(|v| key.encrypt(v.as_bytes())).transpose()?,
+                field_type: *field_type,
+            })
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    Ok(SyncCipher {
+        id: item.id.to_owned(),
+        cipher_type: item.cipher_type,
+        revision_date: "2026-12-11T10:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: Some("org-1".to_owned()),
+        folder_id: None,
+        collection_ids: vec![item.collection.to_owned()],
+        key: item_key
+            .map(|k| org_key.encrypt(k.to_secret_bytes().as_slice()))
+            .transpose()?,
+        data: None,
+        name: Some(key.encrypt(item.name.as_bytes())?),
+        notes: Some(key.encrypt(item.notes.as_bytes())?),
+        login,
+        fields,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migrate_collections_to_personal_folder_is_user_key_only_idempotent_and_value_free()
+-> TestResult {
+    struct MigrationBwState {
+        sync_response: SyncResponse,
+        folder_posts: Vec<serde_json::Value>,
+        cipher_posts: Vec<serde_json::Value>,
+    }
+
+    const BEARER: &str = "Bearer migrate-bearer";
+    const API_ID: &str = "user.migrate";
+    const API_SECRET: &str = "migrate-api-secret-value";
+    let email = "migrate@example.com";
+    let master_pw = "migrate-master-pw-never-sent";
+    let test_kdf = KdfPolicy::custom_for_tests(1_000, 1024, 1);
+    let master_key = derive_master_key_with_policy(
+        master_pw.as_bytes(),
+        email,
+        KdfSpec::Argon2id {
+            iterations: 2,
+            memory_kib: 4 * 1024,
+            parallelism: 1,
+        },
+        test_kdf,
+    )?;
+    let stretched = stretch_master_key(&master_key)?;
+    let user_key = SymmetricKey::generate_v1()?;
+    let protected_user_key = encrypt_type2(
+        stretched.enc_key(),
+        stretched.mac_key(),
+        user_key.to_secret_bytes().as_slice(),
+    )?;
+    let mut rng = OsRng;
+    let user_rsa = RsaPrivateKey::new(&mut rng, 2048)?;
+    let protected_priv = user_key.encrypt(user_rsa.to_pkcs8_der()?.as_bytes())?;
+    let org_key = SymmetricKey::generate_v1()?;
+    let wrapped_org_key = wrap_rsa_key(
+        &RsaPublicKey::from(&user_rsa),
+        RsaCipherType::OaepSha256,
+        org_key.to_secret_bytes().as_slice(),
+    )?;
+    let cf_item_key = SymmetricKey::generate_v1()?;
+
+    let secrets = [
+        "hf-user-login",
+        "hf-password-secret",
+        "otpauth://totp/hf?secret=JBSWY3DPEHPK3PXP",
+        "hf-notes-secret",
+        "read-scope-value",
+        "hf_token_secret_value",
+        "cf-note-secret",
+        "cf_token_secret_value",
+        API_SECRET,
+        master_pw,
+    ];
+    let hf = org_v1_cipher(
+        &org_key,
+        None,
+        &OrgItemFixture {
+            id: "org-hf",
+            cipher_type: 1,
+            collection: "col-agents",
+            name: "latch: hf",
+            notes: "hf-notes-secret",
+            login: Some(LoginFixture {
+                username: "hf-user-login",
+                password: "hf-password-secret",
+                totp: "otpauth://totp/hf?secret=JBSWY3DPEHPK3PXP",
+                uris: &[
+                    ("https://huggingface.co", Some(0)),
+                    ("https://hf.co/api", None),
+                    ("https://never.example.com", Some(5)),
+                ],
+            }),
+            fields: &[
+                ("token_scope", Some("read-scope-value"), 0),
+                ("HF_TOKEN", Some("hf_token_secret_value"), 1),
+                ("enabled", Some("true"), 2),
+                ("linked_username", None, 3),
+            ],
+        },
+    )?;
+    let cf = org_v1_cipher(
+        &org_key,
+        Some(&cf_item_key),
+        &OrgItemFixture {
+            id: "org-cf",
+            cipher_type: 2,
+            collection: "col-agents",
+            name: "latch: cloudflare.dns",
+            notes: "cf-note-secret",
+            login: None,
+            fields: &[("CF_API_TOKEN", Some("cf_token_secret_value"), 1)],
+        },
+    )?;
+    let mut trashed = org_v1_cipher(
+        &org_key,
+        None,
+        &OrgItemFixture {
+            id: "org-trashed",
+            cipher_type: 2,
+            collection: "col-agents",
+            name: "latch: trashed",
+            notes: "trashed",
+            login: None,
+            fields: &[],
+        },
+    )?;
+    trashed.deleted_date = Some("2026-12-11T11:00:00Z".to_owned());
+    let human = org_v1_cipher(
+        &org_key,
+        None,
+        &OrgItemFixture {
+            id: "org-human",
+            cipher_type: 1,
+            collection: "col-human",
+            name: "human only",
+            notes: "human",
+            login: Some(LoginFixture {
+                username: "h",
+                password: "h-pw",
+                totp: "",
+                uris: &[],
+            }),
+            fields: &[],
+        },
+    )?;
+    let mut unrelated = personal_sync_cipher(
+        &user_key,
+        "personal-other",
+        1,
+        Some(("https://other.example.com", None)),
+        None,
+    )?;
+    unrelated.folder_id = Some("folder-other".to_owned());
+
+    let bw_state = Arc::new(Mutex::new(MigrationBwState {
+        sync_response: SyncResponse {
+            profile: SyncProfile {
+                id: "u-migrate".to_owned(),
+                email: email.to_owned(),
+                key: protected_user_key,
+                private_key: Some(protected_priv),
+                organizations: vec![SyncOrganization {
+                    id: "org-1".to_owned(),
+                    name: "Org".to_owned(),
+                    key: wrapped_org_key,
+                }],
+            },
+            folders: vec![SyncFolder {
+                id: "folder-other".to_owned(),
+                name: user_key.encrypt(b"Other")?,
+                revision_date: "2026-12-11T09:00:00Z".to_owned(),
+            }],
+            collections: vec![
+                SyncCollection {
+                    id: "col-agents".to_owned(),
+                    organization_id: "org-1".to_owned(),
+                    name: org_key.encrypt(b"latch")?,
+                },
+                SyncCollection {
+                    id: "col-human".to_owned(),
+                    organization_id: "org-1".to_owned(),
+                    name: org_key.encrypt(b"human")?,
+                },
+            ],
+            ciphers: vec![hf, cf, trashed, human, unrelated],
+        },
+        folder_posts: Vec::new(),
+        cipher_posts: Vec::new(),
+    }));
+
+    let authorized = |headers: &HeaderMap| {
+        headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(BEARER)
+    };
+    let app = Router::new()
+        .route(
+            "/identity/accounts/prelogin",
+            post(|Json(_req): Json<PreloginRequest>| async {
+                Json(PreloginResponse {
+                    kdf: 1,
+                    kdf_iterations: 2,
+                    kdf_memory: Some(4),
+                    kdf_parallelism: Some(1),
+                })
+            }),
+        )
+        .route(
+            "/identity/connect/token",
+            post(
+                |State(st): State<Arc<Mutex<MigrationBwState>>>,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    let g = st.lock().await;
+                    if form.get("grant_type").map(String::as_str) != Some("client_credentials")
+                        || form.get("client_id").map(String::as_str) != Some(API_ID)
+                        || form.get("client_secret").map(String::as_str) != Some(API_SECRET)
+                    {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(TokenResponse {
+                        access_token: "migrate-bearer".to_owned(),
+                        expires_in: 3600,
+                        token_type: "Bearer".to_owned(),
+                        refresh_token: None,
+                        key: Some(g.sync_response.profile.key.clone()),
+                        private_key: g.sync_response.profile.private_key.clone(),
+                        kdf: Some(1),
+                        kdf_iterations: Some(2),
+                        kdf_memory: Some(4),
+                        kdf_parallelism: Some(1),
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/api/sync",
+            get(
+                move |State(st): State<Arc<Mutex<MigrationBwState>>>, headers: HeaderMap| async move {
+                    if !authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(st.lock().await.sync_response.clone()))
+                },
+            ),
+        )
+        .route(
+            "/api/folders",
+            post(
+                move |State(st): State<Arc<Mutex<MigrationBwState>>>,
+                      headers: HeaderMap,
+                      Json(body): Json<serde_json::Value>| async move {
+                    if !authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    let mut g = st.lock().await;
+                    let name = body
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or(StatusCode::BAD_REQUEST)?
+                        .to_owned();
+                    let folder = SyncFolder {
+                        id: format!("folder-new-{}", g.folder_posts.len() + 1),
+                        name,
+                        revision_date: "2026-12-11T12:00:00Z".to_owned(),
+                    };
+                    g.folder_posts.push(body);
+                    g.sync_response.folders.push(folder.clone());
+                    Ok(Json(folder))
+                },
+            ),
+        )
+        .route(
+            "/api/ciphers",
+            post(
+                move |State(st): State<Arc<Mutex<MigrationBwState>>>,
+                      headers: HeaderMap,
+                      Json(body): Json<serde_json::Value>| async move {
+                    if !authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    let mut g = st.lock().await;
+                    let mut stored = body.clone();
+                    stored["id"] = serde_json::json!(format!("personal-copy-{}", g.cipher_posts.len() + 1));
+                    stored["revisionDate"] = serde_json::json!("2026-12-11T12:00:00Z");
+                    let cipher: SyncCipher =
+                        serde_json::from_value(stored).map_err(|_| StatusCode::BAD_REQUEST)?;
+                    g.cipher_posts.push(body);
+                    g.sync_response.ciphers.push(cipher.clone());
+                    Ok(Json(cipher))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&bw_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (bw_tx, bw_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = bw_rx.await;
+            })
+            .await;
+    });
+
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let _ = setup_enrolled_key(&keys_dir)?;
+    let daemon_sec = base_daemon_section(tmp.path(), &keys_dir, None);
+    let audit_path = daemon_sec.audit_log_path.clone();
+    let cfg = DaemonConfig {
+        daemon: daemon_sec,
+        vault: None,
+        bitwarden: Some(BitwardenConfig {
+            base_url: format!("http://{addr}"),
+            device_identifier: "latch-migrate-dev".to_owned(),
+            allowed_collection_ids: vec!["col-agents".to_owned()],
+            allowed_folder_ids: Vec::new(),
+            include_personal_logins: false,
+            email: Some(email.to_owned()),
+            api_client_id: Some(API_ID.to_owned()),
+            test_kdf_policy: true,
+        }),
+        backup: None,
+        capabilities: Vec::new(),
+    };
+    let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
+    let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
+    let admin = daemon.admin_socket_path().to_path_buf();
+    let migrate = || AdminRequest::MigrateCollectionsToFolder {
+        folder_name: " latch ".to_owned(),
+    };
+
+    let before_creds = rpc_admin(&admin, migrate()).await?;
+    assert_eq!(before_creds.code, DecisionCode::Denied);
+    assert!(
+        before_creds
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("latch vault sync --api-client-id")),
+        "{:?}",
+        before_creds.message
+    );
+
+    let synced = rpc_admin(
+        &admin,
+        AdminRequest::Sync {
+            credentials: Some(BitwardenSyncCredentials {
+                master_password: Some(master_pw.to_owned()),
+                api_client_id: Some(API_ID.to_owned()),
+                api_client_secret: Some(API_SECRET.to_owned()),
+            }),
+            save_credentials: true,
+        },
+    )
+    .await?;
+    assert_eq!(synced.code, DecisionCode::Ok, "{:?}", synced.message);
+    assert_eq!(synced.details["items_synced"], serde_json::json!(2));
+
+    let blank = rpc_admin(
+        &admin,
+        AdminRequest::MigrateCollectionsToFolder {
+            folder_name: "   ".to_owned(),
+        },
+    )
+    .await?;
+    assert_eq!(blank.code, DecisionCode::Denied);
+
+    let first = rpc_admin(&admin, migrate()).await?;
+    assert_eq!(first.code, DecisionCode::Ok, "{:?}", first.message);
+    let Some(AdminResponsePayload::MigratedToFolder {
+        folder_id,
+        folder_name,
+        items: first_items,
+    }) = first.payload.clone()
+    else {
+        return Err(format!("unexpected payload {:?}", first.payload).into());
+    };
+    assert_eq!(folder_name, "latch");
+    assert_eq!(folder_id, "folder-new-1");
+    assert_eq!(first.details["created_count"], serde_json::json!(2));
+    assert_eq!(first.details["reused_count"], serde_json::json!(0));
+    let first_map: Vec<(&str, &str, bool)> = first_items
+        .iter()
+        .map(|i| (i.old_id.as_str(), i.name.as_str(), i.created))
+        .collect();
+    assert_eq!(
+        first_map,
+        vec![
+            ("org-cf", "latch: cloudflare.dns", true),
+            ("org-hf", "latch: hf", true),
+        ]
+    );
+
+    let server_sync = {
+        let g = bw_state.lock().await;
+        assert_eq!(g.folder_posts.len(), 1);
+        let folder_name_enc = g.folder_posts[0]["name"].as_str().ok_or("folder name")?;
+        assert!(folder_name_enc.starts_with("2."));
+        assert_eq!(user_key.decrypt(folder_name_enc)?.as_slice(), b"latch");
+        assert_eq!(g.cipher_posts.len(), 2);
+        for body in &g.cipher_posts {
+            assert_eq!(body.get("organizationId"), Some(&serde_json::Value::Null));
+            assert_eq!(body["folderId"], serde_json::json!(folder_id));
+            assert!(body.get("collectionIds").is_none());
+            assert!(body.get("key").is_none());
+            let raw = body.to_string();
+            for secret in secrets {
+                assert!(!raw.contains(secret), "plaintext `{secret}` sent to server");
+            }
+        }
+        let note_body = g
+            .cipher_posts
+            .iter()
+            .find(|b| b["type"] == 2)
+            .ok_or("note post")?;
+        assert_eq!(note_body["secureNote"], serde_json::json!({"type": 0}));
+        assert_eq!(note_body["login"], serde_json::Value::Null);
+        let login_body = g
+            .cipher_posts
+            .iter()
+            .find(|b| b["type"] == 1)
+            .ok_or("login post")?;
+        let matches: Vec<&serde_json::Value> = login_body["login"]["uris"]
+            .as_array()
+            .ok_or("uris")?
+            .iter()
+            .map(|u| &u["match"])
+            .collect();
+        assert_eq!(
+            matches,
+            vec![
+                &serde_json::json!(0),
+                &serde_json::Value::Null,
+                &serde_json::json!(5)
+            ]
+        );
+        g.sync_response.clone()
+    };
+
+    let mut rsa_free_sync = server_sync;
+    rsa_free_sync.profile.private_key = None;
+    let folder_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    let report = BitwardenClient::apply_sync_response_with_user_key(
+        &rsa_free_sync,
+        &user_key,
+        &folder_store,
+        &SyncOptions {
+            allowed_collection_ids: HashSet::new(),
+            allowed_folder_ids: HashSet::from([folder_id.clone()]),
+            include_personal_logins: false,
+        },
+    )?;
+    assert_eq!(report.org_keys_unwrapped, 0);
+    assert_eq!(report.collections_decrypted, 0);
+    assert_eq!(report.items_synced, 2);
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let daemon_store = guard.as_ref().ok_or("locked")?;
+        for entry in &first_items {
+            let original = load_cached_item(daemon_store, &entry.old_id)?.ok_or("original")?;
+            let copy = load_cached_item(&folder_store, &entry.new_id)?.ok_or("copy")?;
+            assert_eq!(copy.organization_id, None);
+            assert_eq!(copy.folder_id.as_deref(), Some(folder_id.as_str()));
+            assert!(copy.collection_ids.is_empty());
+            assert_eq!(copy.cipher_type, original.cipher_type);
+            assert_eq!(copy.browser_fillable, original.browser_fillable);
+            assert_eq!(copy.name, original.name);
+            assert_eq!(copy.notes, original.notes);
+            assert_eq!(copy.login, original.login);
+            assert_eq!(copy.fields, original.fields);
+            assert!(load_cached_item(daemon_store, &entry.new_id)?.is_none());
+        }
+        let hf_copy = load_cached_item(&folder_store, "personal-copy-2")?.ok_or("hf copy")?;
+        let login = hf_copy.login.as_ref().ok_or("hf login")?;
+        assert_eq!(login.username.as_deref(), Some("hf-user-login"));
+        assert_eq!(login.password.as_deref(), Some("hf-password-secret"));
+        assert_eq!(
+            login.totp.as_deref(),
+            Some("otpauth://totp/hf?secret=JBSWY3DPEHPK3PXP")
+        );
+        assert_eq!(
+            login.uris,
+            vec![
+                DecryptedUri::new("https://huggingface.co", Some(0)),
+                DecryptedUri::new("https://hf.co/api", None),
+                DecryptedUri::new("https://never.example.com", Some(5)),
+            ]
+        );
+        let field_types: Vec<(&str, &str, u8)> = hf_copy
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.value.as_str(), f.field_type))
+            .collect();
+        assert_eq!(
+            field_types,
+            vec![
+                ("token_scope", "read-scope-value", 0),
+                ("HF_TOKEN", "hf_token_secret_value", 1),
+                ("enabled", "true", 2),
+                ("linked_username", "", 3),
+            ]
+        );
+        assert_eq!(hf_copy.notes.as_deref(), Some("hf-notes-secret"));
+        let cf_copy = load_cached_item(&folder_store, "personal-copy-1")?.ok_or("cf copy")?;
+        assert_eq!(cf_copy.cipher_type, 2);
+        assert_eq!(cf_copy.notes.as_deref(), Some("cf-note-secret"));
+        assert_eq!(cf_copy.fields[0].value, "cf_token_secret_value");
+        assert_eq!(cf_copy.fields[0].field_type, 1);
+    }
+
+    let second = rpc_admin(&admin, migrate()).await?;
+    assert_eq!(second.code, DecisionCode::Ok, "{:?}", second.message);
+    let Some(AdminResponsePayload::MigratedToFolder {
+        folder_id: second_folder,
+        items: second_items,
+        ..
+    }) = second.payload.clone()
+    else {
+        return Err(format!("unexpected payload {:?}", second.payload).into());
+    };
+    assert_eq!(second_folder, folder_id);
+    assert_eq!(second.details["created_count"], serde_json::json!(0));
+    assert_eq!(second.details["reused_count"], serde_json::json!(2));
+    assert_eq!(second_items.len(), first_items.len());
+    for (a, b) in first_items.iter().zip(&second_items) {
+        assert_eq!(
+            (&a.old_id, &a.new_id, &a.name),
+            (&b.old_id, &b.new_id, &b.name)
+        );
+        assert!(!b.created);
+    }
+    {
+        let g = bw_state.lock().await;
+        assert_eq!(g.folder_posts.len(), 1);
+        assert_eq!(g.cipher_posts.len(), 2);
+        let org_ciphers = g
+            .sync_response
+            .ciphers
+            .iter()
+            .filter(|c| c.organization_id.is_some())
+            .count();
+        assert_eq!(org_ciphers, 4);
+    }
+
+    let audit = std::fs::read_to_string(&audit_path)?;
+    assert_eq!(audit.matches("admin.vault.migrate_to_folder").count(), 2);
+    assert!(audit.contains("created_count=2 reused_count=0"));
+    assert!(audit.contains("created_count=0 reused_count=2"));
+    for resp in [&first, &second] {
+        let json = serde_json::to_string(resp)?;
+        for secret in secrets {
+            assert!(
+                !json.contains(secret),
+                "secret `{secret}` leaked in response"
+            );
+        }
+    }
+    for secret in secrets {
+        assert!(!audit.contains(secret), "secret `{secret}` leaked in audit");
+    }
+
+    let _ = bw_tx.send(());
+    daemon.shutdown().await;
     Ok(())
 }

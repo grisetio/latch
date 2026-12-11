@@ -441,6 +441,15 @@ pub struct HandoverManifest {
     pub backup_targets: Vec<HandoverBackupTargetSummary>,
 }
 
+/// Value-free mapping from a collection item to its personal-folder copy (zero secret values).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigratedCipherSummary {
+    pub old_id: String,
+    pub new_id: String,
+    pub name: String,
+    pub created: bool,
+}
+
 const fn default_admin_wait_timeout() -> u64 {
     120
 }
@@ -509,6 +518,9 @@ pub enum AdminRequest {
     SecretList,
     SecretDelete {
         id_or_name: String,
+    },
+    MigrateCollectionsToFolder {
+        folder_name: String,
     },
     HandoverManifest,
     RequestAdminApproval {
@@ -622,6 +634,10 @@ impl fmt::Debug for AdminRequest {
                 .debug_struct("SecretDelete")
                 .field("id_or_name", id_or_name)
                 .finish(),
+            Self::MigrateCollectionsToFolder { folder_name } => f
+                .debug_struct("MigrateCollectionsToFolder")
+                .field("folder_name", folder_name)
+                .finish(),
             Self::HandoverManifest => f.write_str("HandoverManifest"),
             Self::RequestAdminApproval { action, target } => f
                 .debug_struct("RequestAdminApproval")
@@ -675,6 +691,11 @@ pub enum AdminResponsePayload {
     SecretDeleted {
         item_id: String,
     },
+    MigratedToFolder {
+        folder_id: String,
+        folder_name: String,
+        items: Vec<MigratedCipherSummary>,
+    },
     HandoverManifest(HandoverManifest),
     AdminApprovalPending {
         request_id: String,
@@ -709,6 +730,16 @@ impl fmt::Debug for AdminResponsePayload {
             Self::SecretDeleted { item_id } => f
                 .debug_struct("SecretDeleted")
                 .field("item_id", item_id)
+                .finish(),
+            Self::MigratedToFolder {
+                folder_id,
+                folder_name,
+                items,
+            } => f
+                .debug_struct("MigratedToFolder")
+                .field("folder_id", folder_id)
+                .field("folder_name", folder_name)
+                .field("items", items)
                 .finish(),
             Self::HandoverManifest(m) => f.debug_tuple("HandoverManifest").field(m).finish(),
             Self::AdminApprovalPending {

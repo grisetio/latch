@@ -491,7 +491,13 @@ const fn default_true() -> bool {
 pub struct BitwardenConfig {
     pub base_url: String,
     pub device_identifier: String,
+    /// Organization collections to sync. Their keys are RSA-wrapped, so leaving this empty
+    /// keeps sync on the symmetric user key alone.
+    #[serde(default)]
     pub allowed_collection_ids: Vec<String>,
+    /// Personal folders to sync: every item type in them, decrypted with the user key.
+    #[serde(default)]
+    pub allowed_folder_ids: Vec<String>,
     /// Also sync personal (no organization) Login items, decrypted with the user key.
     /// Personal notes, cards, identities, and SSH keys stay out of scope unless they sit
     /// in an allowed collection.
@@ -518,6 +524,7 @@ impl BitwardenConfig {
     pub fn sync_options(&self) -> SyncOptions {
         SyncOptions {
             allowed_collection_ids: self.allowed_collection_ids.iter().cloned().collect(),
+            allowed_folder_ids: self.allowed_folder_ids.iter().cloned().collect(),
             include_personal_logins: self.include_personal_logins,
         }
     }
@@ -1031,6 +1038,61 @@ host = "sparks.example"
         let opts = cfg.bitwarden.as_ref().ok_or("no bitwarden")?.sync_options();
         assert!(opts.include_personal_logins);
         assert!(opts.allowed_collection_ids.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn bitwarden_allowed_folder_ids_default_empty_and_replace_collections() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("latch.toml");
+        let base = format!(
+            "{DAEMON_TOML}\n[bitwarden]\nbase_url = \"https://vault.example\"\ndevice_identifier = \"dev\"\n"
+        );
+
+        std::fs::write(
+            &path,
+            format!("{base}allowed_collection_ids = [\"col-agents\"]\n"),
+        )?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        let bw = cfg.bitwarden.as_ref().ok_or("no bitwarden")?;
+        assert!(bw.allowed_folder_ids.is_empty());
+        assert!(bw.sync_options().allowed_folder_ids.is_empty());
+
+        std::fs::write(
+            &path,
+            format!("{base}allowed_folder_ids = [\"folder-latch\", \"folder-extra\"]\n"),
+        )?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        let bw = cfg.bitwarden.as_ref().ok_or("no bitwarden")?;
+        assert!(bw.allowed_collection_ids.is_empty());
+        let opts = bw.sync_options();
+        assert!(opts.allowed_collection_ids.is_empty());
+        assert!(!opts.include_personal_logins);
+        assert_eq!(
+            opts.allowed_folder_ids,
+            HashSet::from(["folder-latch".to_owned(), "folder-extra".to_owned()])
+        );
+
+        std::fs::write(
+            &path,
+            format!(
+                "{base}allowed_collection_ids = []\nallowed_folder_ids = [\"folder-latch\"]\ninclude_personal_logins = true\n"
+            ),
+        )?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        let opts = cfg.bitwarden.as_ref().ok_or("no bitwarden")?.sync_options();
+        assert!(opts.allowed_collection_ids.is_empty());
+        assert!(opts.include_personal_logins);
+        assert_eq!(
+            opts.allowed_folder_ids,
+            HashSet::from(["folder-latch".to_owned()])
+        );
+
+        std::fs::write(
+            &path,
+            format!("{base}allowed_folder_ids = \"folder-latch\"\n"),
+        )?;
+        assert!(DaemonConfig::load_from_path(&path).is_err());
         Ok(())
     }
 }
