@@ -113,6 +113,7 @@ impl DaemonState {
         unsealer: Option<Arc<dyn KeyUnsealer>>,
         extra_upstream_roots_pem: Vec<Vec<u8>>,
     ) -> Result<Arc<Self>, DaemonError> {
+        config.validate()?;
         if let Some(parent) = config.daemon.audit_log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -933,6 +934,7 @@ impl DaemonState {
                         block_redirects: cap.block_redirects,
                         upstream_base_path: cap.upstream_base_path.clone(),
                         allow_private_ip: cap.allow_private_ip,
+                        max_request_body_bytes: cap.max_request_body_bytes,
                     },
                 );
             }
@@ -946,6 +948,7 @@ impl DaemonState {
                     oauth_capture: cap.oauth_capture,
                     block_redirects: cap.block_redirects,
                     allow_private_ip: cap.allow_private_ip,
+                    max_request_body_bytes: cap.max_request_body_bytes,
                 });
             }
         }

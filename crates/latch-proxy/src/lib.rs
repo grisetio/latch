@@ -13,7 +13,8 @@ pub use error::ProxyError;
 pub use redactor::{SecretRegistry, StreamingRedactor, scan_outbound_for_leaks};
 pub use server::{
     AllowAllAuthorizer, AuthContext, AuthDecision, CapturedOAuthEntry, CredentialInjection,
-    ForwardProxyServer, ForwardRoute, OAuthCaptureAction, OAuthCaptureCallback, OAuthTokenMap,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, ForwardProxyServer, ForwardRoute,
+    MAX_CONFIGURABLE_REQUEST_BODY_BYTES, OAuthCaptureAction, OAuthCaptureCallback, OAuthTokenMap,
     ProxyAuthorizer, ProxyRoutingTable, ProxySharedState, ReverseProxyServer, ReverseRoute,
 };
 pub use signers::aws::{AwsSignerConfig, verify_sigv4_signature};

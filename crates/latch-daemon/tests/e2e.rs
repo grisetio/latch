@@ -1024,6 +1024,7 @@ fn cap_base(id: &str, verb: CapVerb, tier: ApprovalTier) -> CapabilityConfig {
         oauth_capture: false,
         block_redirects: false,
         allow_private_ip: false,
+        max_request_body_bytes: None,
         signer: SignerKind::None,
         placeholder: None,
         header_prefix: None,

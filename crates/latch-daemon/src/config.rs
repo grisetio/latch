@@ -4,6 +4,7 @@ use crate::DaemonError;
 use latch_crypto::kdf::KdfPolicy;
 use latch_policy::{CatalogRule, HttpPolicyRule, InjectionSlot};
 use latch_protocol::{ApprovalTier, CapId, CapVerb, PendingState};
+use latch_proxy::MAX_CONFIGURABLE_REQUEST_BODY_BYTES;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -219,6 +220,10 @@ pub struct CapabilityConfig {
     /// services) without relaxing the global SSRF policy for any other route or tunnel.
     #[serde(default)]
     pub allow_private_ip: bool,
+    /// Raises or lowers this capability's proxy request body bound (default 16 MiB) for routes
+    /// that upload large assets; must be in `1..=512 MiB`.
+    #[serde(default)]
+    pub max_request_body_bytes: Option<usize>,
     #[serde(default)]
     pub signer: SignerKind,
     #[serde(default)]
@@ -286,6 +291,18 @@ fn default_auth_header() -> String {
 }
 
 impl CapabilityConfig {
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        if let Some(n) = self.max_request_body_bytes
+            && (n == 0 || n > MAX_CONFIGURABLE_REQUEST_BODY_BYTES)
+        {
+            return Err(DaemonError::Config(format!(
+                "capability `{}`: max_request_body_bytes must be in 1..={MAX_CONFIGURABLE_REQUEST_BODY_BYTES}, got {n}",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
     pub fn to_catalog_rule(&self) -> Result<CatalogRule, DaemonError> {
         let cap_id = CapId::new(self.id.clone())
             .map_err(|e| DaemonError::Config(format!("invalid cap_id `{}`: {e}", self.id)))?;
@@ -348,7 +365,16 @@ impl CapabilityConfig {
 impl DaemonConfig {
     pub fn load_from_path(path: &Path) -> Result<Self, DaemonError> {
         let raw = std::fs::read_to_string(path)?;
-        toml::from_str(&raw).map_err(|e| DaemonError::Config(format!("TOML parse error: {e}")))
+        let cfg: Self = toml::from_str(&raw)
+            .map_err(|e| DaemonError::Config(format!("TOML parse error: {e}")))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        self.capabilities
+            .iter()
+            .try_for_each(CapabilityConfig::validate)
     }
 
     pub fn effective_t3_socket(&self) -> Option<PathBuf> {
@@ -358,5 +384,108 @@ impl DaemonConfig {
         std::env::var_os("T3_ELEVATION_SOCKET")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const CAP_TOML: &str = r#"
+id = "sparks.b3d"
+verb = "http_proxy"
+approval_tier = "auto"
+host = "sparks.example"
+"#;
+
+    const DAEMON_TOML: &str = r#"
+[daemon]
+agent_socket = "/tmp/latch-test/agent.sock"
+betake_socket = "/tmp/latch-test/betake.sock"
+admin_socket = "/tmp/latch-test/admin.sock"
+ssh_agent_socket = "/tmp/latch-test/ssh.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "/tmp/latch-test/vault.db"
+audit_log_path = "/tmp/latch-test/audit.jsonl"
+audit_head_path = "/tmp/latch-test/audit.head"
+keys_dir = "/tmp/latch-test/keys"
+
+[[capabilities]]
+id = "sparks.b3d"
+verb = "http_proxy"
+approval_tier = "auto"
+host = "sparks.example"
+"#;
+
+    fn cap_with_max(max: Option<usize>) -> Result<CapabilityConfig, toml::de::Error> {
+        let mut cap: CapabilityConfig = toml::from_str(CAP_TOML)?;
+        cap.max_request_body_bytes = max;
+        Ok(cap)
+    }
+
+    #[test]
+    fn max_request_body_bytes_defaults_to_none_and_parses() -> TestResult {
+        assert_eq!(cap_with_max(None)?.max_request_body_bytes, None);
+        let raised: CapabilityConfig =
+            toml::from_str(&format!("{CAP_TOML}max_request_body_bytes = 268435456\n"))?;
+        assert_eq!(raised.max_request_body_bytes, Some(256 * 1024 * 1024));
+        Ok(())
+    }
+
+    #[test]
+    fn max_request_body_bytes_must_be_positive_and_within_ceiling() -> TestResult {
+        for ok in [
+            None,
+            Some(1),
+            Some(256 * 1024 * 1024),
+            Some(MAX_CONFIGURABLE_REQUEST_BODY_BYTES),
+        ] {
+            assert!(cap_with_max(ok)?.validate().is_ok(), "{ok:?}");
+        }
+        for bad in [0, MAX_CONFIGURABLE_REQUEST_BODY_BYTES + 1, usize::MAX] {
+            let err = cap_with_max(Some(bad))?
+                .validate()
+                .err()
+                .ok_or("expected rejection")?;
+            assert!(
+                err.to_string().contains("max_request_body_bytes"),
+                "{bad}: {err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn load_from_path_rejects_out_of_range_body_limit() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("latch.toml");
+        std::fs::write(
+            &path,
+            format!("{DAEMON_TOML}max_request_body_bytes = 33554432\n"),
+        )?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        assert_eq!(
+            cfg.capabilities
+                .first()
+                .and_then(|c| c.max_request_body_bytes),
+            Some(32 * 1024 * 1024)
+        );
+        for bad in [0, MAX_CONFIGURABLE_REQUEST_BODY_BYTES + 1] {
+            std::fs::write(
+                &path,
+                format!("{DAEMON_TOML}max_request_body_bytes = {bad}\n"),
+            )?;
+            let err = DaemonConfig::load_from_path(&path)
+                .err()
+                .ok_or("expected rejection")?;
+            assert!(
+                err.to_string().contains("max_request_body_bytes"),
+                "{bad}: {err}"
+            );
+        }
+        Ok(())
     }
 }

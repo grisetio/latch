@@ -39,7 +39,12 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
-const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Request body bound for every route that does not set `max_request_body_bytes`, and for
+/// unknown routes whose bodies are only buffered for the outbound leak scan.
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on a per-route `max_request_body_bytes`; the proxy buffers whole request bodies
+/// in memory for leak scanning and body-field injection, so larger values risk OOM.
+pub const MAX_CONFIGURABLE_REQUEST_BODY_BYTES: usize = 512 * 1024 * 1024;
 const MAX_OAUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -176,6 +181,8 @@ pub struct ReverseRoute {
     pub upstream_base_path: String,
     /// When true, this route alone may dial RFC1918/CGNAT/ULA upstreams (e.g. tailnet hosts).
     pub allow_private_ip: bool,
+    /// Per-route request body bound; `None` keeps `DEFAULT_MAX_REQUEST_BODY_BYTES`.
+    pub max_request_body_bytes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +195,22 @@ pub struct ForwardRoute {
     pub block_redirects: bool,
     /// When true, this route alone may dial RFC1918/CGNAT/ULA upstreams (e.g. tailnet hosts).
     pub allow_private_ip: bool,
+    /// Per-route request body bound; `None` keeps `DEFAULT_MAX_REQUEST_BODY_BYTES`.
+    pub max_request_body_bytes: Option<usize>,
+}
+
+/// Which listener a guarded request arrived on. Only the forward proxy honors
+/// `Proxy-Authorization`, and only the reverse proxy falls back to a lease in the slot header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyKind {
+    Reverse,
+    Forward,
+}
+
+fn request_body_limit(route_max_body_bytes: Option<usize>) -> usize {
+    route_max_body_bytes
+        .unwrap_or(DEFAULT_MAX_REQUEST_BODY_BYTES)
+        .min(MAX_CONFIGURABLE_REQUEST_BODY_BYTES)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -425,7 +448,8 @@ async fn handle_reverse_request(
     let Some(route) = route else {
         // Still run outbound leak scan even for unknown reverse routes!
         let headers_vec = headers_to_vec(req.headers());
-        let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+        let body = match collect_bounded_body(req.into_body(), DEFAULT_MAX_REQUEST_BODY_BYTES).await
+        {
             Ok(b) => b,
             Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
         };
@@ -470,8 +494,9 @@ async fn handle_reverse_request(
         global_oauth_guard,
         route.block_redirects,
         route.allow_private_ip,
+        route.max_request_body_bytes,
         None,
-        false,
+        ProxyKind::Reverse,
     )
     .await
 }
@@ -547,8 +572,9 @@ async fn handle_forward_request(
             global_oauth_guard,
             route.block_redirects,
             route.allow_private_ip,
+            route.max_request_body_bytes,
             None,
-            true,
+            ProxyKind::Forward,
         )
         .await;
     }
@@ -557,7 +583,7 @@ async fn handle_forward_request(
     let method = req.method().clone();
     let headers_vec = headers_to_vec(req.headers());
     let mut headers = req.headers().clone();
-    let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+    let body = match collect_bounded_body(req.into_body(), DEFAULT_MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
         Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
     };
@@ -630,7 +656,7 @@ async fn handle_connect_tunnel(
     };
 
     if is_mitm {
-        let connect_lease_token = extract_lease_token(req.headers(), true);
+        let connect_lease_token = extract_lease_token(req.headers(), ProxyKind::Forward);
         let st = Arc::clone(&state);
         let host_clone = connect_host.clone();
         tokio::spawn(async move {
@@ -839,8 +865,9 @@ async fn handle_mitm_inner_request(
         global_oauth_guard,
         route.block_redirects,
         route.allow_private_ip,
+        route.max_request_body_bytes,
         connect_lease_token,
-        true,
+        ProxyKind::Forward,
     )
     .await
 }
@@ -861,8 +888,9 @@ async fn execute_guarded_proxy(
     global_oauth_guard: bool,
     block_redirects: bool,
     allow_private_ip: bool,
+    route_max_body_bytes: Option<usize>,
     connect_lease_token: Option<String>,
-    allow_proxy_auth_header: bool,
+    kind: ProxyKind,
 ) -> Response<ProxyBody> {
     let method = req.method().clone();
     let session_id = req
@@ -871,14 +899,11 @@ async fn execute_guarded_proxy(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_default();
-    let lease_token = extract_lease_token(req.headers(), allow_proxy_auth_header)
+    let lease_token = extract_lease_token(req.headers(), kind)
         .or(connect_lease_token)
-        .or_else(|| {
-            if allow_proxy_auth_header {
-                None
-            } else {
-                extract_slot_header_lease_token(req.headers(), injection)
-            }
+        .or_else(|| match kind {
+            ProxyKind::Reverse => extract_slot_header_lease_token(req.headers(), injection),
+            ProxyKind::Forward => None,
         });
 
     let canonical_url =
@@ -889,7 +914,9 @@ async fn execute_guarded_proxy(
     headers.remove("x-latch-lease");
     headers.remove(PROXY_AUTHORIZATION);
 
-    let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+    let body = match collect_bounded_body(req.into_body(), request_body_limit(route_max_body_bytes))
+        .await
+    {
         Ok(b) => b,
         Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
     };
@@ -1749,14 +1776,14 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn extract_lease_token(headers: &HeaderMap, allow_proxy_auth: bool) -> Option<String> {
+fn extract_lease_token(headers: &HeaderMap, kind: ProxyKind) -> Option<String> {
     if let Some(raw) = headers.get("x-latch-lease").and_then(|v| v.to_str().ok()) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_owned());
         }
     }
-    if allow_proxy_auth
+    if kind == ProxyKind::Forward
         && let Some(raw) = headers
             .get(PROXY_AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -2022,6 +2049,7 @@ mod tests {
     const LEASE_KEY: &str = "lease-token-for-x-api-key-route";
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type Headers<'a> = &'a [(&'a str, &'a str)];
 
     struct TokenAuthorizer {
         grants: Vec<(&'static str, &'static str)>,
@@ -2103,6 +2131,7 @@ mod tests {
             block_redirects: false,
             upstream_base_path: String::new(),
             allow_private_ip,
+            max_request_body_bytes: None,
         })
     }
 
@@ -2143,6 +2172,16 @@ mod tests {
         uri: &str,
         headers: &[(&str, &str)],
     ) -> Result<(u16, String), Box<dyn std::error::Error>> {
+        send_body(proxy, method, uri, headers, Bytes::new()).await
+    }
+
+    async fn send_body(
+        proxy: SocketAddr,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> Result<(u16, String), Box<dyn std::error::Error>> {
         let tcp = tokio::net::TcpStream::connect(proxy).await?;
         let (mut sender, conn) = client_http1::handshake(TokioIo::new(tcp)).await?;
         tokio::spawn(async move {
@@ -2152,9 +2191,7 @@ mod tests {
         for (k, v) in headers {
             builder = builder.header(*k, *v);
         }
-        let resp = sender
-            .send_request(builder.body(Full::new(Bytes::new()))?)
-            .await?;
+        let resp = sender.send_request(builder.body(Full::new(body))?).await?;
         let status = resp.status().as_u16();
         let body = resp.into_body().collect().await?.to_bytes();
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
@@ -2183,7 +2220,10 @@ mod tests {
     }
 
     async fn spawn_echo_upstream() -> Result<SocketAddr, Box<dyn std::error::Error>> {
-        async fn echo(headers: axum::http::HeaderMap) -> axum::Json<serde_json::Value> {
+        async fn echo(
+            headers: axum::http::HeaderMap,
+            body: axum::body::Bytes,
+        ) -> axum::Json<serde_json::Value> {
             let get = |name: &str| {
                 headers
                     .get(name)
@@ -2199,10 +2239,13 @@ mod tests {
                 "bearer_is_real": get("authorization") == format!("Bearer {REAL_UPSTREAM_SECRET}"),
                 "api_key_is_real": get("x-api-key") == REAL_UPSTREAM_SECRET,
                 "has_latch_lease": headers.contains_key("x-latch-lease"),
+                "body_len": body.len(),
                 "all_headers": all,
             }))
         }
-        let app = axum::Router::new().route("/echo", axum::routing::any(echo));
+        let app = axum::Router::new()
+            .route("/echo", axum::routing::any(echo))
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         tokio::spawn(async move {
@@ -2243,6 +2286,7 @@ mod tests {
             oauth_capture: false,
             block_redirects: false,
             allow_private_ip: true,
+            max_request_body_bytes: None,
         });
         let state = shared_state(routing, SsrfPolicy::default(), Arc::new(AllowAllAuthorizer))?;
         assert!(!state.ssrf_policy.allow_private_ips);
@@ -2473,6 +2517,7 @@ mod tests {
             oauth_capture: false,
             block_redirects: false,
             allow_private_ip: false,
+            max_request_body_bytes: None,
         });
         routing.strict_mode = true;
         let authorizer = TokenAuthorizer::new(vec![("hf.api", LEASE_HF)]);
@@ -2518,6 +2563,121 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(json["bearer_is_real"], true, "{body}");
 
+        fwd.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn request_body_limit_defaults_and_clamps_to_ceiling() {
+        assert_eq!(request_body_limit(None), DEFAULT_MAX_REQUEST_BODY_BYTES);
+        assert_eq!(request_body_limit(Some(1024)), 1024);
+        assert_eq!(
+            request_body_limit(Some(MAX_CONFIGURABLE_REQUEST_BODY_BYTES)),
+            MAX_CONFIGURABLE_REQUEST_BODY_BYTES
+        );
+        assert_eq!(
+            request_body_limit(Some(usize::MAX)),
+            MAX_CONFIGURABLE_REQUEST_BODY_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn per_route_body_limit_applies_only_to_its_route() -> TestResult {
+        const SMALL: usize = 1024;
+        const LARGE: usize = DEFAULT_MAX_REQUEST_BODY_BYTES + 64 * 1024;
+        let upstream = spawn_echo_upstream().await?;
+        let policy = || http_rule("127.0.0.1", upstream.port(), "Authorization");
+        let mut routing = ProxyRoutingTable::default();
+        for (prefix, max) in [
+            ("small", Some(SMALL)),
+            ("blend", Some(LARGE)),
+            ("plain", None),
+        ] {
+            let mut route = reverse_route(
+                prefix,
+                &format!("body.{prefix}"),
+                policy(),
+                CredentialInjection::None,
+                false,
+            )?;
+            route.max_request_body_bytes = max;
+            routing.reverse_routes.insert(prefix.to_owned(), route);
+        }
+        routing.forward_routes.push(ForwardRoute {
+            cap_id: CapId::new("body.forward")?,
+            verb: CapVerb::HttpProxy,
+            policy: policy(),
+            injection: CredentialInjection::None,
+            oauth_capture: false,
+            block_redirects: false,
+            allow_private_ip: false,
+            max_request_body_bytes: Some(SMALL),
+        });
+        let state = shared_state(
+            routing,
+            SsrfPolicy {
+                allow_loopback: true,
+                allow_private_ips: false,
+                allowed_ips: Vec::new(),
+            },
+            Arc::new(AllowAllAuthorizer),
+        )?;
+        let rev = ReverseProxyServer::bind("127.0.0.1:0".parse()?, Arc::clone(&state)).await?;
+        let fwd = ForwardProxyServer::bind("127.0.0.1:0".parse()?, state).await?;
+        let rev_host = [("Host", "127.0.0.1")];
+        let fwd_uri = format!("http://127.0.0.1:{}/echo", upstream.port());
+        let fwd_host_value = format!("127.0.0.1:{}", upstream.port());
+        let fwd_host = [("Host", fwd_host_value.as_str())];
+        let payload = |len: usize| Bytes::from(vec![b'a'; len]);
+
+        let cases: [(SocketAddr, &str, Headers<'_>, usize, u16); 10] = [
+            (rev.local_addr, "/small/echo", &rev_host, SMALL, 200),
+            (rev.local_addr, "/small/echo", &rev_host, SMALL + 1, 413),
+            (rev.local_addr, "/plain/echo", &rev_host, SMALL + 1, 200),
+            (
+                rev.local_addr,
+                "/plain/echo",
+                &rev_host,
+                DEFAULT_MAX_REQUEST_BODY_BYTES,
+                200,
+            ),
+            (
+                rev.local_addr,
+                "/plain/echo",
+                &rev_host,
+                DEFAULT_MAX_REQUEST_BODY_BYTES + 1,
+                413,
+            ),
+            (
+                rev.local_addr,
+                "/blend/echo",
+                &rev_host,
+                DEFAULT_MAX_REQUEST_BODY_BYTES + 1,
+                200,
+            ),
+            (rev.local_addr, "/blend/echo", &rev_host, LARGE + 1, 413),
+            (
+                rev.local_addr,
+                "/missing/echo",
+                &rev_host,
+                DEFAULT_MAX_REQUEST_BODY_BYTES + 1,
+                413,
+            ),
+            (fwd.local_addr, &fwd_uri, &fwd_host, SMALL, 200),
+            (fwd.local_addr, &fwd_uri, &fwd_host, SMALL + 1, 413),
+        ];
+        for (proxy, uri, headers, len, expected) in cases {
+            let (status, body) = send_body(proxy, "POST", uri, headers, payload(len)).await?;
+            assert_eq!(status, expected, "{uri} len={len}: {body}");
+            if expected == 200 {
+                let json: serde_json::Value = serde_json::from_str(&body)?;
+                assert_eq!(json["body_len"], len, "{uri}: {body}");
+            } else {
+                assert!(body.contains("body exceeds maximum size"), "{uri}: {body}");
+            }
+        }
+
+        rev.shutdown().await;
         fwd.shutdown().await;
         Ok(())
     }
