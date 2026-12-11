@@ -14,6 +14,20 @@ pub struct SsrfPolicy {
     pub allowed_ips: Vec<IpAddr>,
 }
 
+impl SsrfPolicy {
+    /// Effective dial policy for one configured capability route: a route opted into
+    /// `allow_private_ip` may reach RFC1918/CGNAT/ULA addresses, while loopback, the explicit
+    /// allowlist, and the unconditional metadata/link-local/reserved blocks stay unchanged.
+    #[must_use]
+    pub fn for_route(&self, route_allow_private_ip: bool) -> Self {
+        Self {
+            allow_loopback: self.allow_loopback,
+            allow_private_ips: self.allow_private_ips || route_allow_private_ip,
+            allowed_ips: self.allowed_ips.clone(),
+        }
+    }
+}
+
 const IMDS_AWS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const IMDS_ALIBABA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const IMDS_AWS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
@@ -288,6 +302,83 @@ mod tests {
         };
         assert!(check_ip_allowed(IpAddr::from_str("127.0.0.1")?, &test_policy).is_ok());
         assert!(check_ip_allowed(IpAddr::from_str("169.254.169.254")?, &test_policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn route_private_opt_in_admits_private_but_never_metadata_loopback_or_reserved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let global = SsrfPolicy::default();
+        let private_route = global.for_route(true);
+        let sibling_route = global.for_route(false);
+        assert!(private_route.allow_private_ips);
+        assert!(!private_route.allow_loopback);
+        assert!(!sibling_route.allow_private_ips);
+        assert!(!global.allow_private_ips);
+
+        let private_targets = [
+            "100.89.213.27",
+            "100.64.0.1",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "fd7a:115c:a1e0::1",
+            "::ffff:100.89.213.27",
+        ];
+        for raw in private_targets {
+            let ip = IpAddr::from_str(raw)?;
+            assert!(
+                check_ip_allowed(ip, &private_route).is_ok(),
+                "expected {raw} to be allowed on a private-opt-in route"
+            );
+            assert!(
+                matches!(
+                    check_ip_allowed(ip, &sibling_route),
+                    Err(ProxyError::SsrfBlocked { .. })
+                ),
+                "expected {raw} to stay blocked on a sibling route"
+            );
+        }
+
+        let always_blocked = [
+            "169.254.169.254",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "127.0.0.1",
+            "::1",
+            "169.254.1.1",
+            "fe80::1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "::",
+            "64:ff9b::169.254.169.254",
+            "2002:a9fe:a9fe::1",
+        ];
+        for raw in always_blocked {
+            let ip = IpAddr::from_str(raw)?;
+            assert!(
+                matches!(
+                    check_ip_allowed(ip, &private_route),
+                    Err(ProxyError::SsrfBlocked { .. })
+                ),
+                "expected {raw} to stay blocked on a private-opt-in route"
+            );
+        }
+
+        let loopback_global = SsrfPolicy {
+            allow_loopback: true,
+            allow_private_ips: false,
+            allowed_ips: vec![IpAddr::from_str("203.0.113.7")?],
+        };
+        let derived = loopback_global.for_route(true);
+        assert!(derived.allow_loopback);
+        assert_eq!(derived.allowed_ips, loopback_global.allowed_ips);
+        assert!(!loopback_global.for_route(false).allow_private_ips);
         Ok(())
     }
 }

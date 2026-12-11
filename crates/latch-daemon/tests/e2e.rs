@@ -1023,6 +1023,7 @@ fn cap_base(id: &str, verb: CapVerb, tier: ApprovalTier) -> CapabilityConfig {
         allow_credential_minting: false,
         oauth_capture: false,
         block_redirects: false,
+        allow_private_ip: false,
         signer: SignerKind::None,
         placeholder: None,
         header_prefix: None,
@@ -3253,5 +3254,378 @@ master_password = "leaked-in-nix-store"
     daemon.shutdown().await;
     let _ = http_up_stop.send(());
     let _ = cookie_stop.send(());
+    Ok(())
+}
+
+struct SlotEchoState {
+    hits: AtomicUsize,
+}
+
+async fn handle_slot_echo(
+    State(st): State<Arc<SlotEchoState>>,
+    headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    st.hits.fetch_add(1, Ordering::SeqCst);
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let all: Vec<String> = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes())))
+        .collect();
+    Json(serde_json::json!({
+        "bearer_is_real": get("authorization") == format!("Bearer {REAL_API_SECRET}"),
+        "api_key_is_real": get("x-api-key") == REAL_API_SECRET,
+        "all_headers": all,
+    }))
+}
+
+async fn mint_auto_lease_with_id(
+    agent_sock: &Path,
+    session_id: &str,
+    cap_id: &str,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let resp = rpc_agent(
+        agent_sock,
+        session_id,
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new(cap_id)?,
+            verb: CapVerb::HttpProxy,
+            purpose: format!("slot header lease for {cap_id}"),
+            host: None,
+            methods: None,
+            ttl_secs: None,
+            max_uses: None,
+        },
+    )
+    .await?;
+    match resp.payload {
+        Some(AgentResponsePayload::LeaseGranted {
+            lease,
+            lease_token: Some(tok),
+        }) => Ok((lease.lease_id, tok)),
+        other => Err(format!("expected LeaseGranted for {cap_id}, got {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn reverse_proxy_slot_header_leases_and_private_ip_routes() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    std::fs::create_dir(&keys_dir)?;
+    std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o755))?;
+
+    let echo_state = Arc::new(SlotEchoState {
+        hits: AtomicUsize::new(0),
+    });
+    let app = Router::new()
+        .route("/{*rest}", any(handle_slot_echo))
+        .with_state(Arc::clone(&echo_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let echo_port = listener.local_addr()?.port();
+    let (echo_stop, echo_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = echo_rx.await;
+            })
+            .await;
+    });
+
+    let mut cap_hf = cap_base("hf.api", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_hf.vault_item_id = Some("item-api".to_owned());
+    cap_hf.service_prefix = Some("hf".to_owned());
+    cap_hf.port = Some(echo_port);
+    cap_hf.signer = SignerKind::InjectHeader;
+    cap_hf.header_prefix = Some("Bearer ".to_owned());
+
+    let mut cap_b3d = cap_base("b3d.api", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_b3d.vault_item_id = Some("item-api".to_owned());
+    cap_b3d.service_prefix = Some("b3d".to_owned());
+    cap_b3d.port = Some(echo_port);
+    cap_b3d.signer = SignerKind::InjectHeader;
+    cap_b3d.slot_header = "x-api-key".to_owned();
+
+    let mut cap_short = cap_base("paperget.api", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_short.vault_item_id = Some("item-api".to_owned());
+    cap_short.service_prefix = Some("paperget".to_owned());
+    cap_short.port = Some(echo_port);
+    cap_short.signer = SignerKind::InjectHeader;
+    cap_short.header_prefix = Some("Bearer ".to_owned());
+    cap_short.default_ttl_secs = 1;
+
+    let mut cap_sparks_ok = cap_base("sparks.dsgb10", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_sparks_ok.service_prefix = Some("sparks-ok".to_owned());
+    cap_sparks_ok.host = Some("10.255.255.1".to_owned());
+    cap_sparks_ok.port = Some(9);
+    cap_sparks_ok.allow_private_ip = true;
+
+    let mut cap_sparks_strict = cap_base("sparks.strict", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_sparks_strict.service_prefix = Some("sparks-strict".to_owned());
+    cap_sparks_strict.host = Some("100.89.213.27".to_owned());
+    cap_sparks_strict.port = Some(9);
+
+    let mut cap_sparks_imds = cap_base("sparks.imds", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_sparks_imds.service_prefix = Some("sparks-imds".to_owned());
+    cap_sparks_imds.host = Some("169.254.169.254".to_owned());
+    cap_sparks_imds.port = Some(80);
+    cap_sparks_imds.allow_private_ip = true;
+
+    let mut cap_sparks_ali = cap_base("sparks.alibaba", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_sparks_ali.service_prefix = Some("sparks-ali".to_owned());
+    cap_sparks_ali.host = Some("100.100.100.200".to_owned());
+    cap_sparks_ali.port = Some(80);
+    cap_sparks_ali.allow_private_ip = true;
+
+    let cfg = DaemonConfig {
+        daemon: DaemonSection {
+            agent_socket: tmp.path().join("agent.sock"),
+            betake_socket: tmp.path().join("betake.sock"),
+            admin_socket: tmp.path().join("admin.sock"),
+            ssh_agent_socket: tmp.path().join("ssh-agent.sock"),
+            reverse_proxy_addr: "127.0.0.1:0".parse()?,
+            forward_proxy_addr: "127.0.0.1:0".parse()?,
+            vault_db_path: tmp.path().join("vault.sqlite"),
+            audit_log_path: tmp.path().join("audit.jsonl"),
+            audit_head_path: tmp.path().join("audit.head"),
+            keys_dir,
+            backup_dir: None,
+            user: "kgriset".to_owned(),
+            hostname: "macbook-pro".to_owned(),
+            machine_id: b64::encode(&[0x55u8; 32]),
+            t3_elevation_socket: None,
+            betake_cookie_socket: None,
+            allow_synced_passkeys: false,
+            allow_loopback_http: false,
+            allow_non_root_keys_dir: true,
+            allow_debugger_attach: true,
+            allow_loopback_proxy_targets: true,
+            strict_forward_proxy: true,
+            global_oauth_capture_guard: false,
+            allowlisted_tunnel_hosts: Vec::new(),
+            agent_allowed_uids: Vec::new(),
+            betake_allowed_uids: Vec::new(),
+            admin_allowed_uids: Vec::new(),
+            ssh_allowed_uids: Vec::new(),
+            agent_socket_group: None,
+            agent_socket_mode: Some(0o600),
+            ssh_socket_mode: Some(0o600),
+            age_se_identity_path: None,
+            sealed_master_key_path: None,
+        },
+        bitwarden: None,
+        capabilities: vec![
+            cap_hf,
+            cap_b3d,
+            cap_short,
+            cap_sparks_ok,
+            cap_sparks_strict,
+            cap_sparks_imds,
+            cap_sparks_ali,
+        ],
+    };
+
+    let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
+    let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
+    let rev_addr = daemon.reverse_proxy_addr();
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    daemon
+        .state()
+        .store_vault_item(&latch_bitwarden::VaultItem {
+            id: "item-api".to_owned(),
+            cipher_type: 1,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            organization_id: None,
+            folder_id: None,
+            collection_ids: vec!["col-agents".to_owned()],
+            browser_fillable: false,
+            name: "API Item".to_owned(),
+            notes: None,
+            login: Some(latch_bitwarden::DecryptedLogin {
+                username: Some("api".to_owned()),
+                password: Some(REAL_API_SECRET.to_owned()),
+                totp: None,
+                uris: Vec::new(),
+                passkeys: Vec::new(),
+            }),
+            fields: Vec::new(),
+        })?;
+
+    let agent_sock = daemon.agent_socket_path();
+    let (_, tok_hf) = mint_auto_lease_with_id(agent_sock, "thread-slot", "hf.api").await?;
+    let (_, tok_b3d) = mint_auto_lease_with_id(agent_sock, "thread-slot", "b3d.api").await?;
+    let (_, tok_short) = mint_auto_lease_with_id(agent_sock, "thread-slot", "paperget.api").await?;
+    let (revoked_id, tok_revoked) =
+        mint_auto_lease_with_id(agent_sock, "thread-slot", "hf.api").await?;
+    let revoke = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::RevokeLease {
+            lease_id: revoked_id,
+        },
+    )
+    .await?;
+    assert_eq!(revoke.code, DecisionCode::Ok);
+
+    let hf_url = format!("http://{rev_addr}/hf/v1/models");
+    let b3d_url = format!("http://{rev_addr}/b3d/v1/render");
+
+    let res = http
+        .get(&hf_url)
+        .header("Authorization", format!("Bearer {tok_hf}"))
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.text().await?;
+    let json: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(json["bearer_is_real"], true, "{body}");
+    assert!(!body.contains(&tok_hf), "{body}");
+    assert!(!body.contains(REAL_API_SECRET), "{body}");
+
+    let res = http
+        .post(&b3d_url)
+        .header("x-api-key", &tok_b3d)
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.text().await?;
+    let json: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(json["api_key_is_real"], true, "{body}");
+    assert!(!body.contains(&tok_b3d), "{body}");
+
+    let res = http
+        .get(&hf_url)
+        .header("x-latch-lease", &tok_hf)
+        .header("Authorization", "Bearer hf_agent_placeholder")
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value = res.json().await?;
+    assert_eq!(json["bearer_is_real"], true);
+
+    let hits_before_denials = echo_state.hits.load(Ordering::SeqCst);
+
+    let paperget_url = format!("http://{rev_addr}/paperget/search");
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let bogus_256 = URL_SAFE_NO_PAD.encode([0x5au8; 32]);
+    let denied: Vec<(&str, &str, String)> = vec![
+        (&hf_url, "Authorization", "Bearer not-a-lease".to_owned()),
+        (&hf_url, "Authorization", format!("Bearer {bogus_256}")),
+        (&hf_url, "Authorization", format!("Bearer {tok_b3d}")),
+        (&hf_url, "Authorization", format!("Bearer {tok_revoked}")),
+        (&hf_url, "Authorization", format!("Bearer{tok_hf}")),
+        (&hf_url, "Authorization", format!("Basic {tok_hf}")),
+        (&hf_url, "x-api-key", tok_hf.clone()),
+        (&b3d_url, "x-api-key", tok_hf.clone()),
+        (&b3d_url, "x-api-key", bogus_256.clone()),
+        (&b3d_url, "Authorization", format!("Bearer {tok_b3d}")),
+        (
+            &paperget_url,
+            "Authorization",
+            format!("Bearer {tok_short}"),
+        ),
+    ];
+    for (url, header, value) in &denied {
+        let res = http.get(*url).header(*header, value).send().await?;
+        let status = res.status();
+        let body = res.text().await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{url} {header}: {body}");
+        assert!(body.starts_with("latch: "), "{body}");
+    }
+
+    let res = http
+        .get(&hf_url)
+        .header("x-latch-lease", &tok_revoked)
+        .header("Authorization", format!("Bearer {tok_hf}"))
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let res = http
+        .get(&hf_url)
+        .header("Authorization", format!("Bearer {REAL_API_SECRET}"))
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(res.text().await?.contains("exfiltration blocked"));
+
+    let res = http
+        .get(&hf_url)
+        .header("Authorization", format!("Bearer {tok_hf}"))
+        .header("Origin", "https://evil.browser.example")
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = http
+        .get(&hf_url)
+        .header("Authorization", format!("Bearer {tok_hf}"))
+        .header("Host", "evil.attacker.com")
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = http
+        .post(&b3d_url)
+        .header("x-api-key", &tok_b3d)
+        .header("Host", "evil.attacker.com")
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    assert_eq!(
+        echo_state.hits.load(Ordering::SeqCst),
+        hits_before_denials,
+        "denied requests must never reach the upstream"
+    );
+
+    let (_, tok_ok) = mint_auto_lease_with_id(agent_sock, "thread-slot", "sparks.dsgb10").await?;
+    let (_, tok_strict) =
+        mint_auto_lease_with_id(agent_sock, "thread-slot", "sparks.strict").await?;
+    let (_, tok_imds) = mint_auto_lease_with_id(agent_sock, "thread-slot", "sparks.imds").await?;
+    let (_, tok_ali) = mint_auto_lease_with_id(agent_sock, "thread-slot", "sparks.alibaba").await?;
+
+    for (prefix, tok, reason) in [
+        (
+            "sparks-strict",
+            &tok_strict,
+            "private RFC1918/CGNAT address",
+        ),
+        ("sparks-imds", &tok_imds, "cloud metadata endpoint"),
+        ("sparks-ali", &tok_ali, "cloud metadata endpoint"),
+    ] {
+        let res = http
+            .get(format!("http://{rev_addr}/{prefix}/v1/health"))
+            .header("x-latch-lease", tok.as_str())
+            .send()
+            .await?;
+        let status = res.status();
+        let body = res.text().await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{prefix}: {body}");
+        assert!(body.contains("SSRF blocked"), "{prefix}: {body}");
+        assert!(body.contains(reason), "{prefix}: {body}");
+    }
+
+    let private_dial = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        http.get(format!("http://{rev_addr}/sparks-ok/v1/health"))
+            .header("x-latch-lease", &tok_ok)
+            .send(),
+    )
+    .await;
+    if let Ok(res) = private_dial {
+        let res = res?;
+        let status = res.status();
+        let body = res.text().await?;
+        assert!(!body.contains("SSRF blocked"), "{body}");
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    }
+
+    daemon.shutdown().await;
+    let _ = echo_stop.send(());
     Ok(())
 }

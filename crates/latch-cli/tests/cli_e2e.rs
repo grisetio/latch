@@ -42,6 +42,7 @@ async fn cli_catalog_run_masked_audit_exit_codes_and_mcp_elicitation() -> TestRe
         allow_credential_minting: false,
         oauth_capture: false,
         block_redirects: false,
+        allow_private_ip: false,
         signer: SignerKind::None,
         placeholder: None,
         header_prefix: None,

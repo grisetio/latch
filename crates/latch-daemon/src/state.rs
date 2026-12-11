@@ -932,6 +932,7 @@ impl DaemonState {
                         oauth_capture: cap.oauth_capture,
                         block_redirects: cap.block_redirects,
                         upstream_base_path: cap.upstream_base_path.clone(),
+                        allow_private_ip: cap.allow_private_ip,
                     },
                 );
             }
@@ -944,6 +945,7 @@ impl DaemonState {
                     injection,
                     oauth_capture: cap.oauth_capture,
                     block_redirects: cap.block_redirects,
+                    allow_private_ip: cap.allow_private_ip,
                 });
             }
         }
@@ -2296,7 +2298,7 @@ impl ProxyAuthorizer for DaemonState {
                 caller_uid: None,
                 session_id: None,
                 message: Some(
-                    "missing lease token (`x-latch-lease` or `Proxy-Authorization`)".to_owned(),
+                    "missing lease token (`x-latch-lease`, `Proxy-Authorization`, or the capability's credential header on the reverse proxy)".to_owned(),
                 ),
             };
         };

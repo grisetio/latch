@@ -174,6 +174,8 @@ pub struct ReverseRoute {
     pub block_redirects: bool,
     /// Optional path prefix prepended to upstream path.
     pub upstream_base_path: String,
+    /// When true, this route alone may dial RFC1918/CGNAT/ULA upstreams (e.g. tailnet hosts).
+    pub allow_private_ip: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +186,8 @@ pub struct ForwardRoute {
     pub injection: CredentialInjection,
     pub oauth_capture: bool,
     pub block_redirects: bool,
+    /// When true, this route alone may dial RFC1918/CGNAT/ULA upstreams (e.g. tailnet hosts).
+    pub allow_private_ip: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -465,6 +469,7 @@ async fn handle_reverse_request(
         route.oauth_capture,
         global_oauth_guard,
         route.block_redirects,
+        route.allow_private_ip,
         None,
         false,
     )
@@ -541,6 +546,7 @@ async fn handle_forward_request(
             route.oauth_capture,
             global_oauth_guard,
             route.block_redirects,
+            route.allow_private_ip,
             None,
             true,
         )
@@ -580,6 +586,7 @@ async fn handle_forward_request(
     strip_hop_by_hop_headers(&mut headers);
     forward_single_http_request(
         &state,
+        &state.ssrf_policy,
         &scheme,
         &host,
         port,
@@ -831,6 +838,7 @@ async fn handle_mitm_inner_request(
         route.oauth_capture,
         global_oauth_guard,
         route.block_redirects,
+        route.allow_private_ip,
         connect_lease_token,
         true,
     )
@@ -852,6 +860,7 @@ async fn execute_guarded_proxy(
     oauth_capture: bool,
     global_oauth_guard: bool,
     block_redirects: bool,
+    allow_private_ip: bool,
     connect_lease_token: Option<String>,
     allow_proxy_auth_header: bool,
 ) -> Response<ProxyBody> {
@@ -862,8 +871,15 @@ async fn execute_guarded_proxy(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_default();
-    let lease_token =
-        extract_lease_token(req.headers(), allow_proxy_auth_header).or(connect_lease_token);
+    let lease_token = extract_lease_token(req.headers(), allow_proxy_auth_header)
+        .or(connect_lease_token)
+        .or_else(|| {
+            if allow_proxy_auth_header {
+                None
+            } else {
+                extract_slot_header_lease_token(req.headers(), injection)
+            }
+        });
 
     let canonical_url =
         build_canonical_url(&policy.scheme, &policy.host, policy.port, path_and_query);
@@ -1274,8 +1290,10 @@ async fn execute_guarded_proxy(
         .authorizer
         .record_event(&auth_ctx, DecisionCode::Ok, auth_decision.lease_id);
 
+    let route_ssrf_policy = state.ssrf_policy.for_route(allow_private_ip);
     forward_single_http_request(
         &state,
+        &route_ssrf_policy,
         &dial_scheme,
         &dial_host,
         dial_port,
@@ -1297,6 +1315,7 @@ async fn execute_guarded_proxy(
 )]
 async fn forward_single_http_request(
     state: &Arc<ProxySharedState>,
+    ssrf_policy: &SsrfPolicy,
     scheme: &str,
     host: &str,
     port: u16,
@@ -1316,7 +1335,7 @@ async fn forward_single_http_request(
         headers.insert(CONTENT_LENGTH, hv);
     }
 
-    let tcp = match resolve_and_connect(host, port, &state.ssrf_policy).await {
+    let tcp = match resolve_and_connect(host, port, ssrf_policy).await {
         Ok(s) => s,
         Err(ProxyError::SsrfBlocked { ip, reason }) => {
             return error_response(
@@ -1770,6 +1789,40 @@ fn extract_lease_token(headers: &HeaderMap, allow_proxy_auth: bool) -> Option<St
     None
 }
 
+/// Reverse-proxy-only fallback for CLIs that can only send their usual credential header:
+/// reads the lease token from the `InjectHeader` slot (`<prefix><lease_token>`). The token is
+/// verified by the authorizer, and injection overwrites the same header with the real secret,
+/// so the lease token never reaches the upstream.
+fn extract_slot_header_lease_token(
+    headers: &HeaderMap,
+    injection: &CredentialInjection,
+) -> Option<String> {
+    let CredentialInjection::InjectHeader {
+        header_name,
+        prefix,
+        ..
+    } = injection
+    else {
+        return None;
+    };
+    let raw = headers.get(header_name.as_str())?.to_str().ok()?.trim();
+    let candidate = if prefix.trim().is_empty() {
+        raw
+    } else {
+        let head = raw.get(..prefix.len())?;
+        if !head.eq_ignore_ascii_case(prefix) {
+            return None;
+        }
+        raw.get(prefix.len()..)?
+    };
+    let tok = candidate.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_owned())
+    }
+}
+
 fn json_value_contains_substring(val: &serde_json::Value, needle: &str) -> bool {
     match val {
         serde_json::Value::String(s) => s.contains(needle),
@@ -1962,5 +2015,551 @@ mod tests {
         );
         assert!(form_exfil.is_err());
         Ok(())
+    }
+
+    const REAL_UPSTREAM_SECRET: &str = "hf_real_upstream_secret_0123456789";
+    const LEASE_HF: &str = "lease-token-for-hf-bearer-route";
+    const LEASE_KEY: &str = "lease-token-for-x-api-key-route";
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct TokenAuthorizer {
+        grants: Vec<(&'static str, &'static str)>,
+        seen: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl TokenAuthorizer {
+        fn new(grants: Vec<(&'static str, &'static str)>) -> Arc<Self> {
+            Arc::new(Self {
+                grants,
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn seen(&self) -> Vec<(String, Option<String>)> {
+            self.seen.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+    }
+
+    impl ProxyAuthorizer for TokenAuthorizer {
+        fn authorize(&self, ctx: &AuthContext) -> AuthDecision {
+            if let Ok(mut g) = self.seen.lock() {
+                g.push((ctx.cap_id.as_str().to_owned(), ctx.lease_token.clone()));
+            }
+            let allowed = ctx.lease_token.as_deref().is_some_and(|tok| {
+                self.grants
+                    .iter()
+                    .any(|(cap, t)| *cap == ctx.cap_id.as_str() && *t == tok)
+            });
+            AuthDecision {
+                allowed,
+                decision: if allowed {
+                    DecisionCode::Ok
+                } else {
+                    DecisionCode::LeaseRevoked
+                },
+                lease_id: None,
+                caller_uid: None,
+                session_id: None,
+                message: None,
+            }
+        }
+
+        fn record_event(
+            &self,
+            _ctx: &AuthContext,
+            _decision: DecisionCode,
+            _lease_id: Option<String>,
+        ) {
+        }
+    }
+
+    fn http_rule(host: &str, port: u16, slot_header: &str) -> HttpPolicyRule {
+        HttpPolicyRule {
+            scheme: "http".to_owned(),
+            host: host.to_owned(),
+            port,
+            methods: vec!["GET".to_owned(), "POST".to_owned()],
+            path_glob: "/**".to_owned(),
+            slot: InjectionSlot::Header(slot_header.to_owned()),
+            allow_credential_minting: false,
+        }
+    }
+
+    fn reverse_route(
+        prefix: &str,
+        cap: &str,
+        policy: HttpPolicyRule,
+        injection: CredentialInjection,
+        allow_private_ip: bool,
+    ) -> Result<ReverseRoute, Box<dyn std::error::Error>> {
+        Ok(ReverseRoute {
+            service_prefix: prefix.to_owned(),
+            cap_id: CapId::new(cap)?,
+            verb: CapVerb::HttpProxy,
+            policy,
+            injection,
+            oauth_capture: false,
+            block_redirects: false,
+            upstream_base_path: String::new(),
+            allow_private_ip,
+        })
+    }
+
+    fn inject_header(header_name: &str, prefix: &str) -> CredentialInjection {
+        CredentialInjection::InjectHeader {
+            secret_id: format!("test:{header_name}"),
+            header_name: header_name.to_owned(),
+            prefix: prefix.to_owned(),
+            secret: SecretString::from(REAL_UPSTREAM_SECRET.to_owned()),
+        }
+    }
+
+    fn shared_state(
+        routing: ProxyRoutingTable,
+        ssrf_policy: SsrfPolicy,
+        authorizer: Arc<dyn ProxyAuthorizer>,
+    ) -> Result<Arc<ProxySharedState>, Box<dyn std::error::Error>> {
+        let mut registry = SecretRegistry::new();
+        registry.register(
+            "test:secret",
+            &SecretString::from(REAL_UPSTREAM_SECRET.to_owned()),
+        );
+        Ok(Arc::new(ProxySharedState {
+            routing: Arc::new(RwLock::new(routing)),
+            secret_registry: Arc::new(RwLock::new(registry)),
+            oauth_tokens: Arc::new(RwLock::new(HashMap::new())),
+            ssrf_policy,
+            upstream_tls: crate::ca::build_upstream_tls_config(&[])?,
+            session_ca: Arc::new(SessionCa::generate()?),
+            authorizer,
+            oauth_capture_cb: None,
+        }))
+    }
+
+    async fn send(
+        proxy: SocketAddr,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, String), Box<dyn std::error::Error>> {
+        let tcp = tokio::net::TcpStream::connect(proxy).await?;
+        let (mut sender, conn) = client_http1::handshake(TokioIo::new(tcp)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let resp = sender
+            .send_request(builder.body(Full::new(Bytes::new()))?)
+            .await?;
+        let status = resp.status().as_u16();
+        let body = resp.into_body().collect().await?.to_bytes();
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    async fn assert_passes_ssrf(
+        proxy: SocketAddr,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> TestResult {
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            send(proxy, method, uri, headers),
+        )
+        .await;
+        if let Ok(res) = outcome {
+            let (status, body) = res?;
+            assert!(
+                !body.contains("SSRF blocked"),
+                "expected {uri} to pass the SSRF guard, got {status}: {body}"
+            );
+            assert_eq!(status, 502, "unexpected response for {uri}: {body}");
+        }
+        Ok(())
+    }
+
+    async fn spawn_echo_upstream() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+        async fn echo(headers: axum::http::HeaderMap) -> axum::Json<serde_json::Value> {
+            let get = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let all: Vec<String> = headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", String::from_utf8_lossy(v.as_bytes())))
+                .collect();
+            axum::Json(serde_json::json!({
+                "bearer_is_real": get("authorization") == format!("Bearer {REAL_UPSTREAM_SECRET}"),
+                "api_key_is_real": get("x-api-key") == REAL_UPSTREAM_SECRET,
+                "has_latch_lease": headers.contains_key("x-latch-lease"),
+                "all_headers": all,
+            }))
+        }
+        let app = axum::Router::new().route("/echo", axum::routing::any(echo));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn private_ip_opt_in_is_scoped_to_its_configured_route() -> TestResult {
+        let mut routing = ProxyRoutingTable::default();
+        let routes = [
+            ("tail-ok", "10.255.255.1", true),
+            ("tail-strict", "100.89.213.27", false),
+            ("tail-imds", "169.254.169.254", true),
+            ("tail-alibaba", "100.100.100.200", true),
+            ("tail-loop", "127.0.0.1", true),
+            ("tail-linklocal", "169.254.10.10", true),
+            ("tail-zero", "0.0.0.1", true),
+        ];
+        for (prefix, host, allow) in routes {
+            routing.reverse_routes.insert(
+                prefix.to_owned(),
+                reverse_route(
+                    prefix,
+                    &format!("sparks.{prefix}"),
+                    http_rule(host, 9, "Authorization"),
+                    CredentialInjection::None,
+                    allow,
+                )?,
+            );
+        }
+        routing.forward_routes.push(ForwardRoute {
+            cap_id: CapId::new("sparks.forward")?,
+            verb: CapVerb::HttpProxy,
+            policy: http_rule("10.255.255.1", 9, "Authorization"),
+            injection: CredentialInjection::None,
+            oauth_capture: false,
+            block_redirects: false,
+            allow_private_ip: true,
+        });
+        let state = shared_state(routing, SsrfPolicy::default(), Arc::new(AllowAllAuthorizer))?;
+        assert!(!state.ssrf_policy.allow_private_ips);
+        let rev = ReverseProxyServer::bind("127.0.0.1:0".parse()?, Arc::clone(&state)).await?;
+        let fwd = ForwardProxyServer::bind("127.0.0.1:0".parse()?, state).await?;
+        let host = [("Host", "127.0.0.1")];
+
+        assert_passes_ssrf(rev.local_addr, "GET", "/tail-ok/echo", &host).await?;
+
+        for (prefix, reason) in [
+            ("tail-strict", "private RFC1918/CGNAT address"),
+            ("tail-imds", "cloud metadata endpoint"),
+            ("tail-alibaba", "cloud metadata endpoint"),
+            ("tail-loop", "loopback address"),
+            ("tail-linklocal", "link-local address"),
+            ("tail-zero", "0.0.0.0/8"),
+        ] {
+            let (status, body) =
+                send(rev.local_addr, "GET", &format!("/{prefix}/echo"), &host).await?;
+            assert_eq!(status, 403, "{prefix}: {body}");
+            assert!(body.contains("SSRF blocked"), "{prefix}: {body}");
+            assert!(body.contains(reason), "{prefix}: {body}");
+        }
+
+        assert_passes_ssrf(
+            fwd.local_addr,
+            "GET",
+            "http://10.255.255.1:9/echo",
+            &[("Host", "10.255.255.1:9")],
+        )
+        .await?;
+        let (status, body) = send(
+            fwd.local_addr,
+            "GET",
+            "http://10.255.255.2:9/echo",
+            &[("Host", "10.255.255.2:9")],
+        )
+        .await?;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("private RFC1918/CGNAT address"), "{body}");
+        let (status, body) = send(
+            fwd.local_addr,
+            "CONNECT",
+            "100.89.213.27:443",
+            &[("Host", "100.89.213.27:443")],
+        )
+        .await?;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("private RFC1918/CGNAT address"), "{body}");
+
+        rev.shutdown().await;
+        fwd.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_reads_lease_from_inject_header_slot_and_overwrites_it() -> TestResult {
+        let upstream = spawn_echo_upstream().await?;
+        let mut routing = ProxyRoutingTable::default();
+        routing.reverse_routes.insert(
+            "hf".to_owned(),
+            reverse_route(
+                "hf",
+                "hf.api",
+                http_rule("127.0.0.1", upstream.port(), "Authorization"),
+                inject_header("Authorization", "Bearer "),
+                false,
+            )?,
+        );
+        routing.reverse_routes.insert(
+            "key".to_owned(),
+            reverse_route(
+                "key",
+                "key.api",
+                http_rule("127.0.0.1", upstream.port(), "x-api-key"),
+                inject_header("x-api-key", ""),
+                false,
+            )?,
+        );
+        let authorizer = TokenAuthorizer::new(vec![("hf.api", LEASE_HF), ("key.api", LEASE_KEY)]);
+        let state = shared_state(
+            routing,
+            SsrfPolicy {
+                allow_loopback: true,
+                allow_private_ips: false,
+                allowed_ips: Vec::new(),
+            },
+            Arc::clone(&authorizer) as Arc<dyn ProxyAuthorizer>,
+        )?;
+        let rev = ReverseProxyServer::bind("127.0.0.1:0".parse()?, state).await?;
+        let addr = rev.local_addr;
+        let bearer_hf = format!("Bearer {LEASE_HF}");
+
+        let (status, body) = send(
+            addr,
+            "GET",
+            "/hf/echo",
+            &[("Host", "127.0.0.1"), ("Authorization", &bearer_hf)],
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(json["bearer_is_real"], true, "{body}");
+        assert_eq!(json["has_latch_lease"], false, "{body}");
+        assert!(!body.contains(LEASE_HF), "{body}");
+
+        let (status, body) = send(
+            addr,
+            "GET",
+            "/hf/echo",
+            &[
+                ("Host", "localhost"),
+                ("Authorization", &format!("bearer   {LEASE_HF}  ")),
+            ],
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+
+        let (status, body) = send(
+            addr,
+            "GET",
+            "/key/echo",
+            &[("Host", "127.0.0.1"), ("x-api-key", LEASE_KEY)],
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(json["api_key_is_real"], true, "{body}");
+        assert!(!body.contains(LEASE_KEY), "{body}");
+
+        let (status, body) = send(
+            addr,
+            "GET",
+            "/hf/echo",
+            &[
+                ("Host", "127.0.0.1"),
+                ("x-latch-lease", LEASE_HF),
+                ("Authorization", "Bearer some-unrelated-junk"),
+            ],
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(json["bearer_is_real"], true, "{body}");
+        assert_eq!(json["has_latch_lease"], false, "{body}");
+
+        let denied: [(&str, Vec<(&str, String)>); 8] = [
+            (
+                "/hf/echo",
+                vec![("Authorization", "Bearer bogus-token".to_owned())],
+            ),
+            (
+                "/hf/echo",
+                vec![("Authorization", format!("Bearer {LEASE_KEY}"))],
+            ),
+            ("/key/echo", vec![("x-api-key", LEASE_HF.to_owned())]),
+            (
+                "/hf/echo",
+                vec![("Authorization", format!("Bearer{LEASE_HF}"))],
+            ),
+            (
+                "/hf/echo",
+                vec![("Authorization", format!("Token {LEASE_HF}"))],
+            ),
+            ("/hf/echo", vec![("Authorization", "Bearer ".to_owned())]),
+            (
+                "/hf/echo",
+                vec![
+                    ("x-latch-lease", "stale-lease".to_owned()),
+                    ("Authorization", bearer_hf.clone()),
+                ],
+            ),
+            ("/hf/echo", vec![("x-api-key", LEASE_HF.to_owned())]),
+        ];
+        for (path, extra) in &denied {
+            let mut headers: Vec<(&str, &str)> = vec![("Host", "127.0.0.1")];
+            headers.extend(extra.iter().map(|(k, v)| (*k, v.as_str())));
+            let (status, body) = send(addr, "GET", path, &headers).await?;
+            assert_eq!(status, 403, "{path} {extra:?}: {body}");
+        }
+
+        let seen = authorizer.seen();
+        assert!(seen.contains(&("hf.api".to_owned(), Some("stale-lease".to_owned()))));
+        assert!(seen.contains(&("hf.api".to_owned(), None)));
+
+        let leaked = format!("Bearer {REAL_UPSTREAM_SECRET}");
+        let before = authorizer.seen().len();
+        let (status, body) = send(
+            addr,
+            "GET",
+            "/hf/echo",
+            &[("Host", "127.0.0.1"), ("Authorization", &leaked)],
+        )
+        .await?;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains("exfiltration blocked"), "{body}");
+        assert_eq!(authorizer.seen().len(), before);
+
+        for headers in [
+            vec![
+                ("Host", "127.0.0.1"),
+                ("Origin", "https://evil.example"),
+                ("Authorization", bearer_hf.as_str()),
+            ],
+            vec![
+                ("Host", "evil.attacker.example"),
+                ("Authorization", bearer_hf.as_str()),
+            ],
+        ] {
+            let (status, body) = send(addr, "GET", "/hf/echo", &headers).await?;
+            assert_eq!(status, 403, "{body}");
+        }
+        assert_eq!(authorizer.seen().len(), before);
+
+        rev.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forward_proxy_never_reads_lease_from_slot_header() -> TestResult {
+        let upstream = spawn_echo_upstream().await?;
+        let mut routing = ProxyRoutingTable::default();
+        routing.forward_routes.push(ForwardRoute {
+            cap_id: CapId::new("hf.api")?,
+            verb: CapVerb::HttpProxy,
+            policy: http_rule("127.0.0.1", upstream.port(), "Authorization"),
+            injection: inject_header("Authorization", "Bearer "),
+            oauth_capture: false,
+            block_redirects: false,
+            allow_private_ip: false,
+        });
+        routing.strict_mode = true;
+        let authorizer = TokenAuthorizer::new(vec![("hf.api", LEASE_HF)]);
+        let state = shared_state(
+            routing,
+            SsrfPolicy {
+                allow_loopback: true,
+                allow_private_ips: false,
+                allowed_ips: Vec::new(),
+            },
+            Arc::clone(&authorizer) as Arc<dyn ProxyAuthorizer>,
+        )?;
+        let fwd = ForwardProxyServer::bind("127.0.0.1:0".parse()?, state).await?;
+        let uri = format!("http://127.0.0.1:{}/echo", upstream.port());
+        let host = format!("127.0.0.1:{}", upstream.port());
+        let bearer_hf = format!("Bearer {LEASE_HF}");
+
+        let (status, body) = send(
+            fwd.local_addr,
+            "GET",
+            &uri,
+            &[
+                ("Host", host.as_str()),
+                ("Authorization", bearer_hf.as_str()),
+            ],
+        )
+        .await?;
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(authorizer.seen(), vec![("hf.api".to_owned(), None)]);
+
+        let (status, body) = send(
+            fwd.local_addr,
+            "GET",
+            &uri,
+            &[
+                ("Host", host.as_str()),
+                ("Proxy-Authorization", bearer_hf.as_str()),
+                ("Authorization", "Bearer agent-placeholder"),
+            ],
+        )
+        .await?;
+        assert_eq!(status, 200, "{body}");
+        let json: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(json["bearer_is_real"], true, "{body}");
+
+        fwd.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn slot_header_lease_extraction_requires_inject_header_and_exact_prefix() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer  tok-123 "));
+        headers.insert("x-api-key", HeaderValue::from_static("  key-tok "));
+        let bearer = inject_header("Authorization", "Bearer ");
+        let api_key = inject_header("x-api-key", "");
+        assert_eq!(
+            extract_slot_header_lease_token(&headers, &bearer).as_deref(),
+            Some("tok-123")
+        );
+        assert_eq!(
+            extract_slot_header_lease_token(&headers, &api_key).as_deref(),
+            Some("key-tok")
+        );
+        assert_eq!(
+            extract_slot_header_lease_token(&headers, &CredentialInjection::None),
+            None
+        );
+        let swap = CredentialInjection::PlaceholderSwap {
+            secret_id: "swap".to_owned(),
+            placeholder: "ph".to_owned(),
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            secret: SecretString::from("s".to_owned()),
+        };
+        assert_eq!(extract_slot_header_lease_token(&headers, &swap), None);
+
+        for raw in ["Bearertok-123", "Basic tok-123", "Bearer", "Bearer    "] {
+            let mut h = HeaderMap::new();
+            h.insert(AUTHORIZATION, HeaderValue::from_static(raw));
+            assert_eq!(extract_slot_header_lease_token(&h, &bearer), None, "{raw}");
+        }
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("   "));
+        assert_eq!(extract_slot_header_lease_token(&h, &api_key), None);
+        assert_eq!(
+            extract_slot_header_lease_token(&HeaderMap::new(), &api_key),
+            None
+        );
     }
 }

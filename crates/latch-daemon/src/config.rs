@@ -215,6 +215,10 @@ pub struct CapabilityConfig {
     pub oauth_capture: bool,
     #[serde(default)]
     pub block_redirects: bool,
+    /// Lets this capability's proxy routes dial RFC1918/CGNAT/ULA upstreams (tailnet or LAN
+    /// services) without relaxing the global SSRF policy for any other route or tunnel.
+    #[serde(default)]
+    pub allow_private_ip: bool,
     #[serde(default)]
     pub signer: SignerKind,
     #[serde(default)]
