@@ -1337,6 +1337,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
             base_url: bw.base_url.clone(),
             device_identifier: "latch-e2e-dev".to_owned(),
             allowed_collection_ids: vec!["col-agents".to_owned()],
+            include_personal_logins: false,
             email: Some("kgriset@example.com".to_owned()),
             api_client_id: None,
             test_kdf_policy: true,

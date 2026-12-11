@@ -1,6 +1,7 @@
 //! Declarative `latch.toml` configuration model and live-reload loader.
 
 use crate::DaemonError;
+use latch_bitwarden::SyncOptions;
 use latch_crypto::kdf::KdfPolicy;
 use latch_policy::{CatalogRule, HttpPolicyRule, InjectionSlot};
 use latch_protocol::{ApprovalTier, CapId, CapVerb, PendingState};
@@ -491,6 +492,11 @@ pub struct BitwardenConfig {
     pub base_url: String,
     pub device_identifier: String,
     pub allowed_collection_ids: Vec<String>,
+    /// Also sync personal (no organization) Login items, decrypted with the user key.
+    /// Personal notes, cards, identities, and SSH keys stay out of scope unless they sit
+    /// in an allowed collection.
+    #[serde(default)]
+    pub include_personal_logins: bool,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -509,8 +515,11 @@ impl BitwardenConfig {
         }
     }
 
-    pub fn collection_set(&self) -> HashSet<String> {
-        self.allowed_collection_ids.iter().cloned().collect()
+    pub fn sync_options(&self) -> SyncOptions {
+        SyncOptions {
+            allowed_collection_ids: self.allowed_collection_ids.iter().cloned().collect(),
+            include_personal_logins: self.include_personal_logins,
+        }
     }
 }
 
@@ -991,6 +1000,37 @@ host = "sparks.example"
         );
         std::fs::write(&path, bad_recipient)?;
         assert!(DaemonConfig::load_from_path(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bitwarden_include_personal_logins_defaults_off_and_allows_empty_collections() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("latch.toml");
+        let base = format!(
+            "{DAEMON_TOML}\n[bitwarden]\nbase_url = \"https://vault.example\"\ndevice_identifier = \"dev\"\n"
+        );
+
+        std::fs::write(
+            &path,
+            format!("{base}allowed_collection_ids = [\"col-agents\"]\n"),
+        )?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        let opts = cfg.bitwarden.as_ref().ok_or("no bitwarden")?.sync_options();
+        assert!(!opts.include_personal_logins);
+        assert_eq!(
+            opts.allowed_collection_ids,
+            HashSet::from(["col-agents".to_owned()])
+        );
+
+        std::fs::write(
+            &path,
+            format!("{base}allowed_collection_ids = []\ninclude_personal_logins = true\n"),
+        )?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        let opts = cfg.bitwarden.as_ref().ok_or("no bitwarden")?.sync_options();
+        assert!(opts.include_personal_logins);
+        assert!(opts.allowed_collection_ids.is_empty());
         Ok(())
     }
 }

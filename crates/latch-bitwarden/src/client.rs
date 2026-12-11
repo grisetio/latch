@@ -27,6 +27,7 @@ use std::time::Duration;
 use zeroize::Zeroize as _;
 
 const BROWSER_FILLABLE_FIELD: &str = "latch.browser_fillable";
+const CIPHER_TYPE_LOGIN: u8 = 1;
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -74,6 +75,22 @@ pub struct SyncOptions {
     /// Strict collection ID allowlist. Only ciphers belonging to at least one
     /// listed collection are decrypted and persisted into the local `VaultStore`.
     pub allowed_collection_ids: HashSet<String>,
+    /// Also include personal (no organization) Login items (`cipher_type == 1`), decrypted
+    /// with the user key. Other personal item types stay out of scope unless allowlisted.
+    pub include_personal_logins: bool,
+}
+
+impl SyncOptions {
+    fn in_scope(&self, cipher: &SyncCipher) -> bool {
+        let in_allowed_collection = cipher
+            .collection_ids
+            .iter()
+            .any(|cid| self.allowed_collection_ids.contains(cid));
+        let personal_login = self.include_personal_logins
+            && cipher.organization_id.is_none()
+            && cipher.cipher_type == CIPHER_TYPE_LOGIN;
+        in_allowed_collection || personal_login
+    }
 }
 
 pub struct BitwardenClient {
@@ -359,11 +376,7 @@ impl BitwardenClient {
                 items_skipped_deleted += 1;
                 continue;
             }
-            let in_scope = cipher
-                .collection_ids
-                .iter()
-                .any(|cid| options.allowed_collection_ids.contains(cid));
-            if !in_scope {
+            if !options.in_scope(cipher) {
                 items_skipped_out_of_scope += 1;
                 continue;
             }
@@ -745,7 +758,7 @@ pub fn is_browser_fillable(cipher_type: u8, fields: &[DecryptedField]) -> bool {
             return false;
         }
     }
-    cipher_type == 1
+    cipher_type == CIPHER_TYPE_LOGIN
 }
 
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
@@ -761,4 +774,63 @@ async fn parse_json_response<T: serde::de::DeserializeOwned>(
     }
     let bytes = resp.bytes().await?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cipher(org: Option<&str>, cipher_type: u8, collections: &[&str]) -> SyncCipher {
+        SyncCipher {
+            id: format!("c-{cipher_type}"),
+            cipher_type,
+            revision_date: String::new(),
+            deleted_date: None,
+            organization_id: org.map(str::to_owned),
+            folder_id: None,
+            collection_ids: collections.iter().map(|c| (*c).to_owned()).collect(),
+            key: None,
+            data: None,
+            name: None,
+            notes: None,
+            login: None,
+            fields: Vec::new(),
+        }
+    }
+
+    fn options(include_personal_logins: bool) -> SyncOptions {
+        SyncOptions {
+            allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+            include_personal_logins,
+        }
+    }
+
+    #[test]
+    fn personal_logins_are_out_of_scope_by_default() {
+        let opts = options(false);
+        for t in 1..=5 {
+            assert!(!opts.in_scope(&cipher(None, t, &[])), "type {t}");
+        }
+        assert!(opts.in_scope(&cipher(Some("org"), 1, &["col-agents"])));
+        assert!(!opts.in_scope(&cipher(Some("org"), 1, &["col-human"])));
+    }
+
+    #[test]
+    fn include_personal_logins_admits_only_personal_login_type() {
+        let opts = options(true);
+        assert!(opts.in_scope(&cipher(None, 1, &[])));
+        for t in 2..=5 {
+            assert!(!opts.in_scope(&cipher(None, t, &[])), "type {t}");
+        }
+        assert!(!opts.in_scope(&cipher(Some("org"), 1, &[])));
+        assert!(!opts.in_scope(&cipher(Some("org"), 1, &["col-human"])));
+        assert!(opts.in_scope(&cipher(Some("org"), 2, &["col-agents"])));
+
+        let personal_only = SyncOptions {
+            allowed_collection_ids: HashSet::new(),
+            include_personal_logins: true,
+        };
+        assert!(personal_only.in_scope(&cipher(None, 1, &[])));
+        assert!(!personal_only.in_scope(&cipher(None, 2, &[])));
+    }
 }

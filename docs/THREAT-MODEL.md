@@ -37,7 +37,7 @@ This document defines the security boundaries, trust assumptions, and mitigation
   - Unauthenticated cipher types (Type 0) are unconditionally rejected.
   - Constant-time MAC verification (`subtle::ConstantTimeEq`) always runs before AES-CBC decryption for Type 2; AEAD tag verification gates all XAES-256-GCM / Type 7 COSE Encrypt0 decryptions.
   - Live KDF minimums are pinned (`PBKDF2 >= 600,000` iterations; `Argon2id >= 32 MiB`, `>= 3` iterations).
-  - Sync strictly scopes agent-visible vault items to explicitly configured Bitwarden collection IDs.
+  - Sync strictly scopes agent-visible vault items to explicitly configured Bitwarden collection IDs. The opt-in `[bitwarden].include_personal_logins = true` also admits personal (no organization) Login items; personal Secure Notes, Cards, Identities, and SSH Keys stay out of scope.
 
 ### Local Disk Inspection, Clock Manipulation, and Log Tampering
 - **Goal**: Read plaintext secrets from SQLite or memory dumps, roll back the system clock to extend expired leases, or erase audit entries.

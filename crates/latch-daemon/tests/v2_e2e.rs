@@ -645,6 +645,7 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
             base_url: format!("http://{addr}"),
             device_identifier: "latch-auto-sync-dev".to_owned(),
             allowed_collection_ids: vec!["col-agents".to_owned()],
+            include_personal_logins: false,
             email: Some(email.to_owned()),
             api_client_id: Some("user.auto-id".to_owned()),
             test_kdf_policy: true,
@@ -1775,6 +1776,7 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
             base_url: format!("http://{addr_a}"),
             device_identifier: "dev-mig".to_owned(),
             allowed_collection_ids: vec!["col-a".to_owned()],
+            include_personal_logins: false,
             email: Some(email.to_owned()),
             api_client_id: Some("user.v1".to_owned()),
             test_kdf_policy: true,
@@ -1886,6 +1888,7 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
             base_url: format!("http://{addr_a}"),
             device_identifier: "dev-slow".to_owned(),
             allowed_collection_ids: vec!["col-b".to_owned()],
+            include_personal_logins: false,
             email: Some(email.to_owned()),
             api_client_id: Some("user.v1".to_owned()),
             test_kdf_policy: true,
@@ -2217,5 +2220,449 @@ async fn s17_s18_secret_set_by_id_keeps_name_and_corrupt_v1_does_not_block_unloc
     }
 
     daemon.shutdown().await;
+    Ok(())
+}
+
+async fn listed_item_ids(
+    sock: &Path,
+    origin: &str,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let list: ListForOriginResponse = rpc_betake(
+        sock,
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: format!("list-{origin}"),
+            origin: origin.to_owned(),
+            frame_origin: origin.to_owned(),
+            session_id: "sess-personal".to_owned(),
+        }),
+    )
+    .await?;
+    assert!(list.ok, "{origin}");
+    Ok(list
+        .items
+        .into_iter()
+        .map(|i| (i.item_id, i.origin))
+        .collect())
+}
+
+fn personal_sync_cipher(
+    user_key: &SymmetricKey,
+    id: &str,
+    cipher_type: u8,
+    uri: Option<(&str, Option<u8>)>,
+    fillable_field: Option<&str>,
+) -> Result<SyncCipher, Box<dyn std::error::Error>> {
+    let login = match (cipher_type, uri) {
+        (1, Some((uri, match_type))) => Some(CipherLogin {
+            username: Some(user_key.encrypt(format!("{id}-user").as_bytes())?),
+            password: Some(user_key.encrypt(format!("{id}-pw").as_bytes())?),
+            totp: None,
+            uris: vec![CipherLoginUri {
+                uri: Some(user_key.encrypt(uri.as_bytes())?),
+                r#match: match_type,
+            }],
+            fido2_credentials: Vec::new(),
+        }),
+        _ => None,
+    };
+    let fields = match fillable_field {
+        Some(value) => vec![latch_bitwarden::CipherField {
+            name: Some(user_key.encrypt(b"latch.browser_fillable")?),
+            value: Some(user_key.encrypt(value.as_bytes())?),
+            field_type: 0,
+        }],
+        None => Vec::new(),
+    };
+    Ok(SyncCipher {
+        id: id.to_owned(),
+        cipher_type,
+        revision_date: "2026-12-11T09:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        key: None,
+        data: None,
+        name: Some(user_key.encrypt(id.as_bytes())?),
+        notes: None,
+        login,
+        fields,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bitwarden_personal_logins_opt_in_sync_auto_sync_and_origin_matching() -> TestResult {
+    struct PersonalBwState {
+        api_client_id: String,
+        api_client_secret: String,
+        sync_response: SyncResponse,
+        password_grants: usize,
+    }
+
+    let email = "personal@example.com";
+    let master_pw = "personal-logins-master-pw";
+    let test_kdf = KdfPolicy::custom_for_tests(1_000, 1024, 1);
+    let master_key = derive_master_key_with_policy(
+        master_pw.as_bytes(),
+        email,
+        KdfSpec::Argon2id {
+            iterations: 2,
+            memory_kib: 4 * 1024,
+            parallelism: 1,
+        },
+        test_kdf,
+    )?;
+    let stretched = stretch_master_key(&master_key)?;
+    let user_key = SymmetricKey::generate_v1()?;
+    let protected_user_key = encrypt_type2(
+        stretched.enc_key(),
+        stretched.mac_key(),
+        user_key.to_secret_bytes().as_slice(),
+    )?;
+    let mut rng = OsRng;
+    let user_rsa = RsaPrivateKey::new(&mut rng, 2048)?;
+    let protected_priv = user_key.encrypt(user_rsa.to_pkcs8_der()?.as_bytes())?;
+    let org_key = SymmetricKey::generate_v1()?;
+    let wrapped_org_key = wrap_rsa_key(
+        &RsaPublicKey::from(&user_rsa),
+        RsaCipherType::OaepSha256,
+        org_key.to_secret_bytes().as_slice(),
+    )?;
+
+    let org_login = SyncCipher {
+        id: "org-agents".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-11T08:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: Some("org-1".to_owned()),
+        folder_id: None,
+        collection_ids: vec!["col-agents".to_owned()],
+        key: None,
+        data: None,
+        name: Some(org_key.encrypt(b"Agents")?),
+        notes: None,
+        login: Some(CipherLogin {
+            username: Some(org_key.encrypt(b"agent")?),
+            password: Some(org_key.encrypt(b"agent-pw")?),
+            totp: None,
+            uris: vec![CipherLoginUri {
+                uri: Some(org_key.encrypt(b"https://agents.acme-corp.com")?),
+                r#match: Some(0),
+            }],
+            fido2_credentials: Vec::new(),
+        }),
+        fields: Vec::new(),
+    };
+    let ciphers = vec![
+        org_login,
+        personal_sync_cipher(
+            &user_key,
+            "personal-doctolib",
+            1,
+            Some(("https://www.doctolib.fr", None)),
+            None,
+        )?,
+        personal_sync_cipher(
+            &user_key,
+            "personal-ameli-host",
+            1,
+            Some(("https://login.ameli.fr", Some(1))),
+            None,
+        )?,
+        personal_sync_cipher(
+            &user_key,
+            "personal-optout",
+            1,
+            Some(("https://optout.example.com", Some(0))),
+            Some("false"),
+        )?,
+        personal_sync_cipher(
+            &user_key,
+            "personal-never",
+            1,
+            Some(("https://never.example.com", Some(5))),
+            None,
+        )?,
+        personal_sync_cipher(&user_key, "personal-note", 2, None, Some("true"))?,
+        personal_sync_cipher(&user_key, "personal-card", 3, None, None)?,
+    ];
+    let bw_state = Arc::new(Mutex::new(PersonalBwState {
+        api_client_id: "user.personal".to_owned(),
+        api_client_secret: "personal-api-secret".to_owned(),
+        sync_response: SyncResponse {
+            profile: SyncProfile {
+                id: "u-personal".to_owned(),
+                email: email.to_owned(),
+                key: protected_user_key,
+                private_key: Some(protected_priv),
+                organizations: vec![SyncOrganization {
+                    id: "org-1".to_owned(),
+                    name: "Org".to_owned(),
+                    key: wrapped_org_key,
+                }],
+            },
+            folders: Vec::new(),
+            collections: vec![SyncCollection {
+                id: "col-agents".to_owned(),
+                organization_id: "org-1".to_owned(),
+                name: org_key.encrypt(b"Agents")?,
+            }],
+            ciphers,
+        },
+        password_grants: 0,
+    }));
+
+    let app = Router::new()
+        .route(
+            "/identity/accounts/prelogin",
+            post(|Json(_req): Json<PreloginRequest>| async {
+                Json(PreloginResponse {
+                    kdf: 1,
+                    kdf_iterations: 2,
+                    kdf_memory: Some(4),
+                    kdf_parallelism: Some(1),
+                })
+            }),
+        )
+        .route(
+            "/identity/connect/token",
+            post(
+                |State(st): State<Arc<Mutex<PersonalBwState>>>,
+                 Form(form): Form<HashMap<String, String>>| async move {
+                    let mut g = st.lock().await;
+                    match form.get("grant_type").map(String::as_str) {
+                        Some("client_credentials") => {
+                            if form.get("client_id").map(String::as_str)
+                                != Some(g.api_client_id.as_str())
+                                || form.get("client_secret").map(String::as_str)
+                                    != Some(g.api_client_secret.as_str())
+                            {
+                                return Err(StatusCode::UNAUTHORIZED);
+                            }
+                        }
+                        Some("password") => g.password_grants += 1,
+                        _ => return Err(StatusCode::BAD_REQUEST),
+                    }
+                    Ok(Json(TokenResponse {
+                        access_token: "personal-bearer".to_owned(),
+                        expires_in: 3600,
+                        token_type: "Bearer".to_owned(),
+                        refresh_token: None,
+                        key: Some(g.sync_response.profile.key.clone()),
+                        private_key: g.sync_response.profile.private_key.clone(),
+                        kdf: Some(1),
+                        kdf_iterations: Some(2),
+                        kdf_memory: Some(4),
+                        kdf_parallelism: Some(1),
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/api/sync",
+            get(
+                |State(st): State<Arc<Mutex<PersonalBwState>>>, headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer personal-bearer")
+                    {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(st.lock().await.sync_response.clone()))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&bw_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (bw_tx, bw_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = bw_rx.await;
+            })
+            .await;
+    });
+
+    let start_daemon = |include_personal_logins: bool, dir: &Path| {
+        let keys_dir = dir.join("keys");
+        let mut daemon_sec = base_daemon_section(dir, &keys_dir, None);
+        daemon_sec.allow_vault_browser_fill = true;
+        let cfg = DaemonConfig {
+            daemon: daemon_sec,
+            vault: None,
+            bitwarden: Some(BitwardenConfig {
+                base_url: format!("http://{addr}"),
+                device_identifier: "latch-personal-dev".to_owned(),
+                allowed_collection_ids: vec!["col-agents".to_owned()],
+                include_personal_logins,
+                email: Some(email.to_owned()),
+                api_client_id: Some("user.personal".to_owned()),
+                test_kdf_policy: true,
+            }),
+            backup: None,
+            capabilities: Vec::new(),
+        };
+        (cfg, keys_dir)
+    };
+    let credentialed_sync = AdminRequest::Sync {
+        credentials: Some(BitwardenSyncCredentials {
+            master_password: Some(master_pw.to_owned()),
+            api_client_id: Some("user.personal".to_owned()),
+            api_client_secret: Some("personal-api-secret".to_owned()),
+        }),
+        save_credentials: true,
+    };
+
+    let off_dir = tempfile::tempdir()?;
+    let (off_cfg, off_keys) = start_daemon(false, off_dir.path());
+    let _ = setup_enrolled_key(&off_keys)?;
+    let off_unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
+    let off = LatchDaemon::start(off_cfg, None, Some(off_unsealer), Vec::new()).await?;
+    let off_sync = rpc_admin(off.admin_socket_path(), credentialed_sync.clone()).await?;
+    assert_eq!(off_sync.code, DecisionCode::Ok, "{:?}", off_sync.message);
+    assert_eq!(off_sync.details["items_synced"], serde_json::json!(1));
+    assert_eq!(
+        off_sync.details["items_skipped_out_of_scope"],
+        serde_json::json!(6)
+    );
+    assert!(
+        listed_item_ids(off.betake_socket_path(), "https://www.doctolib.fr")
+            .await?
+            .is_empty()
+    );
+    {
+        let guard = off.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        assert!(load_cached_item(store, "org-agents")?.is_some());
+        assert!(load_cached_item(store, "personal-doctolib")?.is_none());
+    }
+    off.shutdown().await;
+
+    let on_dir = tempfile::tempdir()?;
+    let (on_cfg, on_keys) = start_daemon(true, on_dir.path());
+    let _ = setup_enrolled_key(&on_keys)?;
+    let on_unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
+    let on = LatchDaemon::start(on_cfg, None, Some(on_unsealer), Vec::new()).await?;
+    let betake = on.betake_socket_path().to_path_buf();
+    let on_sync = rpc_admin(on.admin_socket_path(), credentialed_sync).await?;
+    assert_eq!(on_sync.code, DecisionCode::Ok, "{:?}", on_sync.message);
+    assert_eq!(on_sync.details["items_synced"], serde_json::json!(5));
+    assert_eq!(
+        on_sync.details["items_skipped_out_of_scope"],
+        serde_json::json!(2)
+    );
+
+    let doctolib = |origin: &str| vec![("personal-doctolib".to_owned(), origin.to_owned())];
+    assert_eq!(
+        listed_item_ids(&betake, "https://www.doctolib.fr").await?,
+        doctolib("https://www.doctolib.fr")
+    );
+    assert_eq!(
+        listed_item_ids(&betake, "https://pro.doctolib.fr").await?,
+        doctolib("https://pro.doctolib.fr")
+    );
+    assert_eq!(
+        listed_item_ids(&betake, "https://login.ameli.fr").await?,
+        vec![(
+            "personal-ameli-host".to_owned(),
+            "https://login.ameli.fr".to_owned()
+        )]
+    );
+
+    {
+        let mut g = bw_state.lock().await;
+        g.sync_response.ciphers.push(personal_sync_cipher(
+            &user_key,
+            "personal-impots",
+            1,
+            Some(("https://www.impots.gouv.fr", None)),
+            None,
+        )?);
+        g.sync_response.ciphers.push(personal_sync_cipher(
+            &user_key,
+            "personal-note-2",
+            2,
+            None,
+            Some("true"),
+        )?);
+    }
+    assert_eq!(
+        listed_item_ids(&betake, "https://www.impots.gouv.fr").await?,
+        vec![(
+            "personal-impots".to_owned(),
+            "https://www.impots.gouv.fr".to_owned()
+        )]
+    );
+
+    {
+        let mut g = bw_state.lock().await;
+        g.sync_response.ciphers.push(personal_sync_cipher(
+            &user_key,
+            "personal-leboncoin",
+            1,
+            Some(("https://www.leboncoin.fr", Some(0))),
+            None,
+        )?);
+        g.sync_response.ciphers.push(personal_sync_cipher(
+            &user_key,
+            "personal-card-2",
+            3,
+            None,
+            None,
+        )?);
+    }
+    assert!(
+        on.state()
+            .try_auto_sync_if_configured(std::time::Duration::ZERO)
+            .await?
+    );
+    assert_eq!(
+        listed_item_ids(&betake, "https://www.leboncoin.fr").await?,
+        vec![(
+            "personal-leboncoin".to_owned(),
+            "https://www.leboncoin.fr".to_owned()
+        )]
+    );
+
+    for origin in [
+        "https://www.ameli.fr",
+        "https://optout.example.com",
+        "https://never.example.com",
+    ] {
+        assert!(
+            listed_item_ids(&betake, origin).await?.is_empty(),
+            "{origin}"
+        );
+    }
+    {
+        let guard = on.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        let doctolib_item = load_cached_item(store, "personal-doctolib")?.ok_or("doctolib")?;
+        assert_eq!(doctolib_item.organization_id, None);
+        assert!(doctolib_item.browser_fillable);
+        assert_eq!(
+            doctolib_item
+                .login
+                .as_ref()
+                .and_then(|l| l.password.as_deref()),
+            Some("personal-doctolib-pw")
+        );
+        let optout = load_cached_item(store, "personal-optout")?.ok_or("optout")?;
+        assert!(!optout.browser_fillable);
+        assert!(load_cached_item(store, "personal-never")?.is_some());
+        for skipped in [
+            "personal-note",
+            "personal-card",
+            "personal-note-2",
+            "personal-card-2",
+        ] {
+            assert!(load_cached_item(store, skipped)?.is_none(), "{skipped}");
+        }
+    }
+    assert_eq!(bw_state.lock().await.password_grants, 0);
+
+    let _ = bw_tx.send(());
+    on.shutdown().await;
     Ok(())
 }

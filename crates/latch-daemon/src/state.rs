@@ -14,8 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use latch_bitwarden::{
-    BitwardenClient, ClientConfig, DecryptedField, DecryptedLogin, DecryptedUri, SyncOptions,
-    UserKey, VaultItem, load_cached_item,
+    BitwardenClient, ClientConfig, DecryptedField, DecryptedLogin, DecryptedUri, UserKey,
+    VaultItem, load_cached_item,
 };
 use latch_crypto::random_bytes;
 use latch_crypto::secret::SecretString;
@@ -536,9 +536,7 @@ impl DaemonState {
             }
         };
 
-        let sync_opts = SyncOptions {
-            allowed_collection_ids: bw_cfg.collection_set(),
-        };
+        let sync_opts = bw_cfg.sync_options();
 
         let sync = client.fetch_sync().await?;
         let sync_result = {
@@ -663,7 +661,7 @@ impl DaemonState {
         &self,
         cached: &CachedBitwardenAutoSyncCreds,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
-        let (base_url, device_id, kdf_policy, allowed_cols) = {
+        let (base_url, device_id, kdf_policy, sync_opts) = {
             let cfg = self
                 .config
                 .read()
@@ -687,7 +685,7 @@ impl DaemonState {
                 bw.base_url.clone(),
                 bw.device_identifier.clone(),
                 bw.kdf_policy(),
-                bw.collection_set(),
+                bw.sync_options(),
             )
         };
 
@@ -704,9 +702,6 @@ impl DaemonState {
         let sync = client
             .fetch_sync_with_client_credentials(&cached.client_id, &cached.client_secret)
             .await?;
-        let sync_opts = SyncOptions {
-            allowed_collection_ids: allowed_cols,
-        };
         let report = {
             let guard = self
                 .vault_store

@@ -445,6 +445,7 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let options = SyncOptions {
         allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+        include_personal_logins: false,
     };
     let fetched_sync = client.fetch_sync().await?;
     let sync_res = BitwardenClient::apply_sync_response_returning_user_key(
@@ -672,4 +673,278 @@ fn browser_fillable_defaults_for_login_and_non_login_items() {
             field_type: 0,
         }]
     ));
+}
+
+fn personal_cipher(
+    user_key: &SymmetricKey,
+    id: &str,
+    cipher_type: u8,
+    uri: Option<(&str, Option<u8>)>,
+    fields: &[(&str, &str)],
+) -> Result<SyncCipher, Box<dyn std::error::Error>> {
+    let login = match (cipher_type, uri) {
+        (1, Some((uri, match_type))) => Some(CipherLogin {
+            username: Some(user_key.encrypt(format!("{id}-user").as_bytes())?),
+            password: Some(user_key.encrypt(format!("{id}-password").as_bytes())?),
+            totp: None,
+            uris: vec![CipherLoginUri {
+                uri: Some(user_key.encrypt(uri.as_bytes())?),
+                r#match: match_type,
+            }],
+            fido2_credentials: Vec::new(),
+        }),
+        _ => None,
+    };
+    let fields = fields
+        .iter()
+        .map(|(name, value)| {
+            Ok(CipherField {
+                name: Some(user_key.encrypt(name.as_bytes())?),
+                value: Some(user_key.encrypt(value.as_bytes())?),
+                field_type: 0,
+            })
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    Ok(SyncCipher {
+        id: id.to_owned(),
+        cipher_type,
+        revision_date: "2026-12-11T08:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        key: None,
+        data: None,
+        name: Some(user_key.encrypt(id.as_bytes())?),
+        notes: Some(user_key.encrypt(b"personal notes")?),
+        login,
+        fields,
+    })
+}
+
+#[tokio::test]
+async fn personal_logins_sync_only_when_opted_in_and_never_other_personal_types() -> TestResult {
+    let email = "personal@example.com";
+    let password = SecretString::from("personal-master-pass");
+    let test_kdf_policy = KdfPolicy::custom_for_tests(1_000, 1024, 1);
+    let master_key = derive_master_key_with_policy(
+        password.as_bytes(),
+        email,
+        KdfSpec::Argon2id {
+            iterations: 2,
+            memory_kib: 4 * 1024,
+            parallelism: 1,
+        },
+        test_kdf_policy,
+    )?;
+    let password_hash = derive_master_password_hash(&master_key, password.as_bytes())?;
+    let stretched = stretch_master_key(&master_key)?;
+    let user_key = SymmetricKey::generate_v1()?;
+    let protected_user_key = encrypt_type2(
+        stretched.enc_key(),
+        stretched.mac_key(),
+        user_key.to_secret_bytes().as_slice(),
+    )?;
+    let org_key = SymmetricKey::generate_v1()?;
+    let mut rng = OsRng;
+    let rsa_priv = RsaPrivateKey::new(&mut rng, 2048)?;
+    let wrapped_org_key = wrap_rsa_key(
+        &RsaPublicKey::from(&rsa_priv),
+        RsaCipherType::OaepSha256,
+        org_key.to_secret_bytes().as_slice(),
+    )?;
+    let protected_priv_key = user_key.encrypt(rsa_priv.to_pkcs8_der()?.as_bytes())?;
+
+    let org_login = SyncCipher {
+        id: "org-agents-login".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-11T07:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: Some("org-1".to_owned()),
+        folder_id: None,
+        collection_ids: vec!["col-agents".to_owned()],
+        key: None,
+        data: None,
+        name: Some(org_key.encrypt(b"Agents Login")?),
+        notes: None,
+        login: Some(CipherLogin {
+            username: Some(org_key.encrypt(b"agent")?),
+            password: Some(org_key.encrypt(b"agent-pw")?),
+            totp: None,
+            uris: Vec::new(),
+            fido2_credentials: Vec::new(),
+        }),
+        fields: Vec::new(),
+    };
+    let ciphers = vec![
+        org_login,
+        personal_cipher(
+            &user_key,
+            "personal-doctolib",
+            1,
+            Some(("https://www.doctolib.fr", None)),
+            &[],
+        )?,
+        personal_cipher(
+            &user_key,
+            "personal-optout",
+            1,
+            Some(("https://optout.example.com", Some(0))),
+            &[("latch.browser_fillable", "false")],
+        )?,
+        personal_cipher(
+            &user_key,
+            "personal-never",
+            1,
+            Some(("https://never.example.com", Some(5))),
+            &[],
+        )?,
+        personal_cipher(
+            &user_key,
+            "personal-note",
+            2,
+            None,
+            &[("latch.browser_fillable", "true")],
+        )?,
+        personal_cipher(&user_key, "personal-card", 3, None, &[])?,
+        personal_cipher(&user_key, "personal-identity", 4, None, &[])?,
+        personal_cipher(&user_key, "personal-ssh", 5, None, &[])?,
+    ];
+    let sync_response = SyncResponse {
+        profile: SyncProfile {
+            id: "user-personal".to_owned(),
+            email: email.to_owned(),
+            key: protected_user_key,
+            private_key: Some(protected_priv_key),
+            organizations: vec![SyncOrganization {
+                id: "org-1".to_owned(),
+                name: "Org".to_owned(),
+                key: wrapped_org_key,
+            }],
+        },
+        folders: Vec::new(),
+        collections: vec![SyncCollection {
+            id: "col-agents".to_owned(),
+            organization_id: "org-1".to_owned(),
+            name: org_key.encrypt(b"Agents")?,
+        }],
+        ciphers,
+    };
+
+    let state = Arc::new(Mutex::new(MockState {
+        email: email.to_owned(),
+        expected_password_hash: password_hash,
+        api_client_id: "user.personal".to_owned(),
+        api_client_secret: "personal-api-secret".to_owned(),
+        expected_bearer: "personal-bearer".to_owned(),
+        sync_response,
+        ciphers_by_id: HashMap::new(),
+        observed_auth_headers: Vec::new(),
+    }));
+    let app = Router::new()
+        .route("/identity/accounts/prelogin", post(handle_prelogin))
+        .route("/identity/connect/token", post(handle_token))
+        .route("/api/sync", get(handle_sync))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let mut cfg = ClientConfig::new(format!("http://{addr}"), "device-personal");
+    cfg.kdf_policy = test_kdf_policy;
+    let mut client = BitwardenClient::new(cfg)?;
+    let (_tok, derived_mk) = client.login_password(email, &password).await?;
+    let fetched = client.fetch_sync().await?;
+
+    let collections_only = SyncOptions {
+        allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+        include_personal_logins: false,
+    };
+    let scoped_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    let scoped = BitwardenClient::apply_sync_response_returning_user_key(
+        &fetched,
+        &derived_mk,
+        &scoped_store,
+        &collections_only,
+    )?;
+    assert_eq!(scoped.report.items_synced, 1);
+    assert_eq!(scoped.report.items_skipped_out_of_scope, 7);
+    assert!(load_cached_item(&scoped_store, "org-agents-login")?.is_some());
+    assert!(load_cached_item(&scoped_store, "personal-doctolib")?.is_none());
+
+    let with_personal = SyncOptions {
+        include_personal_logins: true,
+        ..collections_only
+    };
+    let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    let initial = BitwardenClient::apply_sync_response_returning_user_key(
+        &fetched,
+        &derived_mk,
+        &store,
+        &with_personal,
+    )?;
+    assert_eq!(initial.report.items_synced, 4);
+    assert_eq!(initial.report.items_skipped_out_of_scope, 4);
+
+    let doctolib = load_cached_item(&store, "personal-doctolib")?.ok_or("missing doctolib")?;
+    assert_eq!(doctolib.organization_id, None);
+    assert!(doctolib.browser_fillable);
+    let login = doctolib.login.as_ref().ok_or("missing login")?;
+    assert_eq!(
+        login.password.as_deref(),
+        Some("personal-doctolib-password")
+    );
+    assert_eq!(
+        login.uris.first().map(|u| u.uri.as_str()),
+        Some("https://www.doctolib.fr")
+    );
+    let optout = load_cached_item(&store, "personal-optout")?.ok_or("missing optout")?;
+    assert!(!optout.browser_fillable);
+    let never = load_cached_item(&store, "personal-never")?.ok_or("missing never")?;
+    assert_eq!(
+        never
+            .login
+            .as_ref()
+            .and_then(|l| l.uris.first())
+            .and_then(|u| u.match_type),
+        Some(5)
+    );
+    for skipped in [
+        "personal-note",
+        "personal-card",
+        "personal-identity",
+        "personal-ssh",
+    ] {
+        assert!(load_cached_item(&store, skipped)?.is_none(), "{skipped}");
+    }
+
+    let auto_client = BitwardenClient::new(ClientConfig::new(
+        format!("http://{addr}"),
+        "device-personal-auto",
+    ))?;
+    let auto_fetched = auto_client
+        .fetch_sync_with_client_credentials("user.personal", "personal-api-secret")
+        .await?;
+    let auto_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    let auto_report = BitwardenClient::apply_sync_response_with_user_key(
+        &auto_fetched,
+        &initial.user_key,
+        &auto_store,
+        &with_personal,
+    )?;
+    assert_eq!(auto_report.items_synced, 4);
+    assert!(load_cached_item(&auto_store, "personal-doctolib")?.is_some());
+    assert!(load_cached_item(&auto_store, "personal-note")?.is_none());
+    assert!(load_cached_item(&auto_store, "personal-card")?.is_none());
+
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+    Ok(())
 }
