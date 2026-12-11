@@ -2274,18 +2274,23 @@ impl DaemonState {
 
     /// Resolves the `CapId` for a browser-fill or passkey request, registering a dynamic
     /// `betake.vault.<prefix>` rule when `allow_vault_browser_fill` is enabled and no static
-    /// capability matches.
+    /// capability matches. Items bound only to non-`browser_fill` static capabilities are
+    /// service credentials and never receive a dynamic rule.
     fn resolve_browser_fill_cap_id(
         &self,
         cfg: &DaemonConfig,
-        cap_cfg_opt: Option<&CapabilityConfig>,
+        fill_binding: ItemFillBinding<'_>,
         item: &VaultItem,
     ) -> Result<CapId, FillFailureCode> {
-        if let Some(cap_cfg) = cap_cfg_opt {
-            if !cap_cfg.browser_fillable {
-                return Err(FillFailureCode::Forbidden);
+        match fill_binding {
+            ItemFillBinding::Static(cap_cfg) => {
+                if !cap_cfg.browser_fillable {
+                    return Err(FillFailureCode::Forbidden);
+                }
+                return CapId::new(cap_cfg.id.clone()).map_err(|_| FillFailureCode::BrokerError);
             }
-            return CapId::new(cap_cfg.id.clone()).map_err(|_| FillFailureCode::BrokerError);
+            ItemFillBinding::ServiceCredential => return Err(FillFailureCode::Forbidden),
+            ItemFillBinding::Dynamic => {}
         }
         if !cfg.daemon.allow_vault_browser_fill {
             return Err(FillFailureCode::Forbidden);
@@ -2338,7 +2343,8 @@ impl DaemonState {
             .list_browser_fillable()
             .map_err(|e| fill_err(req_id, FillFailureCode::BrokerError, None, &e.to_string()))?;
 
-        let mut summaries = Vec::new();
+        let mut exact = Vec::new();
+        let mut base_domain = Vec::new();
         for meta in fillable_metas {
             let Ok(Some(item)) = load_cached_item(store, &meta.item_id) else {
                 continue;
@@ -2347,12 +2353,8 @@ impl DaemonState {
                 continue;
             };
 
-            let static_cap = cfg.capabilities.iter().find(|c| {
-                c.verb == CapVerb::BrowserFill
-                    && c.vault_item_id.as_deref() == Some(item.id.as_str())
-            });
-            let requires_approval = match static_cap {
-                Some(c) => {
+            let requires_approval = match item_fill_binding(cfg, &item.id) {
+                ItemFillBinding::Static(c) => {
                     if !c.browser_fillable {
                         continue;
                     }
@@ -2362,7 +2364,8 @@ impl DaemonState {
                     }
                     c.approval_tier == ApprovalTier::SignedApproval
                 }
-                None => {
+                ItemFillBinding::ServiceCredential => continue,
+                ItemFillBinding::Dynamic => {
                     if !cfg.daemon.allow_vault_browser_fill {
                         continue;
                     }
@@ -2370,28 +2373,36 @@ impl DaemonState {
                 }
             };
 
+            let non_empty = |v: Option<&str>| v.is_some_and(|s| !s.is_empty());
             let mut fields = Vec::new();
             let mut has_passkey = false;
             if let Some(login) = &item.login {
-                if login.username.is_some() {
+                if non_empty(login.username.as_deref()) {
                     fields.push("username".to_owned());
                 }
-                if login.password.is_some() {
+                if non_empty(login.password.as_deref()) {
                     fields.push("password".to_owned());
                 }
-                if login.totp.is_some() {
+                if non_empty(login.totp.as_deref()) {
                     fields.push("totp".to_owned());
                 }
                 has_passkey = !login.passkeys.is_empty();
             }
             for f in &item.fields {
-                if !is_internal_latch_field(&f.name) {
+                if !is_internal_latch_field(&f.name) && !f.value.is_empty() {
                     fields.push(format!("field:{}", f.name));
                 }
             }
+            if fields.is_empty() && !has_passkey {
+                continue;
+            }
 
+            let bucket = match origin_match.match_kind {
+                OriginMatchKind::Exact => &mut exact,
+                OriginMatchKind::BaseDomain { .. } => &mut base_domain,
+            };
             // CRITICAL betake wire compatibility: ALWAYS emit canonical `page_origin`, never saved URI.
-            summaries.push(OriginItemSummary {
+            bucket.push(OriginItemSummary {
                 item_id: item.id.clone(),
                 name: item.name.clone(),
                 origin: origin_match.page_origin,
@@ -2400,7 +2411,8 @@ impl DaemonState {
                 requires_approval,
             });
         }
-        Ok(summaries)
+        // Exact-origin candidates shadow PSL base-domain siblings; base-domain matches are only a fallback.
+        Ok(if exact.is_empty() { base_domain } else { exact })
     }
 
     // -----------------------------------------------------------------------
@@ -2542,27 +2554,20 @@ impl DaemonState {
             }
         };
 
-        // 1. Enforce `browser_fillable` flag (Vault item AND optional policy)
-        let cap_cfg_opt = cfg
-            .capabilities
-            .iter()
-            .find(|c| {
-                c.verb == CapVerb::BrowserFill
-                    && c.vault_item_id.as_deref() == Some(item.id.as_str())
-            })
-            .cloned();
+        // 1. Enforce `browser_fillable` flag (Vault item AND optional policy); service credentials never fill.
+        let fill_binding = item_fill_binding(&cfg, &item.id);
+        let cap_cfg_opt = fill_binding.static_cap();
 
-        let policy_fillable = cap_cfg_opt.as_ref().is_none_or(|c| c.browser_fillable);
-        if !item.browser_fillable || !policy_fillable {
+        let service_credential = matches!(fill_binding, ItemFillBinding::ServiceCredential);
+        let policy_fillable = cap_cfg_opt.is_none_or(|c| c.browser_fillable);
+        if !item.browser_fillable || !policy_fillable || service_credential {
             self.append_audit(AuditEvent {
                 seq: 0,
                 timestamp_unix: Utc::now().timestamp(),
                 thread_id: req.session_id.clone(),
                 caller_uid,
                 session_id: req.session_id.clone(),
-                cap_id: cap_cfg_opt
-                    .as_ref()
-                    .map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
+                cap_id: cap_cfg_opt.map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
                 dest_host: Some(req.origin.clone()),
                 method: Some("resolve_fill".to_owned()),
                 path_template: None,
@@ -2575,7 +2580,11 @@ impl DaemonState {
                 &req.id,
                 FillFailureCode::Forbidden,
                 None,
-                "item is not marked browser_fillable",
+                if service_credential {
+                    "item is bound to a non-browser_fill capability"
+                } else {
+                    "item is not marked browser_fillable"
+                },
             ));
         }
 
@@ -2587,9 +2596,7 @@ impl DaemonState {
                 thread_id: req.session_id.clone(),
                 caller_uid,
                 session_id: req.session_id.clone(),
-                cap_id: cap_cfg_opt
-                    .as_ref()
-                    .map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
+                cap_id: cap_cfg_opt.map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
                 dest_host: Some(req.origin.clone()),
                 method: Some("resolve_fill".to_owned()),
                 path_template: None,
@@ -2620,9 +2627,7 @@ impl DaemonState {
                 thread_id: req.session_id.clone(),
                 caller_uid,
                 session_id: req.session_id.clone(),
-                cap_id: cap_cfg_opt
-                    .as_ref()
-                    .map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
+                cap_id: cap_cfg_opt.map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
                 dest_host: Some(req.origin.clone()),
                 method: Some("resolve_fill".to_owned()),
                 path_template: None,
@@ -2639,7 +2644,7 @@ impl DaemonState {
             ));
         }
 
-        if let Some(cap_cfg) = &cap_cfg_opt
+        if let Some(cap_cfg) = cap_cfg_opt
             && !static_target_allows_origin(cap_cfg.target.as_deref(), &origin_match.page_origin)
         {
             self.append_audit(AuditEvent {
@@ -2666,7 +2671,7 @@ impl DaemonState {
         }
 
         // 3. Resolve static or dynamic browser_fill capability and enforce approval policy (S9).
-        let cid = match self.resolve_browser_fill_cap_id(&cfg, cap_cfg_opt.as_ref(), &item) {
+        let cid = match self.resolve_browser_fill_cap_id(&cfg, fill_binding, &item) {
             Ok(cid) => cid,
             Err(code) => {
                 return ResolveFillResponse::Err(fill_err(
@@ -2872,16 +2877,10 @@ impl DaemonState {
             }
         };
 
-        let cap_cfg_opt = cfg
-            .capabilities
-            .iter()
-            .find(|c| {
-                c.verb == CapVerb::BrowserFill
-                    && c.vault_item_id.as_deref() == Some(item.id.as_str())
-            })
-            .cloned();
+        let fill_binding = item_fill_binding(&cfg, &item.id);
+        let cap_cfg_opt = fill_binding.static_cap();
 
-        if !item.browser_fillable {
+        if !item.browser_fillable || matches!(fill_binding, ItemFillBinding::ServiceCredential) {
             return ResolvePasskeyResponse::Err(fill_err(
                 &req.id,
                 FillFailureCode::Forbidden,
@@ -2898,9 +2897,7 @@ impl DaemonState {
                 thread_id: req.session_id.clone(),
                 caller_uid,
                 session_id: req.session_id.clone(),
-                cap_id: cap_cfg_opt
-                    .as_ref()
-                    .map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
+                cap_id: cap_cfg_opt.map_or_else(|| format!("betake.{}", item.id), |c| c.id.clone()),
                 dest_host: Some(req.origin.clone()),
                 method: Some("resolve_passkey".to_owned()),
                 path_template: None,
@@ -2926,7 +2923,7 @@ impl DaemonState {
             ));
         };
 
-        if let Some(cap_cfg) = &cap_cfg_opt
+        if let Some(cap_cfg) = cap_cfg_opt
             && !static_target_allows_origin(cap_cfg.target.as_deref(), &origin_match.page_origin)
         {
             self.append_audit(AuditEvent {
@@ -2952,7 +2949,7 @@ impl DaemonState {
             ));
         }
 
-        let cid = match self.resolve_browser_fill_cap_id(&cfg, cap_cfg_opt.as_ref(), &item) {
+        let cid = match self.resolve_browser_fill_cap_id(&cfg, fill_binding, &item) {
             Ok(cid) => cid,
             Err(code) => {
                 return ResolvePasskeyResponse::Err(fill_err(
@@ -4306,6 +4303,44 @@ fn build_injection_for_cap(
                 Err(_) => CredentialInjection::None,
             }
         }
+    }
+}
+
+/// How a vault item may reach browser fill, derived from the static capabilities bound to it.
+#[derive(Clone, Copy)]
+enum ItemFillBinding<'a> {
+    /// Bound to an explicit `browser_fill` capability, whose flags and target govern filling.
+    Static(&'a CapabilityConfig),
+    /// Bound only to non-`browser_fill` capabilities: an API/service credential, never filled.
+    ServiceCredential,
+    /// Not bound to any static capability: eligible for dynamic vault browser fill.
+    Dynamic,
+}
+
+impl<'a> ItemFillBinding<'a> {
+    const fn static_cap(self) -> Option<&'a CapabilityConfig> {
+        match self {
+            Self::Static(c) => Some(c),
+            Self::ServiceCredential | Self::Dynamic => None,
+        }
+    }
+}
+
+fn item_fill_binding<'a>(cfg: &'a DaemonConfig, item_id: &str) -> ItemFillBinding<'a> {
+    let mut service_bound = false;
+    for c in &cfg.capabilities {
+        if c.vault_item_id.as_deref() != Some(item_id) {
+            continue;
+        }
+        if c.verb == CapVerb::BrowserFill {
+            return ItemFillBinding::Static(c);
+        }
+        service_bound = true;
+    }
+    if service_bound {
+        ItemFillBinding::ServiceCredential
+    } else {
+        ItemFillBinding::Dynamic
     }
 }
 

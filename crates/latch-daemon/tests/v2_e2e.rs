@@ -2250,6 +2250,360 @@ async fn listed_item_ids(
         .collect())
 }
 
+fn service_proxy_cap(id: &str, item_id: &str, host: &str) -> CapabilityConfig {
+    let mut cap = static_browser_cap(id, item_id, None, ApprovalTier::Auto);
+    cap.verb = CapVerb::HttpProxy;
+    cap.description = format!("static http_proxy cap {id}");
+    cap.host = Some(host.to_owned());
+    cap.browser_fillable = false;
+    cap
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture spells out every login field that the listing guards inspect"
+)]
+fn fill_test_item(
+    id: &str,
+    uri: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    totp: Option<&str>,
+    passkey_rp_id: Option<&str>,
+    extra_fields: &[(&str, &str)],
+    auto_tier: bool,
+) -> VaultItem {
+    let mut fields: Vec<DecryptedField> = extra_fields
+        .iter()
+        .map(|(name, value)| DecryptedField {
+            name: (*name).to_owned(),
+            value: (*value).to_owned(),
+            field_type: 0,
+        })
+        .collect();
+    if auto_tier {
+        fields.push(DecryptedField {
+            name: "latch.approval_tier".to_owned(),
+            value: "auto".to_owned(),
+            field_type: 0,
+        });
+    }
+    VaultItem {
+        id: id.to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-11T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: true,
+        name: id.to_owned(),
+        notes: None,
+        login: Some(DecryptedLogin {
+            username: username.map(str::to_owned),
+            password: password.map(str::to_owned),
+            totp: totp.map(str::to_owned),
+            uris: vec![DecryptedUri::domain_default(uri)],
+            passkeys: passkey_rp_id
+                .map(|rp_id| DecryptedPasskey {
+                    credential_id: format!("pk-{id}"),
+                    rp_id: rp_id.to_owned(),
+                    user_handle: "uh".to_owned(),
+                    private_key_pkcs8: "pk".to_owned(),
+                    sign_count: 1,
+                })
+                .into_iter()
+                .collect(),
+        }),
+        fields,
+    }
+}
+
+async fn sorted_listed_ids(
+    sock: &Path,
+    origin: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut ids: Vec<String> = listed_item_ids(sock, origin)
+        .await?
+        .into_iter()
+        .map(|(id, listed_origin)| {
+            assert_eq!(listed_origin, origin);
+            id
+        })
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+async fn resolve_fill_at(
+    sock: &Path,
+    item_id: &str,
+    origin: &str,
+    nonce_byte: u8,
+) -> Result<ResolveFillResponse, Box<dyn std::error::Error>> {
+    rpc_betake(
+        sock,
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: format!("rf-{item_id}-{nonce_byte}"),
+            origin: origin.to_owned(),
+            frame_origin: origin.to_owned(),
+            form_action_origin: origin.to_owned(),
+            item_id: item_id.to_owned(),
+            fields: vec!["username".to_owned(), "password".to_owned()],
+            purpose: "sign in".to_owned(),
+            session_id: "sess-guard".to_owned(),
+            tab_id: "tab-guard".to_owned(),
+            nonce: b64::encode(&[nonce_byte; 32]),
+        }),
+    )
+    .await
+}
+
+async fn resolve_passkey_at(
+    sock: &Path,
+    item_id: &str,
+    origin: &str,
+    rp_id: &str,
+    nonce_byte: u8,
+) -> Result<ResolvePasskeyResponse, Box<dyn std::error::Error>> {
+    rpc_betake(
+        sock,
+        &BetakeRequest::ResolvePasskey(ResolvePasskeyRequest {
+            v: 1,
+            id: format!("rp-{item_id}-{nonce_byte}"),
+            origin: origin.to_owned(),
+            rp_id: rp_id.to_owned(),
+            item_id: item_id.to_owned(),
+            purpose: "passkey".to_owned(),
+            session_id: "sess-guard".to_owned(),
+            nonce: b64::encode(&[nonce_byte; 32]),
+        }),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_credentials_empty_items_and_exact_origin_precedence_in_browser_fill() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    setup_enrolled_key(&keys_dir)?;
+    let mut daemon_sec = base_daemon_section(tmp.path(), &keys_dir, None);
+    daemon_sec.allow_vault_browser_fill = true;
+
+    let mut dual_fill = static_browser_cap("betake.dual", "item-dual", None, ApprovalTier::Auto);
+    dual_fill.browser_fillable = true;
+    let cfg = DaemonConfig {
+        daemon: daemon_sec,
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: vec![
+            service_proxy_cap("cloudflare.dns.read", "item-cf-api", "api.cloudflare.com"),
+            service_proxy_cap("cloudflare.dns.write", "item-cf-api", "api.cloudflare.com"),
+            service_proxy_cap("dual.api", "item-dual", "api.dual.example.com"),
+            dual_fill,
+        ],
+    };
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+    let sock = daemon.betake_socket_path().to_path_buf();
+
+    for item in [
+        fill_test_item(
+            "item-cf-api",
+            "https://api.cloudflare.com",
+            Some("api"),
+            Some("cf-api-token"),
+            None,
+            Some("cloudflare.com"),
+            &[],
+            true,
+        ),
+        fill_test_item(
+            "item-cf-dash",
+            "https://dash.cloudflare.com",
+            Some("me@example.com"),
+            Some("dash-pw"),
+            None,
+            None,
+            &[],
+            true,
+        ),
+        fill_test_item(
+            "item-cf-community",
+            "https://community.cloudflare.com",
+            Some("me@example.com"),
+            Some("community-pw"),
+            None,
+            None,
+            &[],
+            true,
+        ),
+        fill_test_item(
+            "item-dual",
+            "https://dual.example.com",
+            Some("dual-user"),
+            Some("dual-pw"),
+            None,
+            Some("dual.example.com"),
+            &[],
+            false,
+        ),
+        fill_test_item(
+            "item-empty",
+            "https://empty-creds.example",
+            Some(""),
+            None,
+            Some(""),
+            None,
+            &[("note", "")],
+            true,
+        ),
+        fill_test_item(
+            "item-passkey-only",
+            "https://passkey-only.example",
+            None,
+            None,
+            None,
+            Some("passkey-only.example"),
+            &[],
+            true,
+        ),
+        fill_test_item(
+            "item-custom-only",
+            "https://custom-only.example",
+            None,
+            Some(""),
+            None,
+            None,
+            &[("pin", "4321")],
+            true,
+        ),
+    ] {
+        daemon.state().store_vault_item(&item)?;
+    }
+
+    assert_eq!(
+        sorted_listed_ids(&sock, "https://dash.cloudflare.com").await?,
+        vec!["item-cf-dash"]
+    );
+    assert_eq!(
+        sorted_listed_ids(&sock, "https://api.cloudflare.com").await?,
+        vec!["item-cf-community", "item-cf-dash"]
+    );
+    assert_eq!(
+        sorted_listed_ids(&sock, "https://www.cloudflare.com").await?,
+        vec!["item-cf-community", "item-cf-dash"]
+    );
+
+    for (origin, nonce_byte) in [
+        ("https://api.cloudflare.com", 0x61),
+        ("https://dash.cloudflare.com", 0x62),
+    ] {
+        let fill = resolve_fill_at(&sock, "item-cf-api", origin, nonce_byte).await?;
+        assert!(
+            matches!(fill, ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::Forbidden),
+            "service credential fill on {origin}: {fill:?}"
+        );
+        let passkey =
+            resolve_passkey_at(&sock, "item-cf-api", origin, "cloudflare.com", nonce_byte).await?;
+        assert!(
+            matches!(passkey, ResolvePasskeyResponse::Err(ref e) if e.code == FillFailureCode::Forbidden),
+            "service credential passkey on {origin}: {passkey:?}"
+        );
+    }
+
+    let dash_fill =
+        resolve_fill_at(&sock, "item-cf-dash", "https://dash.cloudflare.com", 0x63).await?;
+    assert!(
+        matches!(dash_fill, ResolveFillResponse::Ok(ref ok) if ok.values.password.as_deref() == Some("dash-pw")),
+        "unbound web login still fills dynamically: {dash_fill:?}"
+    );
+
+    let dual_list: ListForOriginResponse = rpc_betake(
+        &sock,
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "l-dual".to_owned(),
+            origin: "https://dual.example.com".to_owned(),
+            frame_origin: "https://dual.example.com".to_owned(),
+            session_id: "sess-guard".to_owned(),
+        }),
+    )
+    .await?;
+    assert_eq!(dual_list.items.len(), 1);
+    assert_eq!(dual_list.items[0].item_id, "item-dual");
+    assert!(!dual_list.items[0].requires_approval);
+    assert!(dual_list.items[0].has_passkey);
+    match resolve_fill_at(&sock, "item-dual", "https://dual.example.com", 0x64).await? {
+        ResolveFillResponse::Ok(ok) => {
+            assert_eq!(ok.values.username.as_deref(), Some("dual-user"));
+            assert_eq!(ok.values.password.as_deref(), Some("dual-pw"));
+        }
+        ResolveFillResponse::Err(e) => {
+            return Err(format!("dual-bound item must fill via browser_fill cap: {e:?}").into());
+        }
+    }
+    match resolve_passkey_at(
+        &sock,
+        "item-dual",
+        "https://dual.example.com",
+        "dual.example.com",
+        0x65,
+    )
+    .await?
+    {
+        ResolvePasskeyResponse::Ok(ok) => assert_eq!(ok.credential_id_b64url, "pk-item-dual"),
+        ResolvePasskeyResponse::Err(e) => {
+            return Err(format!("dual-bound item must resolve passkey: {e:?}").into());
+        }
+    }
+
+    assert!(
+        sorted_listed_ids(&sock, "https://empty-creds.example")
+            .await?
+            .is_empty()
+    );
+    let passkey_list: ListForOriginResponse = rpc_betake(
+        &sock,
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "l-passkey".to_owned(),
+            origin: "https://passkey-only.example".to_owned(),
+            frame_origin: "https://passkey-only.example".to_owned(),
+            session_id: "sess-guard".to_owned(),
+        }),
+    )
+    .await?;
+    assert_eq!(passkey_list.items.len(), 1);
+    assert!(passkey_list.items[0].fields.is_empty());
+    assert!(passkey_list.items[0].has_passkey);
+    let custom_list: ListForOriginResponse = rpc_betake(
+        &sock,
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "l-custom".to_owned(),
+            origin: "https://custom-only.example".to_owned(),
+            frame_origin: "https://custom-only.example".to_owned(),
+            session_id: "sess-guard".to_owned(),
+        }),
+    )
+    .await?;
+    assert_eq!(custom_list.items.len(), 1);
+    assert_eq!(custom_list.items[0].fields, vec!["field:pin"]);
+
+    daemon.shutdown().await;
+    Ok(())
+}
+
 fn personal_sync_cipher(
     user_key: &SymmetricKey,
     id: &str,
