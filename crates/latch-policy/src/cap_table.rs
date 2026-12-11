@@ -236,6 +236,17 @@ impl<C: MonotonicClock> CapTable<C> {
         self.rules.insert(rule.id.clone(), rule);
     }
 
+    pub fn get_rule(&self, cap_id: &CapId) -> Option<&CatalogRule> {
+        self.rules.get(cap_id)
+    }
+
+    pub fn replace_rules(&mut self, rules: Vec<CatalogRule>) {
+        self.rules.clear();
+        for rule in rules {
+            self.rules.insert(rule.id.clone(), rule);
+        }
+    }
+
     /// Activates a previously `PendingOnboarding` rule live with zero restart.
     pub fn mark_onboarded(&mut self, cap_id: &CapId) -> Result<(), PolicyError> {
         let rule = self
@@ -502,6 +513,59 @@ impl<C: MonotonicClock> CapTable<C> {
             *uses -= 1;
         }
         Ok(Self::row_summary(row, now))
+    }
+
+    /// Authorizes one use of `(session_id, cap_id, required_verb)` using an active lease
+    /// in the session (or returns `NeedsApproval`/`LeaseRevoked`/`LeaseExpired`/`UsesExhausted`).
+    pub fn authorize_session_capability(
+        &mut self,
+        session_id: &str,
+        cap_id: &CapId,
+        required_verb: CapVerb,
+    ) -> Result<LeaseSummary, PolicyError> {
+        let now = self.clock.now_nanos();
+        self.check_rule(cap_id, required_verb)?;
+
+        let mut saw_revoked: Option<String> = None;
+        let mut saw_expired: Option<String> = None;
+        let mut saw_exhausted: Option<String> = None;
+
+        for row in self.leases.iter_mut().rev() {
+            if row.cap_id != *cap_id || row.verb != required_verb {
+                continue;
+            }
+            if !session_id.is_empty() && row.session_id != session_id && row.thread_id != session_id
+            {
+                continue;
+            }
+            if row.revoked {
+                saw_revoked = Some(row.lease_id.clone());
+                continue;
+            }
+            if now >= row.expires_at_nanos {
+                saw_expired = Some(row.lease_id.clone());
+                continue;
+            }
+            if let Some(uses) = row.remaining_uses.as_mut() {
+                if *uses == 0 {
+                    saw_exhausted = Some(row.lease_id.clone());
+                    continue;
+                }
+                *uses -= 1;
+            }
+            return Ok(Self::row_summary(row, now));
+        }
+
+        if let Some(id) = saw_exhausted {
+            return Err(PolicyError::UsesExhausted(id));
+        }
+        if let Some(id) = saw_expired {
+            return Err(PolicyError::LeaseExpired(id));
+        }
+        if let Some(id) = saw_revoked {
+            return Err(PolicyError::LeaseRevoked(id));
+        }
+        Err(PolicyError::NeedsApproval(cap_id.clone()))
     }
 
     /// Revokes a single lease AND cascades revocation to all child/descendant attenuations.

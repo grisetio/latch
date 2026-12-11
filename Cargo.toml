@@ -4,6 +4,11 @@ members = [
     "crates/latch-crypto",
     "crates/latch-bitwarden",
     "crates/latch-policy",
+    "crates/latch-platform",
+    "crates/latch-proxy",
+    "crates/latch-ssh",
+    "crates/latch-daemon",
+    "crates/latch-cli",
 ]
 resolver = "3"
 
@@ -20,27 +25,44 @@ latch-protocol = { path = "crates/latch-protocol" }
 latch-crypto = { path = "crates/latch-crypto" }
 latch-bitwarden = { path = "crates/latch-bitwarden" }
 latch-policy = { path = "crates/latch-policy" }
+latch-platform = { path = "crates/latch-platform" }
+latch-proxy = { path = "crates/latch-proxy" }
+latch-ssh = { path = "crates/latch-ssh" }
+latch-daemon = { path = "crates/latch-daemon" }
 
 aes = "0.8"
 aes-gcm = "0.10"
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "tokio"] }
 base64 = "0.22"
+bytes = "1"
 cbc = { version = "0.1", features = ["alloc"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ciborium = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
 coset = "0.4"
 ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
 fips204 = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.2"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.12", features = ["hmac"] }
+percent-encoding = "2"
 rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rsa = { version = "0.9", features = ["sha1", "sha2"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -48,8 +70,12 @@ sha2 = "0.10"
 subtle = "2.6"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+toml = "0.8"
+tracing = "0.1"
 url = "2"
+webpki-roots = "1"
 xaes-256-gcm = "0.1"
 zeroize = { version = "1.8", features = ["derive"] }
 

@@ -213,6 +213,16 @@ impl BitwardenClient {
         options: &SyncOptions,
     ) -> Result<SyncReport, BitwardenError> {
         let sync = self.fetch_sync().await?;
+        Self::apply_sync_response(&sync, master_key, store, options)
+    }
+
+    /// Decrypts a fetched `SyncResponse` and writes all in-scope items into `store` synchronously.
+    pub fn apply_sync_response(
+        sync: &SyncResponse,
+        master_key: &SecretBytes,
+        store: &VaultStore,
+        options: &SyncOptions,
+    ) -> Result<SyncReport, BitwardenError> {
         let user_key = unlock_user_key(master_key, &sync.profile.key)?;
 
         let rsa_private_key = match &sync.profile.private_key {
@@ -304,7 +314,7 @@ impl BitwardenClient {
 
         store.set_sync_meta("user_id", &sync.profile.id)?;
         Ok(SyncReport {
-            user_id: sync.profile.id,
+            user_id: sync.profile.id.clone(),
             folders_decrypted,
             collections_decrypted,
             org_keys_unwrapped: org_keys.len(),

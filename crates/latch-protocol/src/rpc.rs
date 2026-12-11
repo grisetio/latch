@@ -135,10 +135,15 @@ pub struct AgentEnvelope {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AgentRequest {
     Catalog,
+    Status,
     RequestApproval {
         cap_id: CapId,
         verb: CapVerb,
         purpose: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        methods: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +166,43 @@ pub enum AgentRequest {
     },
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactedExecEnv {
+    pub env: BTreeMap<String, String>,
+    pub scrub_values: Vec<String>,
+}
+
+impl Zeroize for RedactedExecEnv {
+    fn zeroize(&mut self) {
+        for v in self.env.values_mut() {
+            v.zeroize();
+        }
+        self.env.clear();
+        for s in &mut self.scrub_values {
+            s.zeroize();
+        }
+        self.scrub_values.clear();
+    }
+}
+
+impl Drop for RedactedExecEnv {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for RedactedExecEnv {}
+
+impl fmt::Debug for RedactedExecEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&String> = self.env.keys().collect();
+        f.debug_struct("RedactedExecEnv")
+            .field("env_keys", &keys)
+            .field("scrub_values_count", &self.scrub_values.len())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentResponse {
     pub v: u32,
@@ -180,6 +222,18 @@ pub enum AgentResponsePayload {
     Catalog {
         entries: Vec<CatalogEntry>,
     },
+    Status {
+        locked: bool,
+        active_leases: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reverse_proxy_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward_proxy_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh_agent_socket: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_cert_pem: Option<String>,
+    },
     ApprovalPending {
         request_id: String,
         expires_at: i64,
@@ -190,6 +244,7 @@ pub enum AgentResponsePayload {
     Leases {
         leases: Vec<LeaseSummary>,
     },
+    ExecEnv(RedactedExecEnv),
     ReauthStarted {
         cap_id: CapId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,7 +293,14 @@ pub enum AdminRequest {
     Sync,
     Backup {
         output_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        material: Option<UnlockMaterial>,
     },
+    ImportBackup {
+        input_path: String,
+        material: UnlockMaterial,
+    },
+    ListLeases,
     RevokeLease {
         lease_id: String,
     },
@@ -246,7 +308,11 @@ pub enum AdminRequest {
         thread_id: String,
     },
     PolicyReload,
+    MarkOnboarded {
+        cap_id: CapId,
+    },
     AuditVerify,
+    Doctor,
     DeliverApproval {
         request_id: String,
         payload_b64url: String,

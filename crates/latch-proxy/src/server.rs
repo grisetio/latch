@@ -1,0 +1,1505 @@
+//! Dual Reverse HTTP Proxy and Forward HTTPS MITM Proxy built on `hyper` 1 + `tokio-rustls`.
+
+use crate::ca::SessionCa;
+use crate::error::ProxyError;
+use crate::redactor::{SecretRegistry, StreamingRedactor, scan_outbound_for_leaks};
+use crate::signers::aws::{AwsSignerConfig, sign_aws_request};
+use crate::signers::github_app::GitHubAppMinter;
+use crate::signers::oauth_capture::{CapturedOAuthTokens, inspect_and_capture};
+use crate::signers::oci::{OciSignerConfig, sign_oci_request};
+use crate::signers::tailscale::TailscaleOAuthExchanger;
+use crate::ssrf::{SsrfPolicy, resolve_and_connect};
+use bytes::Bytes;
+use futures_util::stream;
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE, HOST,
+    HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION, SET_COOKIE, TE, TRAILER,
+    TRANSFER_ENCODING, UPGRADE,
+};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt as _, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::client::conn::http1 as client_http1;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use latch_crypto::secret::SecretString;
+use latch_policy::{HttpPolicyRule, HttpRequestTarget, InjectionSlot, match_http_request};
+use latch_protocol::{CapId, CapVerb, DecisionCode};
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
+
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OAUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct AuthContext {
+    pub cap_id: CapId,
+    pub verb: CapVerb,
+    pub session_id: String,
+    pub dest_host: String,
+    pub method: String,
+    pub path: String,
+    pub header_slot: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthDecision {
+    pub allowed: bool,
+    pub decision: DecisionCode,
+    pub lease_id: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Authorization & audit hook implemented by `latchd` (backed by `CapTable` + `AuditLedger`).
+pub trait ProxyAuthorizer: Send + Sync {
+    fn authorize(&self, ctx: &AuthContext) -> AuthDecision;
+    fn record_event(&self, ctx: &AuthContext, decision: DecisionCode, lease_id: Option<String>);
+}
+
+/// Permissive authorizer for isolated unit tests of `latch-proxy`.
+#[derive(Default)]
+pub struct AllowAllAuthorizer;
+
+impl ProxyAuthorizer for AllowAllAuthorizer {
+    fn authorize(&self, _ctx: &AuthContext) -> AuthDecision {
+        AuthDecision {
+            allowed: true,
+            decision: DecisionCode::Ok,
+            lease_id: None,
+            message: None,
+        }
+    }
+
+    fn record_event(&self, _ctx: &AuthContext, _decision: DecisionCode, _lease_id: Option<String>) {
+    }
+}
+
+/// Action taken on OAuth capture events (e.g., resealing tokens into vault store).
+#[derive(Clone, Debug)]
+pub enum OAuthCaptureAction {
+    Captured(CapturedOAuthTokens),
+}
+
+pub type OAuthCaptureCallback = Arc<dyn Fn(&CapId, &CapturedOAuthTokens) + Send + Sync>;
+
+#[derive(Clone)]
+pub enum CredentialInjection {
+    /// Swaps an exact format-preserving placeholder (e.g. `sk-latch-...` or fake JWT) inside
+    /// the bound slot with the real secret value.
+    PlaceholderSwap {
+        secret_id: String,
+        placeholder: String,
+        slot: InjectionSlot,
+        secret: SecretString,
+    },
+    /// Unconditionally injects a header (`<prefix><secret>`), overwriting any incoming value.
+    InjectHeader {
+        secret_id: String,
+        header_name: String,
+        prefix: String,
+        secret: SecretString,
+    },
+    SignOci(OciSignerConfig),
+    SignAws(AwsSignerConfig),
+    GitHubApp(Arc<GitHubAppMinter>),
+    TailscaleOAuth(Arc<TailscaleOAuthExchanger>),
+    /// Pass-through (no credential injected; used for OAuth capture routes or strict auditing).
+    None,
+}
+
+impl std::fmt::Debug for CredentialInjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlaceholderSwap {
+                secret_id,
+                placeholder,
+                slot,
+                ..
+            } => f
+                .debug_struct("PlaceholderSwap")
+                .field("secret_id", secret_id)
+                .field("placeholder", placeholder)
+                .field("slot", slot)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::InjectHeader {
+                secret_id,
+                header_name,
+                prefix,
+                ..
+            } => f
+                .debug_struct("InjectHeader")
+                .field("secret_id", secret_id)
+                .field("header_name", header_name)
+                .field("prefix", prefix)
+                .field("secret", &"[REDACTED]")
+                .finish(),
+            Self::SignOci(cfg) => f.debug_tuple("SignOci").field(cfg).finish(),
+            Self::SignAws(cfg) => f.debug_tuple("SignAws").field(cfg).finish(),
+            Self::GitHubApp(m) => f.debug_tuple("GitHubApp").field(m).finish(),
+            Self::TailscaleOAuth(t) => f.debug_tuple("TailscaleOAuth").field(t).finish(),
+            Self::None => f.write_str("None"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ReverseRoute {
+    pub service_prefix: String,
+    pub cap_id: CapId,
+    pub verb: CapVerb,
+    pub policy: HttpPolicyRule,
+    pub injection: CredentialInjection,
+    /// When true, captures `access_token`/`refresh_token` in JSON responses and replaces with placeholders.
+    pub oauth_capture: bool,
+    /// When true, fail closed (502) on any 3xx redirect from upstream.
+    pub block_redirects: bool,
+    /// Optional path prefix prepended to upstream path.
+    pub upstream_base_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ForwardRoute {
+    pub cap_id: CapId,
+    pub verb: CapVerb,
+    pub policy: HttpPolicyRule,
+    pub injection: CredentialInjection,
+    pub oauth_capture: bool,
+    pub block_redirects: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProxyRoutingTable {
+    pub reverse_routes: HashMap<String, ReverseRoute>,
+    pub forward_routes: Vec<ForwardRoute>,
+    /// Non-credentialed hosts allowed for opaque CONNECT tunneling when `strict_mode` is true.
+    pub allowlisted_tunnel_hosts: HashSet<String>,
+    /// When true, CONNECT to hosts not in `forward_routes` or `allowlisted_tunnel_hosts` is denied.
+    pub strict_mode: bool,
+    /// When true, unmatched routes still scan responses for token-like fields and fail closed (502).
+    pub global_oauth_capture_guard: bool,
+}
+
+impl ProxyRoutingTable {
+    pub fn has_forward_mitm_host(&self, host: &str, port: u16) -> bool {
+        self.forward_routes
+            .iter()
+            .any(|r| r.policy.host.eq_ignore_ascii_case(host) && r.policy.port == port)
+    }
+
+    pub fn is_tunnel_allowlisted(&self, host: &str) -> bool {
+        let lower = host.to_ascii_lowercase();
+        self.allowlisted_tunnel_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&lower))
+    }
+}
+
+pub struct ProxySharedState {
+    pub routing: Arc<RwLock<ProxyRoutingTable>>,
+    pub secret_registry: Arc<RwLock<SecretRegistry>>,
+    pub ssrf_policy: SsrfPolicy,
+    pub upstream_tls: Arc<ClientConfig>,
+    pub session_ca: Arc<SessionCa>,
+    pub authorizer: Arc<dyn ProxyAuthorizer>,
+    pub oauth_capture_cb: Option<OAuthCaptureCallback>,
+}
+
+type ProxyBody = BoxBody<Bytes, std::io::Error>;
+
+fn full_body(data: impl Into<Bytes>) -> ProxyBody {
+    Full::new(data.into())
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+fn error_response(status: StatusCode, msg: impl Into<String>) -> Response<ProxyBody> {
+    let body = msg.into();
+    let mut resp = Response::new(full_body(body));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+pub struct RunningProxy {
+    pub local_addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl RunningProxy {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+    }
+}
+
+pub struct ReverseProxyServer;
+
+impl ReverseProxyServer {
+    pub async fn bind(
+        addr: SocketAddr,
+        state: Arc<ProxySharedState>,
+    ) -> Result<RunningProxy, ProxyError> {
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let join = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _peer)) = accept_res else {
+                            continue;
+                        };
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let st = Arc::clone(&st);
+                                async move {
+                                    Ok::<_, Infallible>(handle_reverse_request(st, req).await)
+                                }
+                            });
+                            let _ = server_http1::Builder::new()
+                                .preserve_header_case(false)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(RunningProxy {
+            local_addr,
+            shutdown_tx: Some(shutdown_tx),
+            join,
+        })
+    }
+}
+
+pub struct ForwardProxyServer;
+
+impl ForwardProxyServer {
+    pub async fn bind(
+        addr: SocketAddr,
+        state: Arc<ProxySharedState>,
+    ) -> Result<RunningProxy, ProxyError> {
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let join = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _peer)) = accept_res else {
+                            continue;
+                        };
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let st = Arc::clone(&st);
+                                async move {
+                                    Ok::<_, Infallible>(handle_forward_request(st, req).await)
+                                }
+                            });
+                            let _ = server_http1::Builder::new()
+                                .preserve_header_case(false)
+                                .serve_connection(io, svc)
+                                .with_upgrades()
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(RunningProxy {
+            local_addr,
+            shutdown_tx: Some(shutdown_tx),
+            join,
+        })
+    }
+}
+
+async fn handle_reverse_request(
+    state: Arc<ProxySharedState>,
+    req: Request<Incoming>,
+) -> Response<ProxyBody> {
+    let raw_path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    let trimmed = raw_path_and_query
+        .strip_prefix('/')
+        .unwrap_or(&raw_path_and_query);
+    let (service_name, rest_with_query) = match trimmed.split_once('/') {
+        Some((svc, rest)) => (svc.to_owned(), format!("/{rest}")),
+        None => {
+            if let Some((svc, q)) = trimmed.split_once('?') {
+                (svc.to_owned(), format!("/?{q}"))
+            } else {
+                (trimmed.to_owned(), "/".to_owned())
+            }
+        }
+    };
+
+    let (route, global_oauth_guard) = {
+        let Ok(guard) = state.routing.read() else {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "latch: proxy routing lock poisoned",
+            );
+        };
+        (
+            guard.reverse_routes.get(&service_name).cloned(),
+            guard.global_oauth_capture_guard,
+        )
+    };
+
+    let Some(route) = route else {
+        // Still run outbound leak scan even for unknown reverse routes!
+        let headers_vec = headers_to_vec(req.headers());
+        let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+        };
+        if let Ok(reg) = state.secret_registry.read()
+            && let Err(err @ ProxyError::SecretLeakBlocked(_)) = scan_outbound_for_leaks(
+                &reg,
+                &service_name,
+                &raw_path_and_query,
+                &headers_vec,
+                &body,
+                &HashSet::new(),
+                None,
+            )
+        {
+            return error_response(StatusCode::FORBIDDEN, format!("latch: {err}"));
+        }
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("latch: unknown proxy service `{service_name}`"),
+        );
+    };
+
+    let effective_path_and_query = if route.upstream_base_path.is_empty() {
+        rest_with_query
+    } else {
+        format!(
+            "{}{}",
+            route.upstream_base_path.trim_end_matches('/'),
+            rest_with_query
+        )
+    };
+
+    execute_guarded_proxy(
+        state,
+        req,
+        &route.cap_id,
+        route.verb,
+        &route.policy,
+        &route.injection,
+        &effective_path_and_query,
+        route.oauth_capture,
+        global_oauth_guard,
+        route.block_redirects,
+    )
+    .await
+}
+
+async fn handle_forward_request(
+    state: Arc<ProxySharedState>,
+    req: Request<Incoming>,
+) -> Response<ProxyBody> {
+    if req.method() == Method::CONNECT {
+        return handle_connect_tunnel(state, req).await;
+    }
+
+    // Plain HTTP forward proxy request: extract target from request URI (absolute-form)
+    let uri_str = req.uri().to_string();
+    let Ok(parsed_url) = url::Url::parse(&uri_str) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "latch: forward proxy requires absolute URI or CONNECT",
+        );
+    };
+    let Some(host) = parsed_url.host_str().map(str::to_owned) else {
+        return error_response(StatusCode::BAD_REQUEST, "latch: missing target host");
+    };
+    let port = parsed_url.port_or_known_default().unwrap_or(80);
+    let scheme = parsed_url.scheme().to_ascii_lowercase();
+    let path_and_query = match parsed_url.query() {
+        Some(q) => format!("{}?{q}", parsed_url.path()),
+        None => parsed_url.path().to_owned(),
+    };
+
+    let (matching_route, strict_mode, tunnel_allowed, global_oauth_guard) = {
+        let Ok(guard) = state.routing.read() else {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "latch: routing lock poisoned",
+            );
+        };
+        let route = guard
+            .forward_routes
+            .iter()
+            .find(|r| {
+                r.policy.scheme.eq_ignore_ascii_case(&scheme)
+                    && r.policy.host.eq_ignore_ascii_case(&host)
+                    && r.policy.port == port
+            })
+            .cloned();
+        (
+            route,
+            guard.strict_mode,
+            guard.is_tunnel_allowlisted(&host),
+            guard.global_oauth_capture_guard,
+        )
+    };
+
+    if let Some(route) = matching_route {
+        return execute_guarded_proxy(
+            state,
+            req,
+            &route.cap_id,
+            route.verb,
+            &route.policy,
+            &route.injection,
+            &path_and_query,
+            route.oauth_capture,
+            global_oauth_guard,
+            route.block_redirects,
+        )
+        .await;
+    }
+
+    // Non-configured host on plain HTTP forward proxy: ALWAYS run outbound leak scan first!
+    let method = req.method().clone();
+    let headers_vec = headers_to_vec(req.headers());
+    let mut headers = req.headers().clone();
+    let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+    };
+
+    if let Ok(reg) = state.secret_registry.read()
+        && let Err(err @ ProxyError::SecretLeakBlocked(_)) = scan_outbound_for_leaks(
+            &reg,
+            &host,
+            &uri_str,
+            &headers_vec,
+            &body,
+            &HashSet::new(),
+            None,
+        )
+    {
+        return error_response(StatusCode::FORBIDDEN, format!("latch: {err}"));
+    }
+
+    if strict_mode && !tunnel_allowed {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: forward proxy strict mode denies host `{host}:{port}`"),
+        );
+    }
+
+    strip_hop_by_hop_headers(&mut headers);
+    forward_single_http_request(
+        &state,
+        &scheme,
+        &host,
+        port,
+        &method,
+        &path_and_query,
+        headers,
+        body,
+        false,
+        global_oauth_guard,
+        false,
+        None,
+    )
+    .await
+}
+
+async fn handle_connect_tunnel(
+    state: Arc<ProxySharedState>,
+    req: Request<Incoming>,
+) -> Response<ProxyBody> {
+    let Some(authority) = req.uri().authority() else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "latch: CONNECT requires host:port authority",
+        );
+    };
+    let connect_host = authority.host().to_ascii_lowercase();
+    let connect_port = authority.port_u16().unwrap_or(443);
+
+    let (is_mitm, is_allowlisted, strict_mode) = {
+        let Ok(guard) = state.routing.read() else {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "latch: routing lock poisoned",
+            );
+        };
+        (
+            guard.has_forward_mitm_host(&connect_host, connect_port),
+            guard.is_tunnel_allowlisted(&connect_host),
+            guard.strict_mode,
+        )
+    };
+
+    if is_mitm {
+        let st = Arc::clone(&state);
+        let host_clone = connect_host.clone();
+        tokio::spawn(async move {
+            let Ok(upgraded) = hyper::upgrade::on(req).await else {
+                return;
+            };
+            let _ =
+                serve_mitm_connection(st, TokioIo::new(upgraded), host_clone, connect_port).await;
+        });
+        let mut resp = Response::new(full_body(Bytes::new()));
+        *resp.status_mut() = StatusCode::OK;
+        return resp;
+    }
+
+    if strict_mode && !is_allowlisted {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: CONNECT to `{connect_host}:{connect_port}` denied in strict mode"),
+        );
+    }
+
+    // Dial-time SSRF check BEFORE approving CONNECT tunnel!
+    let upstream_stream =
+        match resolve_and_connect(&connect_host, connect_port, &state.ssrf_policy).await {
+            Ok(s) => s,
+            Err(ProxyError::SsrfBlocked { ip, reason }) => {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    format!("latch: SSRF blocked `{connect_host}` ({ip}: {reason})"),
+                );
+            }
+            Err(e) => {
+                return error_response(StatusCode::BAD_GATEWAY, format!("latch: {e}"));
+            }
+        };
+
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(req).await else {
+            return;
+        };
+        let mut client_io = TokioIo::new(upgraded);
+        let mut upstream_io = upstream_stream;
+        let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+    });
+
+    let mut resp = Response::new(full_body(Bytes::new()));
+    *resp.status_mut() = StatusCode::OK;
+    resp
+}
+
+async fn serve_mitm_connection<IO>(
+    state: Arc<ProxySharedState>,
+    io: IO,
+    connect_host: String,
+    connect_port: u16,
+) -> Result<(), ProxyError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
+    let start_handshake = acceptor
+        .await
+        .map_err(|e| ProxyError::Tls(format!("MITM TLS ClientHello failed: {e}")))?;
+
+    let sni_host = start_handshake
+        .client_hello()
+        .server_name()
+        .map(str::to_ascii_lowercase);
+
+    // Enforce exact SNI == CONNECT host match (or accept IP literal if CONNECT host is an IP).
+    let connect_is_ip = connect_host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    match (&sni_host, connect_is_ip) {
+        (Some(sni), _) if sni.eq_ignore_ascii_case(&connect_host) => {}
+        (None, true) => {}
+        (other, _) => {
+            return Err(ProxyError::SniHostMismatch(format!(
+                "TLS SNI `{other:?}` does not match CONNECT host `{connect_host}`"
+            )));
+        }
+    }
+
+    let server_cfg = state.session_ca.server_config_for_host(&connect_host)?;
+    let tls_stream = start_handshake
+        .into_stream(server_cfg)
+        .await
+        .map_err(|e| ProxyError::Tls(format!("MITM TLS handshake failed: {e}")))?;
+
+    let bound_host = Arc::new(connect_host);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        let expected_host = Arc::clone(&bound_host);
+        async move {
+            Ok::<_, Infallible>(
+                handle_mitm_inner_request(st, req, &expected_host, connect_port).await,
+            )
+        }
+    });
+
+    let _ = server_http1::Builder::new()
+        .preserve_header_case(false)
+        .serve_connection(TokioIo::new(tls_stream), svc)
+        .await;
+    Ok(())
+}
+
+async fn handle_mitm_inner_request(
+    state: Arc<ProxySharedState>,
+    req: Request<Incoming>,
+    bound_host: &str,
+    bound_port: u16,
+) -> Response<ProxyBody> {
+    // Verify inner Host / :authority matches SNI & CONNECT host!
+    let inner_host_header = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(http::uri::Authority::as_str));
+
+    let Some(raw_host) = inner_host_header else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "latch: missing Host header in MITM request",
+        );
+    };
+    let (inner_host, inner_port_opt) = split_host_port(raw_host);
+    if !inner_host.eq_ignore_ascii_case(bound_host) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!(
+                "latch: inner Host `{inner_host}` does not match TLS SNI / CONNECT host `{bound_host}`"
+            ),
+        );
+    }
+    if let Some(p) = inner_port_opt
+        && p != bound_port
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: inner Host port {p} does not match CONNECT port {bound_port}"),
+        );
+    }
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    let (route_opt, global_oauth_guard) = {
+        let Ok(guard) = state.routing.read() else {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "latch: routing lock poisoned",
+            );
+        };
+        let matching = guard
+            .forward_routes
+            .iter()
+            .find(|r| r.policy.host.eq_ignore_ascii_case(bound_host) && r.policy.port == bound_port)
+            .cloned();
+        (matching, guard.global_oauth_capture_guard)
+    };
+
+    let Some(route) = route_opt else {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: no policy route bound to `{bound_host}:{bound_port}`"),
+        );
+    };
+
+    execute_guarded_proxy(
+        state,
+        req,
+        &route.cap_id,
+        route.verb,
+        &route.policy,
+        &route.injection,
+        &path_and_query,
+        route.oauth_capture,
+        global_oauth_guard,
+        route.block_redirects,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared guarded pipeline for reverse and forward MITM proxy routes"
+)]
+async fn execute_guarded_proxy(
+    state: Arc<ProxySharedState>,
+    req: Request<Incoming>,
+    cap_id: &CapId,
+    verb: CapVerb,
+    policy: &HttpPolicyRule,
+    injection: &CredentialInjection,
+    path_and_query: &str,
+    oauth_capture: bool,
+    global_oauth_guard: bool,
+    block_redirects: bool,
+) -> Response<ProxyBody> {
+    let method = req.method().clone();
+    let session_id = req
+        .headers()
+        .get("x-latch-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_default();
+
+    let canonical_url =
+        build_canonical_url(&policy.scheme, &policy.host, policy.port, path_and_query);
+    let headers_vec = headers_to_vec(req.headers());
+    let mut headers = req.headers().clone();
+    headers.remove("x-latch-session");
+    headers.remove("x-latch-lease");
+
+    let body = match collect_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(e) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()),
+    };
+
+    let action_hint = extract_action_hint(&headers, &body);
+    let slot_label = match &policy.slot {
+        InjectionSlot::Header(h) => Some(h.clone()),
+        InjectionSlot::BodyField(b) => Some(b.clone()),
+    };
+
+    let auth_ctx = AuthContext {
+        cap_id: cap_id.clone(),
+        verb,
+        session_id,
+        dest_host: policy.host.clone(),
+        method: method.as_str().to_owned(),
+        path: path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(p, _)| p)
+            .to_owned(),
+        header_slot: slot_label,
+    };
+
+    // 1. Outbound real-value leak scan BEFORE authorization or injection
+    if let Ok(reg) = state.secret_registry.read()
+        && let Err(err @ ProxyError::SecretLeakBlocked(_)) = scan_outbound_for_leaks(
+            &reg,
+            &policy.host,
+            &canonical_url,
+            &headers_vec,
+            &body,
+            &HashSet::new(),
+            None,
+        )
+    {
+        state
+            .authorizer
+            .record_event(&auth_ctx, DecisionCode::Denied, None);
+        return error_response(StatusCode::FORBIDDEN, format!("latch: {err}"));
+    }
+
+    // 2. Canonical HTTP policy matcher (smuggling, traversal, method override, minting denylist)
+    let target = HttpRequestTarget {
+        raw_url: canonical_url.clone(),
+        method: method.as_str().to_owned(),
+        headers: headers_vec,
+        slot: policy.slot.clone(),
+        action_hint,
+    };
+    if let Err(err) = match_http_request(policy, &target) {
+        let code = err.decision_code();
+        state.authorizer.record_event(&auth_ctx, code, None);
+        return error_response(StatusCode::FORBIDDEN, format!("latch: {code}: {err}"));
+    }
+
+    // 3. Capability / lease authorization
+    let auth_decision = state.authorizer.authorize(&auth_ctx);
+    if !auth_decision.allowed {
+        state
+            .authorizer
+            .record_event(&auth_ctx, auth_decision.decision, auth_decision.lease_id);
+        let msg = auth_decision
+            .message
+            .unwrap_or_else(|| auth_decision.decision.default_guidance().to_owned());
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: {}: {msg}", auth_decision.decision),
+        );
+    }
+
+    strip_hop_by_hop_headers(&mut headers);
+
+    // 4. Determine upstream dial target strictly from declarative policy (or AWS scope)
+    let mut dial_scheme = policy.scheme.clone();
+    let mut dial_host = policy.host.clone();
+    let mut dial_port = policy.port;
+    let default_port = if dial_scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let host_header_val = if dial_port == default_port {
+        dial_host.clone()
+    } else {
+        format!("{dial_host}:{dial_port}")
+    };
+    if let Ok(hv) = HeaderValue::from_str(&host_header_val) {
+        headers.insert(HOST, hv);
+    }
+
+    let mut body_out = body;
+    let mut injected_credential = false;
+
+    // 5. Apply credential injection or protocol-native signer
+    match injection {
+        CredentialInjection::PlaceholderSwap {
+            placeholder,
+            slot,
+            secret,
+            ..
+        } => {
+            injected_credential = true;
+            match slot {
+                InjectionSlot::Header(hdr_name) => {
+                    let Ok(name) = HeaderName::from_bytes(hdr_name.as_bytes()) else {
+                        return error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "latch: invalid header name in policy",
+                        );
+                    };
+                    let replaced =
+                        headers
+                            .get(&name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|existing| {
+                                if existing.contains(placeholder.as_str()) {
+                                    existing.replace(placeholder.as_str(), secret.as_str())
+                                } else {
+                                    existing.to_owned()
+                                }
+                            });
+                    if let Some(new_val) = replaced {
+                        match HeaderValue::from_str(&new_val) {
+                            Ok(hv) => {
+                                headers.insert(name, hv);
+                            }
+                            Err(_) => {
+                                return error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "latch: injected header value invalid",
+                                );
+                            }
+                        }
+                    }
+                }
+                InjectionSlot::BodyField(_) => {
+                    if let Ok(text) = std::str::from_utf8(&body_out)
+                        && text.contains(placeholder.as_str())
+                    {
+                        body_out = Bytes::from(
+                            text.replace(placeholder.as_str(), secret.as_str())
+                                .into_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+        CredentialInjection::InjectHeader {
+            header_name,
+            prefix,
+            secret,
+            ..
+        } => {
+            injected_credential = true;
+            let Ok(name) = HeaderName::from_bytes(header_name.as_bytes()) else {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "latch: invalid header name in policy",
+                );
+            };
+            let full_val = format!("{prefix}{}", secret.as_str());
+            match HeaderValue::from_str(&full_val) {
+                Ok(hv) => {
+                    headers.insert(name, hv);
+                }
+                Err(_) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "latch: invalid injected header value",
+                    );
+                }
+            }
+        }
+        CredentialInjection::SignOci(oci_cfg) => {
+            injected_credential = true;
+            if let Err(e) = sign_oci_request(
+                oci_cfg,
+                &method,
+                path_and_query,
+                &host_header_val,
+                &mut headers,
+                &body_out,
+            ) {
+                return error_response(StatusCode::BAD_GATEWAY, format!("latch: {e}"));
+            }
+        }
+        CredentialInjection::SignAws(aws_cfg) => {
+            injected_credential = true;
+            let (raw_path, raw_query) = match path_and_query.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (path_and_query, None),
+            };
+            match sign_aws_request(
+                aws_cfg,
+                &method,
+                raw_path,
+                raw_query,
+                &mut headers,
+                &body_out,
+            ) {
+                Ok((_scope, derived_aws_host)) => {
+                    if let Some(override_url) = &aws_cfg.endpoint_override {
+                        if let Ok(u) = url::Url::parse(override_url)
+                            && let Some(h) = u.host_str()
+                        {
+                            dial_scheme = u.scheme().to_owned();
+                            dial_host = h.to_owned();
+                            dial_port = u.port_or_known_default().unwrap_or(443);
+                        }
+                    } else {
+                        dial_scheme = "https".to_owned();
+                        dial_host = derived_aws_host;
+                        dial_port = 443;
+                    }
+                }
+                Err(e) => {
+                    return error_response(StatusCode::BAD_GATEWAY, format!("latch: {e}"));
+                }
+            }
+        }
+        CredentialInjection::GitHubApp(minter) => {
+            injected_credential = true;
+            match minter.get_installation_token().await {
+                Ok(tok) => {
+                    if let Ok(mut reg) = state.secret_registry.write() {
+                        reg.register(format!("gh-app-{}", cap_id.as_str()), &tok);
+                    }
+                    let val = format!("Bearer {}", tok.as_str());
+                    match HeaderValue::from_str(&val) {
+                        Ok(hv) => {
+                            headers.insert(AUTHORIZATION, hv);
+                        }
+                        Err(_) => {
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "latch: invalid GitHub token header",
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    return error_response(StatusCode::BAD_GATEWAY, format!("latch: {e}"));
+                }
+            }
+        }
+        CredentialInjection::TailscaleOAuth(exchanger) => {
+            injected_credential = true;
+            match exchanger.get_access_token().await {
+                Ok(tok) => {
+                    if let Ok(mut reg) = state.secret_registry.write() {
+                        reg.register(format!("ts-oauth-{}", cap_id.as_str()), &tok);
+                    }
+                    let val = format!("Bearer {}", tok.as_str());
+                    match HeaderValue::from_str(&val) {
+                        Ok(hv) => {
+                            headers.insert(AUTHORIZATION, hv);
+                        }
+                        Err(_) => {
+                            return error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "latch: invalid Tailscale token header",
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    return error_response(StatusCode::BAD_GATEWAY, format!("latch: {e}"));
+                }
+            }
+        }
+        CredentialInjection::None => {}
+    }
+
+    // 6. Force Accept-Encoding: identity on all injected requests so compressed bodies never bypass redaction
+    if injected_credential {
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+
+    state
+        .authorizer
+        .record_event(&auth_ctx, DecisionCode::Ok, auth_decision.lease_id);
+
+    forward_single_http_request(
+        &state,
+        &dial_scheme,
+        &dial_host,
+        dial_port,
+        &method,
+        path_and_query,
+        headers,
+        body_out,
+        oauth_capture,
+        global_oauth_guard,
+        block_redirects,
+        Some(cap_id),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single upstream forwarder shared by reverse and forward proxies"
+)]
+async fn forward_single_http_request(
+    state: &Arc<ProxySharedState>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    method: &Method,
+    path_and_query: &str,
+    mut headers: HeaderMap,
+    body: Bytes,
+    oauth_capture_matched: bool,
+    global_oauth_guard: bool,
+    block_redirects: bool,
+    cap_id: Option<&CapId>,
+) -> Response<ProxyBody> {
+    if !body.is_empty()
+        && !headers.contains_key(CONTENT_LENGTH)
+        && let Ok(hv) = HeaderValue::from_str(&body.len().to_string())
+    {
+        headers.insert(CONTENT_LENGTH, hv);
+    }
+
+    let tcp = match resolve_and_connect(host, port, &state.ssrf_policy).await {
+        Ok(s) => s,
+        Err(ProxyError::SsrfBlocked { ip, reason }) => {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                format!("latch: SSRF blocked `{host}` ({ip}: {reason})"),
+            );
+        }
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("latch: upstream dial failed: {e}"),
+            );
+        }
+    };
+
+    let Ok(uri) = path_and_query.parse::<Uri>() else {
+        return error_response(StatusCode::BAD_REQUEST, "latch: invalid upstream URI");
+    };
+    let mut req_builder = Request::builder().method(method.clone()).uri(uri);
+    for (k, v) in &headers {
+        req_builder = req_builder.header(k, v);
+    }
+    let Ok(out_req) = req_builder.body(Full::new(body)) else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "latch: failed to construct upstream request",
+        );
+    };
+
+    let upstream_resp = if scheme.eq_ignore_ascii_case("https") {
+        let server_name = match ServerName::try_from(host.to_owned()) {
+            Ok(sn) => sn,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: invalid TLS server name `{host}`"),
+                );
+            }
+        };
+        let connector = TlsConnector::from(Arc::clone(&state.upstream_tls));
+        let tls_stream = match connector.connect(server_name, tcp).await {
+            Ok(s) => s,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: upstream TLS handshake failed: {e}"),
+                );
+            }
+        };
+        let (mut sender, conn) = match client_http1::handshake(TokioIo::new(tls_stream)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: upstream HTTP/1 handshake failed: {e}"),
+                );
+            }
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        match sender.send_request(out_req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: upstream request failed: {e}"),
+                );
+            }
+        }
+    } else {
+        let (mut sender, conn) = match client_http1::handshake(TokioIo::new(tcp)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: upstream HTTP/1 handshake failed: {e}"),
+                );
+            }
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        match sender.send_request(out_req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("latch: upstream request failed: {e}"),
+                );
+            }
+        }
+    };
+
+    // Guard 1: Reject 206 Partial Content (prevents byte-range secret slicing bypasses)
+    let status = upstream_resp.status();
+    if status == StatusCode::PARTIAL_CONTENT {
+        return error_response(
+            StatusCode::BAD_GATEWAY,
+            "latch: upstream returned 206 Partial Content; rejected to protect secret redaction",
+        );
+    }
+
+    // Guard 2: Reject unrecognized Content-Encoding (only absent or `identity` allowed)
+    if let Some(ce) = upstream_resp.headers().get(CONTENT_ENCODING) {
+        let enc_str = ce.to_str().unwrap_or("").trim().to_ascii_lowercase();
+        if !enc_str.is_empty() && enc_str != "identity" {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                format!("latch: unrecognized upstream Content-Encoding `{enc_str}`; rejected"),
+            );
+        }
+    }
+
+    // Guard 3: Never auto-follow 3xx redirects; return 502 if configured or strip sensitive headers
+    let mut resp_headers = upstream_resp.headers().clone();
+    if status.is_redirection() {
+        if block_redirects {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "latch: upstream redirect blocked by policy",
+            );
+        }
+        resp_headers.remove(AUTHORIZATION);
+        resp_headers.remove(COOKIE);
+        resp_headers.remove(SET_COOKIE);
+        // Redact any secret leaking via Location header
+        if let Some(loc_val) = resp_headers.get(LOCATION).and_then(|v| v.to_str().ok())
+            && let Ok(reg) = state.secret_registry.read()
+        {
+            let mut red = reg.streaming_redactor();
+            let mut out = red.push_chunk(loc_val.as_bytes());
+            out.extend_from_slice(&red.finish());
+            if let Ok(clean) = String::from_utf8(out)
+                && let Ok(hv) = HeaderValue::from_str(&clean)
+            {
+                resp_headers.insert(LOCATION, hv);
+            }
+        }
+    }
+
+    strip_hop_by_hop_headers(&mut resp_headers);
+    redact_response_headers(&mut resp_headers, &state.secret_registry);
+
+    // Guard 4: OAuth capture/reseal mode (or global fail-closed guard)
+    if oauth_capture_matched || global_oauth_guard {
+        let body_bytes =
+            match collect_bounded_body(upstream_resp.into_body(), MAX_OAUTH_RESPONSE_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return error_response(StatusCode::BAD_GATEWAY, e.to_string()),
+            };
+        let scope_name = cap_id.map_or("unmatched", CapId::as_str);
+        match inspect_and_capture(scope_name, &body_bytes, oauth_capture_matched) {
+            Ok(captured) => {
+                if let Ok(mut reg) = state.secret_registry.write() {
+                    if let Some((ph, tok)) = &captured.captured.access_token {
+                        reg.register(ph.clone(), tok);
+                    }
+                    if let Some((ph, tok)) = &captured.captured.refresh_token {
+                        reg.register(ph.clone(), tok);
+                    }
+                }
+                if let (Some(cb), Some(cid)) = (&state.oauth_capture_cb, cap_id)
+                    && (captured.captured.access_token.is_some()
+                        || captured.captured.refresh_token.is_some())
+                {
+                    cb(cid, &captured.captured);
+                }
+
+                // Also pass through StreamingRedactor to mask any other registered secrets
+                let mut redactor = state
+                    .secret_registry
+                    .read()
+                    .map(|r| r.streaming_redactor())
+                    .unwrap_or_else(|_| StreamingRedactor::new(Vec::new()));
+                let mut final_bytes = redactor.push_chunk(&captured.rewritten_body);
+                final_bytes.extend_from_slice(&redactor.finish());
+
+                resp_headers.remove(CONTENT_LENGTH);
+                if let Ok(hv) = HeaderValue::from_str(&final_bytes.len().to_string()) {
+                    resp_headers.insert(CONTENT_LENGTH, hv);
+                }
+                let mut resp = Response::new(full_body(final_bytes));
+                *resp.status_mut() = status;
+                *resp.headers_mut() = resp_headers;
+                return resp;
+            }
+            Err(ProxyError::BadGateway(msg)) => {
+                return error_response(StatusCode::BAD_GATEWAY, format!("latch: {msg}"));
+            }
+            Err(e) => {
+                return error_response(StatusCode::BAD_GATEWAY, format!("latch: {e}"));
+            }
+        }
+    }
+
+    // Guard 5: Chunk-safe streaming response redactor
+    let redactor = state
+        .secret_registry
+        .read()
+        .map(|r| r.streaming_redactor())
+        .unwrap_or_else(|_| StreamingRedactor::new(Vec::new()));
+    resp_headers.remove(CONTENT_LENGTH);
+
+    let incoming_body = upstream_resp.into_body();
+    let redacted_stream = stream::unfold(
+        (incoming_body, redactor, false),
+        |(mut body, mut redactor, finished)| async move {
+            if finished {
+                return None;
+            }
+            loop {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            let emitted = redactor.push_chunk(&data);
+                            if !emitted.is_empty() {
+                                return Some((
+                                    Ok::<Frame<Bytes>, std::io::Error>(Frame::data(Bytes::from(
+                                        emitted,
+                                    ))),
+                                    (body, redactor, false),
+                                ));
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        return Some((
+                            Err(std::io::Error::other(e.to_string())),
+                            (body, redactor, true),
+                        ));
+                    }
+                    None => {
+                        let tail = redactor.finish();
+                        if !tail.is_empty() {
+                            return Some((
+                                Ok(Frame::data(Bytes::from(tail))),
+                                (body, redactor, true),
+                            ));
+                        }
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+
+    let boxed_body: ProxyBody = StreamBody::new(redacted_stream).boxed();
+    let mut resp = Response::new(boxed_body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = resp_headers;
+    resp
+}
+
+fn redact_response_headers(headers: &mut HeaderMap, registry: &Arc<RwLock<SecretRegistry>>) {
+    let Ok(reg) = registry.read() else {
+        return;
+    };
+    let needles = reg.all_needles();
+    if needles.is_empty() {
+        return;
+    }
+    let keys: Vec<HeaderName> = headers.keys().cloned().collect();
+    for key in keys {
+        let mut updated = Vec::new();
+        let mut changed = false;
+        for val in headers.get_all(&key) {
+            let raw = val.as_bytes();
+            let mut red = StreamingRedactor::new(needles.clone());
+            let mut out = red.push_chunk(raw);
+            out.extend_from_slice(&red.finish());
+            if out != raw {
+                changed = true;
+            }
+            if let Ok(hv) = HeaderValue::from_bytes(&out) {
+                updated.push(hv);
+            }
+        }
+        if changed {
+            headers.remove(&key);
+            for hv in updated {
+                headers.append(&key, hv);
+            }
+        }
+    }
+}
+
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let extra_names: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .filter_map(|tok| HeaderName::from_bytes(tok.trim().as_bytes()).ok())
+        .collect();
+
+    for name in [
+        CONNECTION,
+        HeaderName::from_static("keep-alive"),
+        PROXY_AUTHORIZATION,
+        HeaderName::from_static("proxy-authenticate"),
+        HeaderName::from_static("proxy-connection"),
+        TE,
+        TRAILER,
+        TRANSFER_ENCODING,
+        UPGRADE,
+    ] {
+        headers.remove(name);
+    }
+    for name in extra_names {
+        headers.remove(name);
+    }
+}
+
+async fn collect_bounded_body(body: Incoming, limit: usize) -> Result<Bytes, ProxyError> {
+    let mut out = Vec::new();
+    let mut body = body;
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| ProxyError::Http(e.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > limit {
+                return Err(ProxyError::Http(format!(
+                    "body exceeds maximum size of {limit} bytes"
+                )));
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+        .collect()
+}
+
+fn build_canonical_url(scheme: &str, host: &str, port: u16, path_and_query: &str) -> String {
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let path_norm = if path_and_query.starts_with('/') {
+        path_and_query.to_owned()
+    } else {
+        format!("/{path_and_query}")
+    };
+    if port == default_port {
+        format!("{scheme}://{host}{path_norm}")
+    } else {
+        format!("{scheme}://{host}:{port}{path_norm}")
+    }
+}
+
+fn split_host_port(authority: &str) -> (&str, Option<u16>) {
+    if let Some(bracket_rest) = authority.strip_prefix('[')
+        && let Some((ipv6, after)) = bracket_rest.split_once(']')
+    {
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        return (ipv6, port);
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => (authority, None),
+        },
+        None => (authority, None),
+    }
+}
+
+fn extract_action_hint(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    if let Some(target) = headers.get("x-amz-target").and_then(|v| v.to_str().ok()) {
+        return Some(target.to_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        for pair in text.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.eq_ignore_ascii_case("action")
+            {
+                return Some(v.to_owned());
+            }
+        }
+    }
+    None
+}

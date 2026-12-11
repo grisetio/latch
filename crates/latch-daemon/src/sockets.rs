@@ -1,0 +1,661 @@
+//! Three isolated Unix domain NDJSON socket servers (`agent.sock`, `betake.sock`, `admin.sock`)
+//! with OS peer credential enforcement via `latch-platform`.
+
+use crate::DaemonError;
+use crate::state::{DaemonState, PendingResolution, RequestOutcome};
+use chrono::Utc;
+use latch_platform::{PeerIdentity, current_uid, peer_identity, set_socket_permissions};
+use latch_policy::{AuditEvent, PolicyError};
+use latch_protocol::{
+    AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
+    AgentResponsePayload, BetakeRequest, DecisionCode, FillFailureCode, FillFailureResponse,
+    MAX_NDJSON_LINE_BYTES, RedactedExecEnv, decode_ndjson_line, encode_ndjson_line,
+};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, Debug)]
+pub enum SocketKind {
+    Agent,
+    Betake,
+    Admin,
+}
+
+pub struct RunningSocket {
+    pub path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl RunningSocket {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub async fn start_socket(
+    kind: SocketKind,
+    path: PathBuf,
+    mode: u32,
+    state: Arc<DaemonState>,
+) -> Result<RunningSocket, DaemonError> {
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    set_socket_permissions(&path, mode)?;
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accept_res = listener.accept() => {
+                    let Ok((stream, _addr)) = accept_res else {
+                        continue;
+                    };
+                    let peer = match peer_identity(&stream) {
+                        Ok(p) => p,
+                        Err(_) => continue,
+                    };
+                    if !is_peer_allowed(kind, &peer, &state) {
+                        continue;
+                    }
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let _ = serve_ndjson_connection(kind, stream, peer, st).await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(RunningSocket {
+        path,
+        shutdown_tx: Some(shutdown_tx),
+        join,
+    })
+}
+
+fn is_peer_allowed(kind: SocketKind, peer: &PeerIdentity, state: &DaemonState) -> bool {
+    let Ok(cfg) = state.config.read() else {
+        return false;
+    };
+    let my_uid = current_uid();
+    let allowlist = match kind {
+        SocketKind::Agent => &cfg.daemon.agent_allowed_uids,
+        SocketKind::Betake => &cfg.daemon.betake_allowed_uids,
+        SocketKind::Admin => &cfg.daemon.admin_allowed_uids,
+    };
+    if allowlist.is_empty() {
+        peer.uid == my_uid
+    } else {
+        allowlist.contains(&peer.uid) || peer.uid == my_uid
+    }
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+) -> Result<Option<String>, std::io::Error> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((MAX_NDJSON_LINE_BYTES + 2) as u64);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_NDJSON_LINE_BYTES + 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "NDJSON line exceeded 65536 byte limit",
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+    Ok(Some(text))
+}
+
+async fn serve_ndjson_connection(
+    kind: SocketKind,
+    stream: UnixStream,
+    peer: PeerIdentity,
+    state: Arc<DaemonState>,
+) -> Result<(), DaemonError> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    while let Some(line) = read_bounded_line(&mut reader).await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply_line = match kind {
+            SocketKind::Agent => handle_agent_line(&line, &peer, &state).await,
+            SocketKind::Betake => handle_betake_line(&line, &peer, &state),
+            SocketKind::Admin => handle_admin_line(&line, &peer, &state).await,
+        };
+        write_half.write_all(reply_line.as_bytes()).await?;
+        write_half.flush().await?;
+    }
+    Ok(())
+}
+
+async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
+    let env: AgentEnvelope = match decode_ndjson_line(line) {
+        Ok(e) => e,
+        Err(e) => {
+            let resp = AgentResponse {
+                v: 1,
+                id: "err".to_owned(),
+                code: DecisionCode::Denied,
+                request_id: None,
+                message: Some(format!("malformed agent request: {e}")),
+                payload: None,
+            };
+            return encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned());
+        }
+    };
+
+    let resp = match env.request {
+        AgentRequest::Catalog => AgentResponse {
+            v: 1,
+            id: env.id,
+            code: DecisionCode::Ok,
+            request_id: None,
+            message: None,
+            payload: Some(AgentResponsePayload::Catalog {
+                entries: state.catalog(),
+            }),
+        },
+        AgentRequest::Status => {
+            let locked = state.is_locked();
+            let active_leases = state.active_leases().len();
+            let reverse_proxy_addr = state
+                .bound_reverse_addr
+                .read()
+                .ok()
+                .and_then(|g| g.map(|a| a.to_string()));
+            let forward_proxy_addr = state
+                .bound_forward_addr
+                .read()
+                .ok()
+                .and_then(|g| g.map(|a| a.to_string()));
+            let ssh_agent_socket = state
+                .config
+                .read()
+                .ok()
+                .map(|c| c.daemon.ssh_agent_socket.display().to_string());
+            AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Ok,
+                request_id: None,
+                message: None,
+                payload: Some(AgentResponsePayload::Status {
+                    locked,
+                    active_leases,
+                    reverse_proxy_addr,
+                    forward_proxy_addr,
+                    ssh_agent_socket,
+                    ca_cert_pem: Some(state.session_ca.ca_cert_pem().to_owned()),
+                }),
+            }
+        }
+        AgentRequest::RequestApproval {
+            cap_id,
+            verb,
+            purpose: _,
+            host,
+            methods,
+            ttl_secs,
+            max_uses,
+        } => {
+            if state.is_locked() {
+                AgentResponse {
+                    v: 1,
+                    id: env.id,
+                    code: DecisionCode::BrokerDown,
+                    request_id: None,
+                    message: Some("vault is locked; run `latch vault unlock`".to_owned()),
+                    payload: None,
+                }
+            } else {
+                match state.request_capability(
+                    peer.uid,
+                    &env.session_id,
+                    cap_id,
+                    verb,
+                    host,
+                    methods,
+                    ttl_secs,
+                    max_uses,
+                ) {
+                    Ok(RequestOutcome::Granted(lease)) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: DecisionCode::Ok,
+                        request_id: None,
+                        message: None,
+                        payload: Some(AgentResponsePayload::LeaseGranted { lease }),
+                    },
+                    Ok(RequestOutcome::Pending {
+                        request_id,
+                        expires_at,
+                    }) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: DecisionCode::NeedsApproval,
+                        request_id: Some(request_id.clone()),
+                        message: Some(format!(
+                            "hardware approval required; run `latch wait {request_id}`"
+                        )),
+                        payload: Some(AgentResponsePayload::ApprovalPending {
+                            request_id,
+                            expires_at,
+                        }),
+                    },
+                    Ok(RequestOutcome::Cooldown { remaining_secs }) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: DecisionCode::Denied,
+                        request_id: None,
+                        message: Some(format!(
+                            "recent denial cooldown active ({remaining_secs}s remaining)"
+                        )),
+                        payload: None,
+                    },
+                    Err(PolicyError::PendingOnboarding(cid)) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: DecisionCode::NoCapability,
+                        request_id: None,
+                        message: Some(format!(
+                            "pending_onboarding: capability `{cid}` requires human secret onboarding"
+                        )),
+                        payload: None,
+                    },
+                    Err(e) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: e.decision_code(),
+                        request_id: None,
+                        message: Some(e.to_string()),
+                        payload: None,
+                    },
+                }
+            }
+        }
+        AgentRequest::WaitApproval {
+            request_id,
+            timeout_secs,
+        } => match state.wait_for_approval(&request_id, timeout_secs).await {
+            PendingResolution::Approved(lease) => AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Ok,
+                request_id: Some(request_id),
+                message: None,
+                payload: Some(AgentResponsePayload::LeaseGranted { lease }),
+            },
+            PendingResolution::Denied(reason) => AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Denied,
+                request_id: Some(request_id),
+                message: Some(reason),
+                payload: None,
+            },
+            PendingResolution::Expired | PendingResolution::Pending => AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Expired,
+                request_id: Some(request_id),
+                message: Some("approval request timed out or expired".to_owned()),
+                payload: None,
+            },
+        },
+        AgentRequest::LeaseStatus { lease_id } => {
+            let mut leases = state.active_leases();
+            if let Some(lid) = lease_id {
+                leases.retain(|l| l.lease_id == lid);
+            }
+            AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Ok,
+                request_id: None,
+                message: None,
+                payload: Some(AgentResponsePayload::Leases { leases }),
+            }
+        }
+        AgentRequest::ExecEnv {
+            cap_ids,
+            command: _,
+        } => {
+            if state.is_locked() {
+                AgentResponse {
+                    v: 1,
+                    id: env.id,
+                    code: DecisionCode::BrokerDown,
+                    request_id: None,
+                    message: Some("vault is locked".to_owned()),
+                    payload: None,
+                }
+            } else {
+                match state.resolve_exec_env(peer.uid, &env.session_id, &cap_ids) {
+                    Ok((env_map, scrub_values)) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: DecisionCode::Ok,
+                        request_id: None,
+                        message: None,
+                        payload: Some(AgentResponsePayload::ExecEnv(RedactedExecEnv {
+                            env: env_map,
+                            scrub_values,
+                        })),
+                    },
+                    Err(e) => AgentResponse {
+                        v: 1,
+                        id: env.id,
+                        code: e.decision_code(),
+                        request_id: None,
+                        message: Some(e.to_string()),
+                        payload: None,
+                    },
+                }
+            }
+        }
+        AgentRequest::Reauth { cap_id } => {
+            state.append_audit(AuditEvent {
+                seq: 0,
+                timestamp_unix: Utc::now().timestamp(),
+                thread_id: env.session_id.clone(),
+                caller_uid: peer.uid,
+                session_id: env.session_id,
+                cap_id: cap_id.as_str().to_owned(),
+                dest_host: None,
+                method: Some("reauth".to_owned()),
+                path_template: None,
+                header_slot: None,
+                decision: DecisionCode::Ok,
+                lease_id: None,
+                approving_key_id: None,
+            });
+            AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Ok,
+                request_id: None,
+                message: Some("reauth session initiated".to_owned()),
+                payload: Some(AgentResponsePayload::ReauthStarted {
+                    cap_id,
+                    expires_at: Some(Utc::now().timestamp().saturating_add(3600)),
+                }),
+            }
+        }
+    };
+
+    encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
+}
+
+fn handle_betake_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
+    let req: BetakeRequest = match decode_ndjson_line(line) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = FillFailureResponse {
+                v: 1,
+                id: "err".to_owned(),
+                ok: false,
+                code: FillFailureCode::BrokerError,
+                request_id: None,
+                message: format!("malformed betake request: {e}"),
+                candidates: Vec::new(),
+            };
+            return encode_ndjson_line(&err).unwrap_or_else(|_| "{}\n".to_owned());
+        }
+    };
+
+    match req {
+        BetakeRequest::ListForOrigin(r) => match state.betake_list_for_origin(&r) {
+            Ok(resp) => encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned()),
+            Err(err) => encode_ndjson_line(&err).unwrap_or_else(|_| "{}\n".to_owned()),
+        },
+        BetakeRequest::ResolveFill(r) => {
+            let resp = state.betake_resolve_fill(peer.uid, &r);
+            encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
+        }
+        BetakeRequest::ResolvePasskey(r) => {
+            let resp = state.betake_resolve_passkey(peer.uid, &r);
+            encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
+        }
+        BetakeRequest::ReadDomainCookies(r) => {
+            let err = FillFailureResponse {
+                v: 1,
+                id: r.id,
+                ok: false,
+                code: FillFailureCode::Forbidden,
+                request_id: None,
+                message: "read_domain_cookies is served by betake-broker, not latchd".to_owned(),
+                candidates: Vec::new(),
+            };
+            encode_ndjson_line(&err).unwrap_or_else(|_| "{}\n".to_owned())
+        }
+    }
+}
+
+async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
+    let env: AdminEnvelope = match decode_ndjson_line(line) {
+        Ok(e) => e,
+        Err(e) => {
+            let resp = AdminResponse {
+                v: 1,
+                id: "err".to_owned(),
+                code: DecisionCode::Denied,
+                message: Some(format!("malformed admin request: {e}")),
+                details: BTreeMap::new(),
+            };
+            return encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned());
+        }
+    };
+
+    let resp = match env.request {
+        AdminRequest::Unlock { material } => {
+            match state.unlock_with_passphrase(&material.passphrase) {
+                Ok(()) => ok_admin(env.id, "vault unlocked", BTreeMap::new()),
+                Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
+            }
+        }
+        AdminRequest::Lock => {
+            let wiped = state.lock_vault();
+            let mut details = BTreeMap::new();
+            details.insert("leases_wiped".to_owned(), serde_json::json!(wiped));
+            ok_admin(env.id, "vault locked and leases wiped", details)
+        }
+        AdminRequest::Sync => match state.sync_bitwarden().await {
+            Ok(report) => {
+                let mut details = BTreeMap::new();
+                details.insert("user_id".to_owned(), serde_json::json!(report.user_id));
+                details.insert(
+                    "items_synced".to_owned(),
+                    serde_json::json!(report.items_synced),
+                );
+                details.insert(
+                    "items_skipped_out_of_scope".to_owned(),
+                    serde_json::json!(report.items_skipped_out_of_scope),
+                );
+                ok_admin(env.id, "bitwarden vault synced", details)
+            }
+            Err(e) => err_admin(env.id, DecisionCode::BrokerDown, e.to_string()),
+        },
+        AdminRequest::Backup {
+            output_path,
+            material,
+        } => {
+            let pass = material.as_ref().map(|m| m.passphrase.as_str());
+            match state.export_backup(Path::new(&output_path), pass) {
+                Ok(bytes) => {
+                    let mut details = BTreeMap::new();
+                    details.insert("bytes_written".to_owned(), serde_json::json!(bytes));
+                    ok_admin(env.id, "encrypted backup exported", details)
+                }
+                Err(e) => err_admin(env.id, DecisionCode::BrokerDown, e.to_string()),
+            }
+        }
+        AdminRequest::ImportBackup {
+            input_path,
+            material,
+        } => match state.import_backup(Path::new(&input_path), &material.passphrase) {
+            Ok(count) => {
+                let mut details = BTreeMap::new();
+                details.insert("items_imported".to_owned(), serde_json::json!(count));
+                ok_admin(env.id, "encrypted backup imported", details)
+            }
+            Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
+        },
+        AdminRequest::ListLeases => {
+            let leases = state.active_leases();
+            let mut details = BTreeMap::new();
+            details.insert("leases".to_owned(), serde_json::json!(leases));
+            ok_admin(env.id, "active leases", details)
+        }
+        AdminRequest::RevokeLease { lease_id } => {
+            let revoked = state
+                .cap_table
+                .lock()
+                .map(|mut t| t.revoke_lease(&lease_id))
+                .unwrap_or(0);
+            state.append_audit(AuditEvent {
+                seq: 0,
+                timestamp_unix: Utc::now().timestamp(),
+                thread_id: "admin".to_owned(),
+                caller_uid: peer.uid,
+                session_id: "admin".to_owned(),
+                cap_id: "admin.revoke_lease".to_owned(),
+                dest_host: None,
+                method: Some("revoke_lease".to_owned()),
+                path_template: None,
+                header_slot: None,
+                decision: DecisionCode::LeaseRevoked,
+                lease_id: Some(lease_id),
+                approving_key_id: None,
+            });
+            let mut details = BTreeMap::new();
+            details.insert("revoked_count".to_owned(), serde_json::json!(revoked));
+            ok_admin(env.id, "lease revoked", details)
+        }
+        AdminRequest::RevokeThread { thread_id } => {
+            // Unsigned revocation is always permitted immediately on thread settle!
+            let revoked = state
+                .cap_table
+                .lock()
+                .map(|mut t| t.revoke_thread(&thread_id))
+                .unwrap_or(0);
+            state.append_audit(AuditEvent {
+                seq: 0,
+                timestamp_unix: Utc::now().timestamp(),
+                thread_id: thread_id.clone(),
+                caller_uid: peer.uid,
+                session_id: thread_id,
+                cap_id: "admin.revoke_thread".to_owned(),
+                dest_host: None,
+                method: Some("revoke_thread".to_owned()),
+                path_template: None,
+                header_slot: None,
+                decision: DecisionCode::LeaseRevoked,
+                lease_id: None,
+                approving_key_id: None,
+            });
+            let mut details = BTreeMap::new();
+            details.insert("revoked_count".to_owned(), serde_json::json!(revoked));
+            ok_admin(env.id, "thread leases revoked", details)
+        }
+        AdminRequest::PolicyReload => match state.reload_policy() {
+            Ok(count) => {
+                let mut details = BTreeMap::new();
+                details.insert("rules_loaded".to_owned(), serde_json::json!(count));
+                ok_admin(env.id, "policy reloaded live", details)
+            }
+            Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
+        },
+        AdminRequest::MarkOnboarded { cap_id } => match state.mark_capability_onboarded(&cap_id) {
+            Ok(()) => ok_admin(env.id, "capability activated live", BTreeMap::new()),
+            Err(e) => err_admin(env.id, DecisionCode::NoCapability, e.to_string()),
+        },
+        AdminRequest::AuditVerify => match state.audit_verify() {
+            Ok(summary) => {
+                let mut details = BTreeMap::new();
+                details.insert(
+                    "entries_verified".to_owned(),
+                    serde_json::json!(summary.entries_verified),
+                );
+                details.insert("head_hash".to_owned(), serde_json::json!(summary.head_hash));
+                ok_admin(env.id, "audit chain verified", details)
+            }
+            Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
+        },
+        AdminRequest::Doctor => {
+            let mut details = BTreeMap::new();
+            details.insert("locked".to_owned(), serde_json::json!(state.is_locked()));
+            details.insert(
+                "active_leases".to_owned(),
+                serde_json::json!(state.active_leases().len()),
+            );
+            details.insert(
+                "catalog_rules".to_owned(),
+                serde_json::json!(state.catalog().len()),
+            );
+            let audit_ok = state.audit_verify().is_ok();
+            details.insert("audit_chain_ok".to_owned(), serde_json::json!(audit_ok));
+            if let Ok(cfg) = state.config.read() {
+                let keys_ok = crate::elevation::load_verified_enrolled_keys(&cfg)
+                    .map(|k| k.len())
+                    .ok();
+                details.insert("enrolled_keys".to_owned(), serde_json::json!(keys_ok));
+            }
+            ok_admin(env.id, "doctor check complete", details)
+        }
+        AdminRequest::DeliverApproval {
+            request_id,
+            payload_b64url,
+            response,
+        } => match state.deliver_signed_approval(&request_id, &payload_b64url, &response) {
+            Ok(lease) => {
+                let mut details = BTreeMap::new();
+                details.insert("lease".to_owned(), serde_json::json!(lease));
+                ok_admin(env.id, "approval verified and lease granted", details)
+            }
+            Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
+        },
+    };
+
+    encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
+}
+
+fn ok_admin(id: String, msg: &str, details: BTreeMap<String, serde_json::Value>) -> AdminResponse {
+    AdminResponse {
+        v: 1,
+        id,
+        code: DecisionCode::Ok,
+        message: Some(msg.to_owned()),
+        details,
+    }
+}
+
+fn err_admin(id: String, code: DecisionCode, msg: String) -> AdminResponse {
+    AdminResponse {
+        v: 1,
+        id,
+        code,
+        message: Some(msg),
+        details: BTreeMap::new(),
+    }
+}
