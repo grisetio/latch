@@ -1,0 +1,545 @@
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post, put};
+use axum::{Form, Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use latch_bitwarden::{
+    BitwardenClient, BitwardenError, CipherField, CipherLogin, CipherLoginUri, ClientConfig,
+    CreateCipherRequest, DecryptedField, DecryptedLogin, PreloginRequest, PreloginResponse,
+    SyncCipher, SyncCollection, SyncFolder, SyncOptions, SyncOrganization, SyncProfile,
+    SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem, load_cached_item,
+};
+use latch_crypto::bitwarden::{
+    RsaCipherType, SymmetricKey, encrypt_type2, encrypt_v2_data_envelope, wrap_rsa_key,
+};
+use latch_crypto::kdf::{
+    KdfPolicy, KdfSpec, derive_master_key_with_policy, derive_master_password_hash,
+    stretch_master_key,
+};
+use latch_crypto::secret::SecretString;
+use latch_crypto::store::{VaultMasterKey, VaultStore};
+use rand::rngs::OsRng;
+use rsa::pkcs8::EncodePrivateKey as _;
+use rsa::{RsaPrivateKey, RsaPublicKey};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct MockState {
+    email: String,
+    expected_password_hash: String,
+    api_client_id: String,
+    api_client_secret: String,
+    expected_bearer: String,
+    sync_response: SyncResponse,
+    ciphers_by_id: HashMap<String, SyncCipher>,
+    observed_auth_headers: Vec<(Option<String>, Option<String>, Option<String>)>,
+}
+
+async fn handle_prelogin(
+    State(_state): State<Arc<Mutex<MockState>>>,
+    Json(_req): Json<PreloginRequest>,
+) -> Json<PreloginResponse> {
+    Json(PreloginResponse {
+        kdf: 1, // Argon2id
+        kdf_iterations: 2,
+        kdf_memory: Some(4), // 4 MiB in fast test policy
+        kdf_parallelism: Some(1),
+    })
+}
+
+async fn handle_token(
+    State(state): State<Arc<Mutex<MockState>>>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Result<Json<TokenResponse>, (StatusCode, String)> {
+    let mut guard = state.lock().await;
+    let client_name = headers
+        .get("bitwarden-client-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let device_type = headers
+        .get("device-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let auth_email = headers
+        .get("auth-email")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    guard
+        .observed_auth_headers
+        .push((client_name, device_type, auth_email.clone()));
+
+    let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
+    match grant {
+        "password" => {
+            let expected_b64 = URL_SAFE_NO_PAD.encode(guard.email.as_bytes());
+            if auth_email.as_deref() != Some(expected_b64.as_str()) {
+                return Err((StatusCode::BAD_REQUEST, "missing auth-email".to_owned()));
+            }
+            if form.get("password").map(String::as_str)
+                != Some(guard.expected_password_hash.as_str())
+            {
+                return Err((StatusCode::UNAUTHORIZED, "bad password hash".to_owned()));
+            }
+        }
+        "client_credentials" => {
+            if form.get("client_id").map(String::as_str) != Some(guard.api_client_id.as_str())
+                || form.get("client_secret").map(String::as_str)
+                    != Some(guard.api_client_secret.as_str())
+            {
+                return Err((StatusCode::UNAUTHORIZED, "bad api key".to_owned()));
+            }
+        }
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unsupported grant: {other}"),
+            ));
+        }
+    }
+
+    Ok(Json(TokenResponse {
+        access_token: guard.expected_bearer.clone(),
+        expires_in: 3600,
+        token_type: "Bearer".to_owned(),
+        refresh_token: Some("refresh-tok".to_owned()),
+        key: Some(guard.sync_response.profile.key.clone()),
+        private_key: guard.sync_response.profile.private_key.clone(),
+        kdf: Some(1),
+        kdf_iterations: Some(2),
+        kdf_memory: Some(4),
+        kdf_parallelism: Some(1),
+    }))
+}
+
+async fn handle_sync(
+    State(state): State<Arc<Mutex<MockState>>>,
+    headers: HeaderMap,
+) -> Result<Json<SyncResponse>, (StatusCode, String)> {
+    let guard = state.lock().await;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", guard.expected_bearer) {
+        return Err((StatusCode::UNAUTHORIZED, "bad bearer".to_owned()));
+    }
+    Ok(Json(guard.sync_response.clone()))
+}
+
+async fn handle_create_cipher(
+    State(state): State<Arc<Mutex<MockState>>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCipherRequest>,
+) -> Result<Json<SyncCipher>, (StatusCode, String)> {
+    let mut guard = state.lock().await;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", guard.expected_bearer) {
+        return Err((StatusCode::UNAUTHORIZED, "bad bearer".to_owned()));
+    }
+    if req.encrypted_for.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "missing encryptedFor".to_owned()));
+    }
+    let id = "cipher-created-1".to_owned();
+    let created = SyncCipher {
+        id: id.clone(),
+        cipher_type: req.cipher_type,
+        revision_date: "2026-12-11T01:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: req.organization_id,
+        folder_id: req.folder_id,
+        collection_ids: req.collection_ids,
+        key: req.key,
+        data: req.data,
+        name: req.name,
+        notes: req.notes,
+        login: req.login,
+        fields: req.fields,
+    };
+    guard.ciphers_by_id.insert(id, created.clone());
+    Ok(Json(created))
+}
+
+async fn handle_update_cipher(
+    State(state): State<Arc<Mutex<MockState>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateCipherRequest>,
+) -> Result<Json<SyncCipher>, (StatusCode, String)> {
+    let mut guard = state.lock().await;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", guard.expected_bearer) {
+        return Err((StatusCode::UNAUTHORIZED, "bad bearer".to_owned()));
+    }
+    let Some(existing) = guard.ciphers_by_id.get(&id) else {
+        return Err((StatusCode::NOT_FOUND, "not found".to_owned()));
+    };
+    if existing.revision_date != req.revision_date {
+        return Err((
+            StatusCode::CONFLICT,
+            serde_json::json!({ "revisionDate": existing.revision_date }).to_string(),
+        ));
+    }
+    let updated = SyncCipher {
+        id: id.clone(),
+        cipher_type: req.cipher_type,
+        revision_date: "2026-12-11T02:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: req.organization_id,
+        folder_id: req.folder_id,
+        collection_ids: req.collection_ids,
+        key: req.key,
+        data: req.data,
+        name: req.name,
+        notes: req.notes,
+        login: req.login,
+        fields: req.fields,
+    };
+    guard.ciphers_by_id.insert(id, updated.clone());
+    Ok(Json(updated))
+}
+
+#[tokio::test]
+async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
+    let email = "kgriset@example.com";
+    let password = SecretString::from("master-pass-12345");
+    let test_kdf_policy = KdfPolicy::custom_for_tests(1_000, 1024, 1);
+
+    let master_key = derive_master_key_with_policy(
+        password.as_bytes(),
+        email,
+        KdfSpec::Argon2id {
+            iterations: 2,
+            memory_kib: 4 * 1024,
+            parallelism: 1,
+        },
+        test_kdf_policy,
+    )?;
+    let password_hash = derive_master_password_hash(&master_key, password.as_bytes())?;
+    let stretched = stretch_master_key(&master_key)?;
+
+    // User v1 symmetric key (64 bytes) wrapped with stretched master key (Type 2)
+    let user_key = SymmetricKey::generate_v1()?;
+    let protected_user_key = encrypt_type2(
+        stretched.enc_key(),
+        stretched.mac_key(),
+        user_key.to_secret_bytes().as_slice(),
+    )?;
+
+    // User RSA-2048 keypair; private key PKCS#8 DER encrypted with user_key
+    let mut rng = OsRng;
+    let rsa_priv = RsaPrivateKey::new(&mut rng, 2048)?;
+    let rsa_pub = RsaPublicKey::from(&rsa_priv);
+    let rsa_priv_der = rsa_priv.to_pkcs8_der()?;
+    let protected_priv_key = user_key.encrypt(rsa_priv_der.as_bytes())?;
+
+    // Organization symmetric key (v1 64-byte) wrapped with RSA OAEP-SHA256 (Type 6)
+    let org_v1_key = SymmetricKey::generate_v1()?;
+    let wrapped_org_v1_key = wrap_rsa_key(
+        &rsa_pub,
+        RsaCipherType::OaepSha256,
+        org_v1_key.to_secret_bytes().as_slice(),
+    )?;
+
+    // Second organization symmetric key (v2 32-byte) wrapped with RSA OAEP-SHA1 (Type 4)
+    let org_v2_key = SymmetricKey::generate_v2()?;
+    let wrapped_org_v2_key = wrap_rsa_key(
+        &rsa_pub,
+        RsaCipherType::OaepSha1,
+        org_v2_key.to_secret_bytes().as_slice(),
+    )?;
+
+    // Cipher 1: v1 login inside allowed collection `col-agents` with `browser_fillable`
+    let cipher_v1 = SyncCipher {
+        id: "cipher-v1-in-scope".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-10T10:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: Some("org-v1".to_owned()),
+        folder_id: Some("folder-1".to_owned()),
+        collection_ids: vec!["col-agents".to_owned()],
+        key: None,
+        data: None,
+        name: Some(org_v1_key.encrypt(b"Cloudflare Console")?),
+        notes: Some(org_v1_key.encrypt(b"billing account")?),
+        login: Some(CipherLogin {
+            username: Some(org_v1_key.encrypt(b"ops@example.com")?),
+            password: Some(org_v1_key.encrypt(b"cf-password-v1")?),
+            totp: Some(org_v1_key.encrypt(b"JBSWY3DPEHPK3PXP")?),
+            uris: vec![CipherLoginUri {
+                uri: Some(org_v1_key.encrypt(b"https://dash.cloudflare.com")?),
+                r#match: Some(1),
+            }],
+            fido2_credentials: Vec::new(),
+        }),
+        fields: vec![CipherField {
+            name: Some(org_v1_key.encrypt(b"latch.browser_fillable")?),
+            value: Some(org_v1_key.encrypt(b"true")?),
+            field_type: 0,
+        }],
+    };
+
+    // Cipher 2: v2 Type 7 COSE `data` envelope inside allowed collection `col-agents`
+    let v2_payload = serde_json::json!({
+        "name": "Prod API Token (v2)",
+        "notes": "rotated monthly",
+        "login": {
+            "username": "svc-agent",
+            "password": "v2-cose-secret-value",
+            "totp": null,
+            "uris": ["https://api.example.com"],
+            "passkeys": []
+        },
+        "fields": []
+    });
+    let (v2_wrapped_item_key, v2_data_env) = encrypt_v2_data_envelope(
+        &org_v2_key,
+        b"cipher-v2-in-scope",
+        &serde_json::to_vec(&v2_payload)?,
+    )?;
+    let cipher_v2 = SyncCipher {
+        id: "cipher-v2-in-scope".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-10T11:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: Some("org-v2".to_owned()),
+        folder_id: None,
+        collection_ids: vec!["col-agents".to_owned()],
+        key: Some(v2_wrapped_item_key),
+        data: Some(v2_data_env),
+        name: None,
+        notes: None,
+        login: None,
+        fields: Vec::new(),
+    };
+
+    // Cipher 3: OUT OF SCOPE personal/private collection — must NEVER be synced to agent store!
+    let cipher_private = SyncCipher {
+        id: "cipher-personal-secret".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-10T12:00:00Z".to_owned(),
+        deleted_date: None,
+        organization_id: Some("org-v1".to_owned()),
+        folder_id: None,
+        collection_ids: vec!["col-human-only".to_owned()],
+        key: None,
+        data: None,
+        name: Some(org_v1_key.encrypt(b"Bank Vault")?),
+        notes: None,
+        login: Some(CipherLogin {
+            username: Some(org_v1_key.encrypt(b"human")?),
+            password: Some(org_v1_key.encrypt(b"bank-secret")?),
+            totp: None,
+            uris: Vec::new(),
+            fido2_credentials: Vec::new(),
+        }),
+        fields: Vec::new(),
+    };
+
+    let sync_response = SyncResponse {
+        profile: SyncProfile {
+            id: "user-uuid-1".to_owned(),
+            email: email.to_owned(),
+            key: protected_user_key,
+            private_key: Some(protected_priv_key),
+            organizations: vec![
+                SyncOrganization {
+                    id: "org-v1".to_owned(),
+                    name: "Org V1".to_owned(),
+                    key: wrapped_org_v1_key,
+                },
+                SyncOrganization {
+                    id: "org-v2".to_owned(),
+                    name: "Org V2".to_owned(),
+                    key: wrapped_org_v2_key,
+                },
+            ],
+        },
+        folders: vec![SyncFolder {
+            id: "folder-1".to_owned(),
+            name: user_key.encrypt(b"Infrastructure")?,
+            revision_date: "2026-12-10T09:00:00Z".to_owned(),
+        }],
+        collections: vec![
+            SyncCollection {
+                id: "col-agents".to_owned(),
+                organization_id: "org-v1".to_owned(),
+                name: org_v1_key.encrypt(b"Agent Secrets")?,
+            },
+            SyncCollection {
+                id: "col-human-only".to_owned(),
+                organization_id: "org-v1".to_owned(),
+                name: org_v1_key.encrypt(b"Human Only")?,
+            },
+        ],
+        ciphers: vec![cipher_v1, cipher_v2, cipher_private],
+    };
+
+    let state = Arc::new(Mutex::new(MockState {
+        email: email.to_owned(),
+        expected_password_hash: password_hash,
+        api_client_id: "user.client-123".to_owned(),
+        api_client_secret: "api-secret-xyz".to_owned(),
+        expected_bearer: "mock-jwt-token".to_owned(),
+        sync_response,
+        ciphers_by_id: HashMap::new(),
+        observed_auth_headers: Vec::new(),
+    }));
+
+    let app = Router::new()
+        .route("/identity/accounts/prelogin", post(handle_prelogin))
+        .route("/identity/connect/token", post(handle_token))
+        .route("/api/sync", get(handle_sync))
+        .route("/api/ciphers", post(handle_create_cipher))
+        .route("/api/ciphers/{id}", put(handle_update_cipher))
+        .with_state(Arc::clone(&state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let mut cfg = ClientConfig::new(format!("http://{addr}"), "device-test-001");
+    cfg.kdf_policy = test_kdf_policy;
+    let mut client = BitwardenClient::new(cfg)?;
+
+    // 1. Test personal API key login
+    let api_tok = client
+        .login_api_key("user.client-123", &SecretString::from("api-secret-xyz"))
+        .await?;
+    assert_eq!(api_tok.token_type, "Bearer");
+
+    // 2. Test password grant login (verifies prelogin + auth-email + Bitwarden headers)
+    let (_pw_tok, derived_mk) = client.login_password(email, &password).await?;
+    assert_eq!(derived_mk, master_key);
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.observed_auth_headers.len(), 2);
+        let second = guard
+            .observed_auth_headers
+            .get(1)
+            .ok_or("missing header log")?;
+        assert_eq!(second.0.as_deref(), Some("cli"));
+        assert_eq!(second.1.as_deref(), Some("21"));
+        assert!(second.2.is_some());
+    }
+
+    // 3. Sync v1 & v2 items into encrypted SQLite VaultStore, strictly scoped to `col-agents`
+    let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    let options = SyncOptions {
+        allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+    };
+    let report = client
+        .sync_into_store(&derived_mk, &store, &options)
+        .await?;
+    assert_eq!(report.folders_decrypted, 1);
+    assert_eq!(report.collections_decrypted, 2);
+    assert_eq!(report.org_keys_unwrapped, 2);
+    assert_eq!(report.items_synced, 2);
+    assert_eq!(report.items_skipped_out_of_scope, 1);
+
+    // 4. Test cipher creation + revisionDate conflict detection
+    let new_item = VaultItem {
+        id: "cipher-created-1".to_owned(),
+        cipher_type: 1,
+        revision_date: String::new(),
+        organization_id: Some("org-v2".to_owned()),
+        folder_id: None,
+        collection_ids: vec!["col-agents".to_owned()],
+        browser_fillable: false,
+        name: "Onboarded Secret".to_owned(),
+        notes: Some("zero-yaml".to_owned()),
+        login: Some(DecryptedLogin {
+            username: Some("bot".to_owned()),
+            password: Some("onboarded-token".to_owned()),
+            totp: None,
+            uris: vec!["https://api.github.com".to_owned()],
+            passkeys: Vec::new(),
+        }),
+        fields: vec![DecryptedField {
+            name: "env".to_owned(),
+            value: "prod".to_owned(),
+            field_type: 0,
+        }],
+    };
+    let created = client
+        .create_cipher_v2(&org_v2_key, "user-uuid-1", &new_item)
+        .await?;
+    assert_eq!(created.revision_date, "2026-12-11T01:00:00Z");
+
+    // Stale revisionDate must return RevisionConflict
+    let conflict = client
+        .update_cipher_v2(
+            &org_v2_key,
+            "user-uuid-1",
+            "1999-01-01T00:00:00Z",
+            &new_item,
+        )
+        .await;
+    assert!(matches!(
+        conflict,
+        Err(BitwardenError::RevisionConflict { .. })
+    ));
+
+    // Matching revisionDate succeeds
+    let updated = client
+        .update_cipher_v2(
+            &org_v2_key,
+            "user-uuid-1",
+            &created.revision_date,
+            &new_item,
+        )
+        .await?;
+    assert_eq!(updated.revision_date, "2026-12-11T02:00:00Z");
+
+    // 5. Tamper rejection test: corrupt v2 ciphertext in mock server and verify sync rejects it
+    {
+        let mut guard = state.lock().await;
+        if let Some(c) = guard.sync_response.ciphers.get_mut(1) {
+            c.data = Some("7.AAAAAAAAAAAAAAAAAAAAAA==".to_owned());
+        }
+    }
+    let tampered_sync = client.sync_into_store(&derived_mk, &store, &options).await;
+    assert!(matches!(tampered_sync, Err(BitwardenError::Crypto(_))));
+
+    // 6. Shut down the server completely and prove offline cache reads work!
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+
+    let cached_v1 = load_cached_item(&store, "cipher-v1-in-scope")?.ok_or("missing v1 item")?;
+    assert_eq!(cached_v1.name, "Cloudflare Console");
+    assert!(cached_v1.browser_fillable);
+    assert_eq!(
+        cached_v1.login.as_ref().and_then(|l| l.password.as_deref()),
+        Some("cf-password-v1")
+    );
+
+    let cached_v2 = load_cached_item(&store, "cipher-v2-in-scope")?.ok_or("missing v2 item")?;
+    assert_eq!(cached_v2.name, "Prod API Token (v2)");
+    assert!(!cached_v2.browser_fillable);
+    assert_eq!(
+        cached_v2.login.as_ref().and_then(|l| l.password.as_deref()),
+        Some("v2-cose-secret-value")
+    );
+
+    // Out-of-scope personal item MUST NOT exist in the agent cache!
+    assert!(load_cached_item(&store, "cipher-personal-secret")?.is_none());
+    Ok(())
+}

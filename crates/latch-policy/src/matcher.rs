@@ -1,0 +1,660 @@
+//! Strict canonical HTTP policy matcher, credential-minting denylist, and exact origin matcher.
+
+use latch_protocol::DecisionCode;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use url::Url;
+
+const METHOD_OVERRIDE_HEADERS: [&str; 3] = [
+    "x-http-method-override",
+    "x-method-override",
+    "x-http-method",
+];
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum MatchError {
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+    #[error("smuggling or traversal pattern rejected: {0}")]
+    SmugglingRejected(&'static str),
+    #[error("scheme mismatch: expected `{expected}`, got `{actual}`")]
+    SchemeMismatch { expected: String, actual: String },
+    #[error("host mismatch: expected `{expected}`, got `{actual}`")]
+    HostMismatch { expected: String, actual: String },
+    #[error("port mismatch: expected {expected}, got {actual}")]
+    PortMismatch { expected: u16, actual: u16 },
+    #[error("HTTP method `{0}` not allowed by rule")]
+    MethodNotAllowed(String),
+    #[error("path `{0}` does not match rule glob")]
+    PathMismatch(String),
+    #[error("injection slot mismatch")]
+    SlotMismatch,
+    #[error("blocked by built-in credential-minting denylist: {0}")]
+    CredentialMintingDenied(&'static str),
+    #[error("invalid origin `{0}`: {1}")]
+    InvalidOrigin(String, &'static str),
+    #[error("origin mismatch: `{left}` != `{right}`")]
+    OriginMismatch { left: String, right: String },
+}
+
+impl MatchError {
+    pub const fn decision_code(&self) -> DecisionCode {
+        match self {
+            Self::InvalidOrigin(_, _) | Self::OriginMismatch { .. } => DecisionCode::OriginMismatch,
+            Self::InvalidUrl(_)
+            | Self::SmugglingRejected(_)
+            | Self::SchemeMismatch { .. }
+            | Self::HostMismatch { .. }
+            | Self::PortMismatch { .. }
+            | Self::MethodNotAllowed(_)
+            | Self::PathMismatch(_)
+            | Self::SlotMismatch
+            | Self::CredentialMintingDenied(_) => DecisionCode::PathDenied,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectionSlot {
+    Header(String),
+    BodyField(String),
+}
+
+impl InjectionSlot {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Header(a), Self::Header(b)) => a.eq_ignore_ascii_case(b),
+            (Self::BodyField(a), Self::BodyField(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpPolicyRule {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub methods: Vec<String>,
+    pub path_glob: String,
+    pub slot: InjectionSlot,
+    #[serde(default)]
+    pub allow_credential_minting: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpRequestTarget {
+    pub raw_url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub slot: InjectionSlot,
+    /// Optional action name (e.g. AWS IAM/STS `Action` parameter extracted from form/query).
+    pub action_hint: Option<String>,
+}
+
+/// Validates a raw HTTP request against smuggling rules, credential-minting denylist,
+/// and exact `(scheme, host, port, method, canonical path glob, slot)` rule constraints.
+pub fn match_http_request(
+    rule: &HttpPolicyRule,
+    req: &HttpRequestTarget,
+) -> Result<(), MatchError> {
+    reject_method_override_headers(&req.headers)?;
+    reject_raw_url_smuggling(&req.raw_url)?;
+
+    let parsed = Url::parse(&req.raw_url).map_err(|e| MatchError::InvalidUrl(e.to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(MatchError::SmugglingRejected("userinfo in URL"));
+    }
+    if parsed.fragment().is_some() {
+        return Err(MatchError::SmugglingRejected("fragment in URL"));
+    }
+
+    let scheme = parsed.scheme();
+    if !scheme.eq_ignore_ascii_case(&rule.scheme) {
+        return Err(MatchError::SchemeMismatch {
+            expected: rule.scheme.clone(),
+            actual: scheme.to_owned(),
+        });
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| MatchError::InvalidUrl("missing host".to_owned()))?;
+    if !host.eq_ignore_ascii_case(&rule.host) {
+        return Err(MatchError::HostMismatch {
+            expected: rule.host.clone(),
+            actual: host.to_owned(),
+        });
+    }
+
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| MatchError::InvalidUrl("unknown default port".to_owned()))?;
+    if port != rule.port {
+        return Err(MatchError::PortMismatch {
+            expected: rule.port,
+            actual: port,
+        });
+    }
+
+    let method = req.method.to_ascii_uppercase();
+    if !rule.methods.iter().any(|m| m.eq_ignore_ascii_case(&method)) {
+        return Err(MatchError::MethodNotAllowed(method));
+    }
+
+    let path = parsed.path();
+    reject_path_traversal(path)?;
+
+    if !rule.allow_credential_minting {
+        check_credential_minting_denylist(
+            &method,
+            path,
+            parsed.query(),
+            req.action_hint.as_deref(),
+        )?;
+    }
+
+    if !path_glob_matches(&rule.path_glob, path) {
+        return Err(MatchError::PathMismatch(path.to_owned()));
+    }
+
+    if !rule.slot.matches(&req.slot) {
+        return Err(MatchError::SlotMismatch);
+    }
+
+    Ok(())
+}
+
+fn reject_method_override_headers(headers: &[(String, String)]) -> Result<(), MatchError> {
+    for (name, _) in headers {
+        let lower = name.to_ascii_lowercase();
+        if METHOD_OVERRIDE_HEADERS.contains(&lower.as_str()) {
+            return Err(MatchError::SmugglingRejected(
+                "HTTP method override header forbidden",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_raw_url_smuggling(raw_url: &str) -> Result<(), MatchError> {
+    if raw_url
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(MatchError::SmugglingRejected(
+            "control character or whitespace in URL",
+        ));
+    }
+    if raw_url.contains('#') {
+        return Err(MatchError::SmugglingRejected("URL fragment `#` rejected"));
+    }
+    if raw_url.contains('\\') {
+        return Err(MatchError::SmugglingRejected("backslash `\\` rejected"));
+    }
+
+    // Isolate the raw path+query portion (after scheme://authority) for strict inspection.
+    let Some((_, after_scheme)) = raw_url.split_once("://") else {
+        return Err(MatchError::InvalidUrl("missing scheme://".to_owned()));
+    };
+    let path_and_query = match after_scheme.find('/') {
+        Some(idx) => after_scheme.get(idx..).unwrap_or(""),
+        None => "",
+    };
+    let raw_path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query, |(p, _)| p);
+
+    if raw_path.contains(';') {
+        return Err(MatchError::SmugglingRejected(
+            "semicolon matrix parameter `;` rejected",
+        ));
+    }
+    if raw_path.contains("..") {
+        return Err(MatchError::SmugglingRejected(
+            "path traversal `..` rejected",
+        ));
+    }
+
+    let lower_path = raw_path.to_ascii_lowercase();
+    if lower_path.contains("%2e") {
+        return Err(MatchError::SmugglingRejected("encoded dot `%2e` rejected"));
+    }
+    if lower_path.contains("%2f") {
+        return Err(MatchError::SmugglingRejected(
+            "encoded slash `%2f` rejected",
+        ));
+    }
+    if lower_path.contains("%5c") {
+        return Err(MatchError::SmugglingRejected(
+            "encoded backslash `%5c` rejected",
+        ));
+    }
+    if lower_path.contains("%25") {
+        return Err(MatchError::SmugglingRejected(
+            "double percent-encoding `%25` rejected",
+        ));
+    }
+    if lower_path.contains("%3b") {
+        return Err(MatchError::SmugglingRejected(
+            "encoded semicolon `%3b` rejected",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_path_traversal(path: &str) -> Result<(), MatchError> {
+    if path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(MatchError::SmugglingRejected("dot path segment rejected"));
+    }
+    Ok(())
+}
+
+fn check_credential_minting_denylist(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    action_hint: Option<&str>,
+) -> Result<(), MatchError> {
+    let normalized_path = path.trim_end_matches('/');
+    if method == "POST" {
+        if normalized_path == "/user/keys" {
+            return Err(MatchError::CredentialMintingDenied("POST /user/keys"));
+        }
+        if normalized_path == "/user/gpg_keys" {
+            return Err(MatchError::CredentialMintingDenied("POST /user/gpg_keys"));
+        }
+        if normalized_path == "/user/ssh_signing_keys" {
+            return Err(MatchError::CredentialMintingDenied(
+                "POST /user/ssh_signing_keys",
+            ));
+        }
+        if normalized_path == "/authorizations" {
+            return Err(MatchError::CredentialMintingDenied("POST /authorizations"));
+        }
+        if normalized_path == "/client/v4/user/tokens" {
+            return Err(MatchError::CredentialMintingDenied(
+                "POST /client/v4/user/tokens",
+            ));
+        }
+    }
+
+    const DENIED_ACTIONS: [&str; 6] = [
+        "iam:createaccesskey",
+        "createaccesskey",
+        "iam:createloginprofile",
+        "createloginprofile",
+        "iam:createuser",
+        "sts:getfederationtoken",
+    ];
+
+    if let Some(hint) = action_hint {
+        let lower = hint.to_ascii_lowercase();
+        if DENIED_ACTIONS.contains(&lower.as_str()) {
+            return Err(MatchError::CredentialMintingDenied("iam:CreateAccessKey"));
+        }
+    }
+
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.eq_ignore_ascii_case("action")
+            {
+                let lower = v.to_ascii_lowercase();
+                if DENIED_ACTIONS.contains(&lower.as_str()) {
+                    return Err(MatchError::CredentialMintingDenied("iam:CreateAccessKey"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Segment-aware canonical path glob matcher:
+/// - `*` matches any characters within a single path segment (never crosses `/`).
+/// - `**` matches zero or more path segments.
+pub fn path_glob_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    match_segments(&pat_segs, &path_segs)
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            let pat_rest = pat.get(1..).unwrap_or(&[]);
+            if match_segments(pat_rest, path) {
+                return true;
+            }
+            if let Some(path_rest) = path.get(1..) {
+                return match_segments(pat, path_rest);
+            }
+            false
+        }
+        (Some(&p), Some(&s)) => {
+            segment_wildcard_matches(p, s)
+                && match_segments(pat.get(1..).unwrap_or(&[]), path.get(1..).unwrap_or(&[]))
+        }
+        _ => false,
+    }
+}
+
+fn segment_wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p_bytes = pattern.as_bytes();
+    let t_bytes = text.as_bytes();
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t_bytes.len() {
+        if pi < p_bytes.len() && p_bytes[pi] == t_bytes[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p_bytes.len() && p_bytes[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p_bytes.len() && p_bytes[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p_bytes.len()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OriginPolicy {
+    /// Only enable in local test configs; production requires `https://`.
+    pub allow_loopback_http: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl ParsedOrigin {
+    fn parse(raw: &str, policy: OriginPolicy) -> Result<Self, MatchError> {
+        if raw.contains('#') || raw.contains('?') {
+            return Err(MatchError::InvalidOrigin(
+                raw.to_owned(),
+                "origin must not contain query or fragment",
+            ));
+        }
+        let parsed = Url::parse(raw)
+            .map_err(|_| MatchError::InvalidOrigin(raw.to_owned(), "malformed URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(MatchError::InvalidOrigin(
+                raw.to_owned(),
+                "origin must not contain userinfo",
+            ));
+        }
+        if parsed.path() != "/" && !parsed.path().is_empty() {
+            return Err(MatchError::InvalidOrigin(
+                raw.to_owned(),
+                "origin must not contain a path",
+            ));
+        }
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| MatchError::InvalidOrigin(raw.to_owned(), "missing host"))?
+            .to_ascii_lowercase();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| MatchError::InvalidOrigin(raw.to_owned(), "missing port"))?;
+
+        let scheme_ok = match scheme.as_str() {
+            "https" => true,
+            "http" => policy.allow_loopback_http && (host == "127.0.0.1" || host == "localhost"),
+            _ => false,
+        };
+        if !scheme_ok {
+            return Err(MatchError::InvalidOrigin(
+                raw.to_owned(),
+                "origin scheme must be https (or loopback http in test mode)",
+            ));
+        }
+
+        Ok(Self { scheme, host, port })
+    }
+}
+
+/// Exact `(scheme, host, port)` origin matcher for `betake` blind-fill (never loose base-domain matching).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OriginMatcher {
+    policy: OriginPolicy,
+}
+
+impl OriginMatcher {
+    pub const fn new(policy: OriginPolicy) -> Self {
+        Self { policy }
+    }
+
+    pub fn verify_exact_origin(
+        &self,
+        expected_origin: &str,
+        actual_origin: &str,
+    ) -> Result<(), MatchError> {
+        let exp = ParsedOrigin::parse(expected_origin, self.policy)?;
+        let act = ParsedOrigin::parse(actual_origin, self.policy)?;
+        if exp != act {
+            return Err(MatchError::OriginMismatch {
+                left: expected_origin.to_owned(),
+                right: actual_origin.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates all four origins involved in a `betake` `resolve_fill` request.
+    pub fn verify_blind_fill_origins(
+        &self,
+        credential_origin: &str,
+        page_origin: &str,
+        frame_origin: &str,
+        form_action_origin: &str,
+    ) -> Result<(), MatchError> {
+        self.verify_exact_origin(credential_origin, page_origin)?;
+        self.verify_exact_origin(credential_origin, frame_origin)?;
+        self.verify_exact_origin(credential_origin, form_action_origin)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cf_rule() -> HttpPolicyRule {
+        HttpPolicyRule {
+            scheme: "https".to_owned(),
+            host: "api.cloudflare.com".to_owned(),
+            port: 443,
+            methods: vec!["POST".to_owned(), "PUT".to_owned()],
+            path_glob: "/client/v4/zones/*/dns_records*".to_owned(),
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            allow_credential_minting: false,
+        }
+    }
+
+    #[test]
+    fn allows_valid_canonical_request() {
+        let req = HttpRequestTarget {
+            raw_url: "https://api.cloudflare.com/client/v4/zones/abc123/dns_records".to_owned(),
+            method: "POST".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            slot: InjectionSlot::Header("authorization".to_owned()),
+            action_hint: None,
+        };
+        assert!(match_http_request(&cf_rule(), &req).is_ok());
+    }
+
+    #[test]
+    fn rejects_all_smuggling_and_traversal_vectors() {
+        let rule = cf_rule();
+        let bad_urls = [
+            "https://api.cloudflare.com/client/v4/zones/abc/../user/tokens",
+            "https://api.cloudflare.com/client/v4/zones/%2e%2e/user/tokens",
+            "https://api.cloudflare.com/client/v4/zones/a%2fb/dns_records",
+            "https://api.cloudflare.com/client/v4/zones/a\\b/dns_records",
+            "https://api.cloudflare.com/client/v4/zones/a%5cb/dns_records",
+            "https://api.cloudflare.com/client/v4/zones/abc;admin/dns_records",
+            "https://api.cloudflare.com/client/v4/zones/%252e%252e/dns_records",
+            "https://api.cloudflare.com/client/v4/zones/abc/dns_records#frag",
+        ];
+        for url in bad_urls {
+            let req = HttpRequestTarget {
+                raw_url: url.to_owned(),
+                method: "POST".to_owned(),
+                headers: Vec::new(),
+                slot: InjectionSlot::Header("Authorization".to_owned()),
+                action_hint: None,
+            };
+            assert!(
+                matches!(
+                    match_http_request(&rule, &req),
+                    Err(MatchError::SmugglingRejected(_))
+                ),
+                "expected smuggling rejection for {url}"
+            );
+        }
+
+        // Method override header smuggling
+        let override_req = HttpRequestTarget {
+            raw_url: "https://api.cloudflare.com/client/v4/zones/abc/dns_records".to_owned(),
+            method: "POST".to_owned(),
+            headers: vec![("X-HTTP-Method-Override".to_owned(), "DELETE".to_owned())],
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            action_hint: None,
+        };
+        assert!(matches!(
+            match_http_request(&rule, &override_req),
+            Err(MatchError::SmugglingRejected(_))
+        ));
+    }
+
+    #[test]
+    fn blocks_credential_minting_unless_explicitly_overridden() {
+        let mut gh_rule = HttpPolicyRule {
+            scheme: "https".to_owned(),
+            host: "api.github.com".to_owned(),
+            port: 443,
+            methods: vec!["POST".to_owned()],
+            path_glob: "/user/**".to_owned(),
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            allow_credential_minting: false,
+        };
+
+        for path in ["/user/keys", "/user/gpg_keys"] {
+            let req = HttpRequestTarget {
+                raw_url: format!("https://api.github.com{path}"),
+                method: "POST".to_owned(),
+                headers: Vec::new(),
+                slot: InjectionSlot::Header("Authorization".to_owned()),
+                action_hint: None,
+            };
+            assert!(matches!(
+                match_http_request(&gh_rule, &req),
+                Err(MatchError::CredentialMintingDenied(_))
+            ));
+        }
+
+        // AWS IAM CreateAccessKey blocked
+        let aws_rule = HttpPolicyRule {
+            scheme: "https".to_owned(),
+            host: "iam.amazonaws.com".to_owned(),
+            port: 443,
+            methods: vec!["POST".to_owned()],
+            path_glob: "/".to_owned(),
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            allow_credential_minting: false,
+        };
+        let iam_req = HttpRequestTarget {
+            raw_url: "https://iam.amazonaws.com/?Action=CreateAccessKey".to_owned(),
+            method: "POST".to_owned(),
+            headers: Vec::new(),
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            action_hint: Some("iam:CreateAccessKey".to_owned()),
+        };
+        assert!(matches!(
+            match_http_request(&aws_rule, &iam_req),
+            Err(MatchError::CredentialMintingDenied(_))
+        ));
+
+        // Explicit override allows it
+        gh_rule.allow_credential_minting = true;
+        let allowed_req = HttpRequestTarget {
+            raw_url: "https://api.github.com/user/keys".to_owned(),
+            method: "POST".to_owned(),
+            headers: Vec::new(),
+            slot: InjectionSlot::Header("Authorization".to_owned()),
+            action_hint: None,
+        };
+        assert!(match_http_request(&gh_rule, &allowed_req).is_ok());
+    }
+
+    #[test]
+    fn origin_matcher_enforces_exact_scheme_host_port() {
+        let strict = OriginMatcher::new(OriginPolicy {
+            allow_loopback_http: false,
+        });
+        assert!(
+            strict
+                .verify_blind_fill_origins(
+                    "https://example.com",
+                    "https://example.com:443",
+                    "https://example.com",
+                    "https://example.com"
+                )
+                .is_ok()
+        );
+
+        // Subdomain MUST NOT match base domain
+        assert!(
+            strict
+                .verify_exact_origin("https://example.com", "https://sub.example.com")
+                .is_err()
+        );
+
+        // Different port MUST NOT match
+        assert!(
+            strict
+                .verify_exact_origin("https://example.com", "https://example.com:8443")
+                .is_err()
+        );
+
+        // HTTP rejected in production mode
+        assert!(
+            strict
+                .verify_exact_origin("http://127.0.0.1:8080", "http://127.0.0.1:8080")
+                .is_err()
+        );
+
+        // HTTP loopback allowed only when explicitly enabled in test mode
+        let test_mode = OriginMatcher::new(OriginPolicy {
+            allow_loopback_http: true,
+        });
+        assert!(
+            test_mode
+                .verify_exact_origin("http://127.0.0.1:8080", "http://127.0.0.1:8080")
+                .is_ok()
+        );
+        assert!(
+            test_mode
+                .verify_exact_origin("http://example.com", "http://example.com")
+                .is_err()
+        );
+    }
+}
