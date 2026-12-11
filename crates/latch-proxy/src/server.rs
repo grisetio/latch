@@ -213,11 +213,19 @@ impl ProxyRoutingTable {
     }
 }
 
+pub struct CapturedOAuthEntry {
+    pub cap_id: String,
+    pub host_lower: String,
+    pub secret: SecretString,
+}
+
+pub type OAuthTokenMap = HashMap<String, CapturedOAuthEntry>;
+
 pub struct ProxySharedState {
     pub routing: Arc<RwLock<ProxyRoutingTable>>,
     pub secret_registry: Arc<RwLock<SecretRegistry>>,
-    /// Maps captured `latch_oauth_*` placeholder -> `(host_lowercase, real_secret)`.
-    pub oauth_tokens: Arc<RwLock<HashMap<String, (String, SecretString)>>>,
+    /// Maps captured `latch_oauth_*` placeholder -> `(cap_id, host_lowercase, real_secret)`.
+    pub oauth_tokens: Arc<RwLock<OAuthTokenMap>>,
     pub ssrf_policy: SsrfPolicy,
     pub upstream_tls: Arc<ClientConfig>,
     pub session_ca: Arc<SessionCa>,
@@ -1184,19 +1192,21 @@ async fn execute_guarded_proxy(
         CredentialInjection::None => {}
     }
 
-    // S17: Swap back any captured `latch_oauth_*` placeholders bound to this target host inside `policy.slot`
+    // S17 + S27: Swap back captured `latch_oauth_*` placeholders bound to BOTH this cap_id and target host inside `policy.slot`.
     let host_key = policy.host.to_ascii_lowercase();
-    let captured_for_host: Vec<(String, SecretString)> = state
+    let captured_for_cap: Vec<(String, SecretString)> = state
         .oauth_tokens
         .read()
         .map(|m| {
             m.iter()
-                .filter(|(_, (h, _))| *h == host_key)
-                .map(|(ph, (_, sec))| (ph.clone(), sec.clone()))
+                .filter(|(_, entry)| {
+                    entry.cap_id == cap_id.as_str() && entry.host_lower == host_key
+                })
+                .map(|(ph, entry)| (ph.clone(), entry.secret.clone()))
                 .collect()
         })
         .unwrap_or_default();
-    if !captured_for_host.is_empty() {
+    if !captured_for_cap.is_empty() {
         match &policy.slot {
             InjectionSlot::Header(hdr_name) => {
                 if let Ok(name) = HeaderName::from_bytes(hdr_name.as_bytes())
@@ -1204,7 +1214,7 @@ async fn execute_guarded_proxy(
                 {
                     let mut updated = existing.to_owned();
                     let mut swapped = false;
-                    for (ph, sec) in &captured_for_host {
+                    for (ph, sec) in &captured_for_cap {
                         if updated.contains(ph.as_str()) {
                             updated = updated.replace(ph.as_str(), sec.as_str());
                             swapped = true;
@@ -1227,7 +1237,7 @@ async fn execute_guarded_proxy(
                 }
             }
             InjectionSlot::BodyField(field_name) => {
-                for (ph, sec) in &captured_for_host {
+                for (ph, sec) in &captured_for_cap {
                     if body_out.windows(ph.len()).any(|w| w == ph.as_bytes()) {
                         match substitute_body_field(
                             &mut headers,
@@ -1480,16 +1490,27 @@ async fn forward_single_http_request(
                         reg.register_runtime(ph.clone(), tok);
                     }
                 }
-                if let Ok(mut map) = state.oauth_tokens.write() {
+                if let Some(cid) = cap_id
+                    && let Ok(mut map) = state.oauth_tokens.write()
+                {
+                    let cid_str = cid.as_str().to_owned();
                     let host_lower = host.to_ascii_lowercase();
-                    if let Some((ph, tok)) = &captured.captured.access_token {
-                        map.insert(ph.clone(), (host_lower.clone(), tok.clone()));
-                    }
-                    if let Some((ph, tok)) = &captured.captured.refresh_token {
-                        map.insert(ph.clone(), (host_lower.clone(), tok.clone()));
-                    }
-                    if let Some((ph, tok)) = &captured.captured.id_token {
-                        map.insert(ph.clone(), (host_lower, tok.clone()));
+                    for entry in [
+                        &captured.captured.access_token,
+                        &captured.captured.refresh_token,
+                        &captured.captured.id_token,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        map.insert(
+                            entry.0.clone(),
+                            CapturedOAuthEntry {
+                                cap_id: cid_str.clone(),
+                                host_lower: host_lower.clone(),
+                                secret: entry.1.clone(),
+                            },
+                        );
                     }
                 }
                 if let (Some(cb), Some(cid)) = (&state.oauth_capture_cb, cap_id)

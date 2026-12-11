@@ -390,6 +390,7 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         AgentRequest::ExecEnv {
             cap_ids,
             command: _,
+            lease_token,
         } => {
             if state.is_locked() {
                 AgentResponse {
@@ -401,7 +402,12 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                     payload: None,
                 }
             } else {
-                match state.resolve_exec_env(peer.uid, &env.session_id, &cap_ids) {
+                match state.resolve_exec_env(
+                    peer.uid,
+                    &env.session_id,
+                    &cap_ids,
+                    lease_token.as_deref(),
+                ) {
                     Ok((env_map, scrub_values)) => AgentResponse {
                         v: 1,
                         id: env.id,

@@ -12,9 +12,9 @@ pub use ca::{SessionCa, build_upstream_tls_config};
 pub use error::ProxyError;
 pub use redactor::{SecretRegistry, StreamingRedactor, scan_outbound_for_leaks};
 pub use server::{
-    AllowAllAuthorizer, AuthContext, AuthDecision, CredentialInjection, ForwardProxyServer,
-    ForwardRoute, OAuthCaptureAction, OAuthCaptureCallback, ProxyAuthorizer, ProxyRoutingTable,
-    ProxySharedState, ReverseProxyServer, ReverseRoute,
+    AllowAllAuthorizer, AuthContext, AuthDecision, CapturedOAuthEntry, CredentialInjection,
+    ForwardProxyServer, ForwardRoute, OAuthCaptureAction, OAuthCaptureCallback, OAuthTokenMap,
+    ProxyAuthorizer, ProxyRoutingTable, ProxySharedState, ReverseProxyServer, ReverseRoute,
 };
 pub use signers::aws::{AwsSignerConfig, verify_sigv4_signature};
 pub use signers::github_app::GitHubAppMinter;

@@ -31,9 +31,10 @@ use latch_protocol::{
     VerifyError, b64, decode_ndjson_line, encode_ndjson_line, key_id, webauthn_site,
 };
 use latch_proxy::{
-    AuthContext, AuthDecision, AwsSignerConfig, CapturedOAuthTokens, CredentialInjection,
-    ForwardRoute, GitHubAppMinter, OciSignerConfig, ProxyAuthorizer, ProxyRoutingTable,
-    ReverseRoute, SecretRegistry, SessionCa, TailscaleOAuthExchanger,
+    AuthContext, AuthDecision, AwsSignerConfig, CapturedOAuthEntry, CapturedOAuthTokens,
+    CredentialInjection, ForwardRoute, GitHubAppMinter, OAuthTokenMap, OciSignerConfig,
+    ProxyAuthorizer, ProxyRoutingTable, ReverseRoute, SecretRegistry, SessionCa,
+    TailscaleOAuthExchanger,
 };
 use latch_ssh::{ManagedSshKey, SshAgentBackend, SshKeyPolicy, SshSignDecision};
 use p256::ecdsa::SigningKey;
@@ -94,7 +95,7 @@ pub struct DaemonState {
     pub pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pub proxy_routing: Arc<RwLock<ProxyRoutingTable>>,
     pub secret_registry: Arc<RwLock<SecretRegistry>>,
-    pub oauth_tokens: Arc<RwLock<HashMap<String, (String, SecretString)>>>,
+    pub oauth_tokens: Arc<RwLock<OAuthTokenMap>>,
     pub brokered_cookies: Arc<RwLock<BrokeredCookieMap>>,
     pub ssh_keys: Arc<RwLock<Vec<Arc<ManagedSshKey>>>>,
     pub session_ca: Arc<SessionCa>,
@@ -503,6 +504,7 @@ impl DaemonState {
         if let Some(host_lower) = host_opt
             && let Ok(mut map) = self.oauth_tokens.write()
         {
+            let cid_str = cap_id.as_str().to_owned();
             for entry in [
                 &captured.access_token,
                 &captured.refresh_token,
@@ -511,7 +513,14 @@ impl DaemonState {
             .into_iter()
             .flatten()
             {
-                map.insert(entry.0.clone(), (host_lower.clone(), entry.1.clone()));
+                map.insert(
+                    entry.0.clone(),
+                    CapturedOAuthEntry {
+                        cap_id: cid_str.clone(),
+                        host_lower: host_lower.clone(),
+                        secret: entry.1.clone(),
+                    },
+                );
             }
         }
 
@@ -813,14 +822,22 @@ impl DaemonState {
                 .and_then(|id| items_by_id.get(id));
 
             if cap.verb == CapVerb::BrowserFill {
-                if let Some(item) = item_opt
-                    && let Some(login) = &item.login
-                {
-                    if let Some(pw) = &login.password {
-                        registry.register_str(format!("{}:password", item.id), pw);
+                if let Some(item) = item_opt {
+                    if let Some(login) = &item.login {
+                        if let Some(pw) = &login.password {
+                            registry.register_str(format!("{}:password", item.id), pw);
+                        }
+                        if let Some(totp) = &login.totp {
+                            registry.register_str(format!("{}:totp", item.id), totp);
+                        }
                     }
-                    if let Some(totp) = &login.totp {
-                        registry.register_str(format!("{}:totp", item.id), totp);
+                    for field in &item.fields {
+                        if !field.value.is_empty() {
+                            registry.register_str(
+                                format!("{}:field:{}", item.id, field.name),
+                                &field.value,
+                            );
+                        }
                     }
                 }
                 continue;
@@ -891,7 +908,14 @@ impl DaemonState {
                     for (ph, val) in map {
                         let sec = SecretString::from(val);
                         registry.register_runtime(ph.clone(), &sec);
-                        oauth_map.insert(ph, (host_lower.clone(), sec));
+                        oauth_map.insert(
+                            ph,
+                            CapturedOAuthEntry {
+                                cap_id: cap.id.clone(),
+                                host_lower: host_lower.clone(),
+                                secret: sec,
+                            },
+                        );
                     }
                 }
             }
@@ -1511,11 +1535,13 @@ impl DaemonState {
     }
 
     /// Resolves ephemeral env vars + scrub values for `latch run <cap> -- <cmd...>`.
+    /// SignedApproval caps MUST present a valid `LeaseToken` (S28), never an unverified `session_id`.
     pub fn resolve_exec_env(
         &self,
         caller_uid: u32,
         session_id: &str,
         cap_ids: &[CapId],
+        lease_token: Option<&str>,
     ) -> Result<(BTreeMap<String, String>, Vec<String>), PolicyError> {
         if session_id.is_empty() {
             let first = cap_ids
@@ -1530,8 +1556,24 @@ impl DaemonState {
         let mut scrub_values = Vec::new();
 
         for cap_id in cap_ids {
-            let lease_summary =
-                self.authorize_auto_or_leased(session_id, cap_id, CapVerb::ExecInject, None, None)?;
+            let lease_summary = {
+                let mut table = self.cap_table.lock().map_err(|_| PolicyError::Rng)?;
+                let rule = table.check_rule(cap_id, CapVerb::ExecInject)?.clone();
+                match rule.approval_tier {
+                    ApprovalTier::Auto => None,
+                    ApprovalTier::SignedApproval => {
+                        let raw_tok = lease_token
+                            .filter(|t| !t.is_empty())
+                            .ok_or_else(|| PolicyError::NeedsApproval(cap_id.clone()))?;
+                        let tok =
+                            LeaseToken::from_b64url(raw_tok).ok_or(PolicyError::InvalidToken)?;
+                        let auth =
+                            table.authorize_use(&tok, cap_id, CapVerb::ExecInject, None, None)?;
+                        Some(auth)
+                    }
+                    ApprovalTier::Deny => return Err(PolicyError::Denied(cap_id.clone())),
+                }
+            };
             let cap_cfg = cfg
                 .capabilities
                 .iter()

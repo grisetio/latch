@@ -160,6 +160,8 @@ pub enum AgentRequest {
     ExecEnv {
         cap_ids: Vec<CapId>,
         command: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
     },
     Reauth {
         cap_id: CapId,

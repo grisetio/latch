@@ -556,6 +556,8 @@ async fn handle_echo(headers: HeaderMap, uri: Uri) -> Json<serde_json::Value> {
         "auth_matches_real_api": auth == format!("Bearer {REAL_API_SECRET}"),
         "auth_matches_tier2": auth == format!("Bearer {TIER2_SECRET}"),
         "auth_matches_gh": auth == format!("Bearer {GH_MINTED_TOKEN}"),
+        "auth_matches_s27_other": auth == "Bearer SUPER_SECRET_OTHER_OAUTH",
+        "auth_is_s27_placeholder": auth == "Bearer latch_oauth_other_cap_placeholder",
         "auth_matches_ts": auth == format!("Bearer {TS_MINTED_TOKEN}"),
         "auth_matches_captured_oauth": auth == "Bearer real-oauth-at-777777",
     }))
@@ -2287,18 +2289,35 @@ master_password = "leaked-in-nix-store"
     cap_cookie.cookie_domain = Some("app.example.com".to_owned());
     cap_cookie.allowed_cookie_names = vec!["session_id".to_owned()];
 
-    // S1: ExecInject capability
+    // S1: ExecInject capability (Auto)
     let mut cap_exec = cap_base("s1.exec", CapVerb::ExecInject, ApprovalTier::Auto);
     cap_exec.vault_item_id = Some("item-api".to_owned());
     cap_exec.env_var = Some("TEST_EXEC_VAR".to_owned());
     cap_exec.host = None;
     cap_exec.methods = Vec::new();
 
+    // S28: ExecInject capability (SignedApproval — requires LeaseToken!)
+    let mut cap_exec_t2 = cap_base(
+        "s28.exec",
+        CapVerb::ExecInject,
+        ApprovalTier::SignedApproval,
+    );
+    cap_exec_t2.vault_item_id = Some("item-api".to_owned());
+    cap_exec_t2.env_var = Some("TEST_EXEC_T2_VAR".to_owned());
+    cap_exec_t2.host = None;
+    cap_exec_t2.methods = Vec::new();
+
     // S25: Metadata echo route
     let mut cap_meta = cap_base("s25.meta", CapVerb::HttpProxy, ApprovalTier::Auto);
     cap_meta.vault_item_id = Some("item-api".to_owned());
     cap_meta.service_prefix = Some("meta".to_owned());
     cap_meta.port = Some(http_up_addr.port());
+
+    // S27: No-signer Auto route on the same host (must NOT swap another cap's OAuth placeholder!)
+    let mut cap_s27_none = cap_base("s27.nosigner", CapVerb::HttpProxy, ApprovalTier::Auto);
+    cap_s27_none.service_prefix = Some("s27none".to_owned());
+    cap_s27_none.port = Some(http_up_addr.port());
+    cap_s27_none.signer = SignerKind::None;
 
     let cfg = DaemonConfig {
         daemon: DaemonSection {
@@ -2344,7 +2363,9 @@ master_password = "leaked-in-nix-store"
             cap_body,
             cap_cookie,
             cap_exec,
+            cap_exec_t2,
             cap_meta,
+            cap_s27_none,
         ],
     };
 
@@ -2496,10 +2517,194 @@ master_password = "leaked-in-nix-store"
         AgentRequest::ExecEnv {
             cap_ids: vec![CapId::new("s1.exec")?],
             command: vec!["/bin/true".to_owned()],
+            lease_token: None,
         },
     )
     .await?;
     assert_ne!(empty_exec.code, DecisionCode::Ok);
+
+    // S28: SignedApproval ExecEnv requires a real LeaseToken, rejecting an unverified session_id claim.
+    let exec_req = rpc_agent(
+        daemon.agent_socket_path(),
+        "thread-s28-owner",
+        AgentRequest::RequestApproval {
+            cap_id: CapId::new("s28.exec")?,
+            verb: CapVerb::ExecInject,
+            purpose: "run signed exec".to_owned(),
+            host: None,
+            methods: None,
+            ttl_secs: Some(60),
+            max_uses: Some(2),
+        },
+    )
+    .await?;
+    assert_eq!(exec_req.code, DecisionCode::NeedsApproval);
+    let exec_req_id = exec_req.request_id.clone().ok_or("missing s28 req id")?;
+    let s28_payload = daemon
+        .state()
+        .pending_payload_bytes(&exec_req_id)
+        .ok_or("missing s28 pending payload")?;
+    let s28_sig: DerSignature =
+        signing_key.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &s28_payload));
+    let s28_deliver = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::DeliverApproval {
+            request_id: exec_req_id.clone(),
+            payload_b64url: b64::encode(&s28_payload),
+            response: ApprovalResponse {
+                key_id: enrolled_key_id.clone(),
+                alg: "es256-der".to_owned(),
+                signature: b64::encode(s28_sig.as_bytes()),
+                webauthn: None,
+            },
+        },
+    )
+    .await?;
+    assert_eq!(s28_deliver.code, DecisionCode::Ok);
+    let exec_wait = rpc_agent(
+        daemon.agent_socket_path(),
+        "thread-s28-owner",
+        AgentRequest::WaitApproval {
+            request_id: exec_req_id,
+            timeout_secs: 5,
+        },
+    )
+    .await?;
+    let Some(AgentResponsePayload::LeaseGranted {
+        lease_token: Some(exec_tok),
+        ..
+    }) = exec_wait.payload
+    else {
+        return Err("expected LeaseGranted with token for s28".into());
+    };
+    let spoofed_exec = rpc_agent(
+        daemon.agent_socket_path(),
+        "thread-s28-owner",
+        AgentRequest::ExecEnv {
+            cap_ids: vec![CapId::new("s28.exec")?],
+            command: vec!["/bin/true".to_owned()],
+            lease_token: None,
+        },
+    )
+    .await?;
+    assert_eq!(
+        spoofed_exec.code,
+        DecisionCode::NeedsApproval,
+        "S28: ExecEnv without lease_token must fail even when session_id matches"
+    );
+    let authorized_exec = rpc_agent(
+        daemon.agent_socket_path(),
+        "thread-s28-owner",
+        AgentRequest::ExecEnv {
+            cap_ids: vec![CapId::new("s28.exec")?],
+            command: vec!["/bin/true".to_owned()],
+            lease_token: Some(exec_tok.clone()),
+        },
+    )
+    .await?;
+    assert_eq!(
+        authorized_exec.code,
+        DecisionCode::Ok,
+        "S28: ExecEnv with valid lease_token must succeed"
+    );
+
+    // S27: Captured OAuth placeholder belonging to another cap on the SAME host must NOT swap on `s25.meta`!
+    {
+        if let Ok(mut map) = daemon.state().oauth_tokens.write() {
+            map.insert(
+                "latch_oauth_other_cap_placeholder".to_owned(),
+                latch_proxy::CapturedOAuthEntry {
+                    cap_id: "other.cap".to_owned(),
+                    host_lower: "127.0.0.1".to_owned(),
+                    secret: latch_crypto::secret::SecretString::from("SUPER_SECRET_OTHER_OAUTH"),
+                },
+            );
+        }
+        let meta_grant = rpc_agent(
+            daemon.agent_socket_path(),
+            "sess-s27",
+            AgentRequest::RequestApproval {
+                cap_id: CapId::new("s27.nosigner")?,
+                verb: CapVerb::HttpProxy,
+                purpose: "test s27".to_owned(),
+                host: None,
+                methods: None,
+                ttl_secs: Some(60),
+                max_uses: Some(2),
+            },
+        )
+        .await?;
+        let Some(AgentResponsePayload::LeaseGranted {
+            lease_token: Some(meta_tok),
+            ..
+        }) = meta_grant.payload
+        else {
+            return Err("expected s27 lease token".into());
+        };
+        let s27_resp = http
+            .get(format!("http://{rev_addr}/s27none/echo"))
+            .header("x-latch-lease", &meta_tok)
+            .header("authorization", "Bearer latch_oauth_other_cap_placeholder")
+            .send()
+            .await?;
+        assert_eq!(s27_resp.status(), 200);
+        let s27_json: serde_json::Value = s27_resp.json().await?;
+        assert_eq!(
+            s27_json
+                .get("auth_matches_s27_other")
+                .and_then(serde_json::Value::as_bool),
+            Some(false),
+            "S27: cross-cap OAuth placeholder must never swap into another capability on the same host"
+        );
+        assert_eq!(
+            s27_json
+                .get("auth_is_s27_placeholder")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "S27: placeholder should pass unchanged when cap_id does not match"
+        );
+    }
+
+    // N6: Unsigned revoke_thread over agent.sock (PROTOCOL.md §1.1) revokes thread-s28-owner's lease!
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let stream = tokio::net::UnixStream::connect(daemon.agent_socket_path()).await?;
+        let (r, mut w) = stream.into_split();
+        w.write_all(
+            b"{\"v\":1,\"id\":\"rev-agent-s28\",\"op\":\"revoke_thread\",\"thread_id\":\"thread-s28-owner\"}\n",
+        )
+        .await?;
+        w.flush().await?;
+        let mut line = String::new();
+        let mut reader = BufReader::new(r);
+        let _ = reader.read_line(&mut line).await?;
+        let v: serde_json::Value = serde_json::from_str(&line)?;
+        assert_eq!(v.get("v").and_then(serde_json::Value::as_u64), Some(1));
+        assert_eq!(
+            v.get("id").and_then(serde_json::Value::as_str),
+            Some("rev-agent-s28")
+        );
+        assert_eq!(v.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            v.get("revoked").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+    }
+    let after_revoke_exec = rpc_agent(
+        daemon.agent_socket_path(),
+        "thread-s28-owner",
+        AgentRequest::ExecEnv {
+            cap_ids: vec![CapId::new("s28.exec")?],
+            command: vec!["/bin/true".to_owned()],
+            lease_token: Some(exec_tok),
+        },
+    )
+    .await?;
+    assert_eq!(
+        after_revoke_exec.code,
+        DecisionCode::LeaseRevoked,
+        "N6: lease revoked via agent.sock revoke_thread must fail with LeaseRevoked"
+    );
 
     // S3: Reject widening host or methods overrides in RequestApproval!
     let widen_host = rpc_agent(

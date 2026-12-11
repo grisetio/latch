@@ -425,6 +425,8 @@ impl<C: MonotonicClock> CapTable<C> {
             revoked: false,
         };
         let summary = Self::row_summary(&row, now);
+        self.leases
+            .retain(|r| !r.revoked && now < r.expires_at_nanos && r.remaining_uses != Some(0));
         self.leases.push(row);
 
         Ok(LeaseGrant {
@@ -531,6 +533,8 @@ impl<C: MonotonicClock> CapTable<C> {
             revoked: false,
         };
         let summary = Self::row_summary(&row, now);
+        self.leases
+            .retain(|r| !r.revoked && now < r.expires_at_nanos && r.remaining_uses != Some(0));
         self.leases.push(row);
 
         Ok(LeaseGrant {

@@ -70,6 +70,8 @@ enum Commands {
     /// Run a command with ephemeral in-memory env injection and masked stdout/stderr.
     Run {
         cap: String,
+        #[arg(long, env = "LATCH_LEASE_TOKEN")]
+        lease: Option<String>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -349,7 +351,7 @@ fn dispatch(
             }
             decision_to_exit_code(&resp)
         }
-        Commands::Run { cap, cmd } => {
+        Commands::Run { cap, lease, cmd } => {
             let cap_id = match CapId::new(cap) {
                 Ok(c) => c,
                 Err(e) => {
@@ -363,6 +365,7 @@ fn dispatch(
                 AgentRequest::ExecEnv {
                     cap_ids: vec![cap_id],
                     command: cmd.clone(),
+                    lease_token: lease,
                 },
             ) {
                 Ok(r) => r,
