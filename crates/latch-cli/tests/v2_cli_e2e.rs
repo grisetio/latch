@@ -1199,7 +1199,8 @@ fi
 if [ "$1" = "keygen" ] && [ "$2" = "--pq" ]; then
   printf '# created: 2026-12-11T00:00:00Z\n'
   printf '# access control: none\n'
-  printf '# public key: age1tagpq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n'
+  printf '# public key: age1se1qt47vgsxn53m74zf6uqlkv2wy875g4e7e80a9rypep53c75lm0e4kfd7z2f\n'
+  printf '# public key (post-quantum): age1tagpq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n'
   printf 'AGE-PLUGIN-SE-1FAKESECUREENCLAVEIDENTITY\n'
   exit 0
 fi

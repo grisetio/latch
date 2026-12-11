@@ -56,7 +56,10 @@ pub struct ProfileService {
 }
 
 pub fn is_profile_launchd_plist_name(file_name: &str) -> bool {
-    file_name.starts_with(LAUNCHD_LABEL_PREFIX)
+    file_name
+        .strip_prefix(LAUNCHD_LABEL_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".plist"))
+        .is_some_and(|name| !name.is_empty())
 }
 
 pub fn profile_service(name: &str, manager: ServiceManager) -> ProfileService {
@@ -341,16 +344,18 @@ fn recipient_from_lines(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let trimmed = line.trim().trim_start_matches('#').trim();
         let lower = trimmed.to_ascii_lowercase();
-        ["public key:", "recipient:"].iter().find_map(|prefix| {
-            if lower.starts_with(prefix) {
-                trimmed
-                    .get(prefix.len()..)
-                    .map(|r| r.trim().to_owned())
-                    .filter(|r| !r.is_empty())
-            } else {
-                None
-            }
-        })
+        ["public key (post-quantum):", "public key:", "recipient:"]
+            .iter()
+            .find_map(|prefix| {
+                if lower.starts_with(prefix) {
+                    trimmed
+                        .get(prefix.len()..)
+                        .map(|r| r.trim().to_owned())
+                        .filter(|r| !r.is_empty() && validate_pq_age_recipient(r).is_ok())
+                } else {
+                    None
+                }
+            })
     })
 }
 
@@ -595,7 +600,12 @@ pub fn profile_start(
     let manager = ServiceManager::native();
     let service = profile_service(name, manager);
     let latchd = resolve_latchd_binary()?;
-    let age = find_in_path("age");
+    let age = cfg
+        .daemon
+        .age_bin
+        .clone()
+        .filter(|p| is_executable_file(p))
+        .or_else(|| find_in_path("age"));
     let se_plugin = find_in_path("age-plugin-se");
 
     let mut note = None;
@@ -707,7 +717,8 @@ pub fn profile_start(
         ssh_agent_socket: cfg.daemon.ssh_agent_socket.display().to_string(),
         reverse_proxy_addr: live_rev.unwrap_or_else(|| cfg.daemon.reverse_proxy_addr.to_string()),
         forward_proxy_addr: live_fwd.unwrap_or_else(|| cfg.daemon.forward_proxy_addr.to_string()),
-        secure_enclave: cfg.daemon.sealed_master_key_path.is_some(),
+        secure_enclave: cfg.daemon.age_se_identity_path.is_some()
+            && cfg.daemon.sealed_master_key_path.is_some(),
         secure_enclave_provisioned: provisioned,
         note,
     };
@@ -900,12 +911,30 @@ mod tests {
 
     #[test]
     fn recipient_is_read_from_identity_comments() {
-        let text = "# created: 2026-12-11\n# access control: none\n# public key: age1tagpq1abcdefghijklmnopqrstuvwxyz\nAGE-PLUGIN-SE-1XYZ\n";
+        let text = concat!(
+            "# created: 2026-12-11T10:59:44Z\n",
+            "# access control: none\n",
+            "# public key: age1se1qt47vgsxn53m74zf6uqlkv2wy875g4e7e80a9rypep53c75lm0e4kfd7z2f\n",
+            "# public key (post-quantum): age1tagpq1abcdefghijklmnopqrstuvwxyz\n",
+            "AGE-PLUGIN-SE-1XYZ\n"
+        );
         assert_eq!(
             recipient_from_lines(text).as_deref(),
             Some("age1tagpq1abcdefghijklmnopqrstuvwxyz")
         );
+        let classical_only =
+            "# public key: age1se1qt47vgsxn53m74zf6uqlkv2wy875g4e7e80a9rypep53c75lm0e4kfd7z2f\n";
+        assert_eq!(recipient_from_lines(classical_only), None);
         assert_eq!(recipient_from_lines("AGE-PLUGIN-SE-1XYZ\n"), None);
+    }
+
+    #[test]
+    fn profile_launchd_plist_name_requires_non_empty_profile_segment() {
+        assert!(is_profile_launchd_plist_name("io.griset.latchd.acme.plist"));
+        assert!(!is_profile_launchd_plist_name("io.griset.latchd.plist"));
+        assert!(!is_profile_launchd_plist_name(
+            "org.nix-community.home.latchd.plist"
+        ));
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub fn program_arguments(xml: &str) -> Option<Vec<String>> {
     let (_, after_key) = xml.split_once("<key>ProgramArguments</key>")?;
     let after_open = after_key.trim_start().strip_prefix("<array>")?;
     let (array_body, _) = after_open.split_once("</array>")?;
-    Some(plist_strings(array_body))
+    plist_strings(array_body)
 }
 
 fn environment_variable(xml: &str, name: &str) -> Option<String> {
@@ -36,19 +36,15 @@ fn environment_variable(xml: &str, name: &str) -> Option<String> {
     xml_unescape(raw)
 }
 
-fn plist_strings(body: &str) -> Vec<String> {
+fn plist_strings(body: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut rest = body;
     while let Some((_, after_open)) = rest.split_once("<string>") {
-        let Some((raw, after_close)) = after_open.split_once("</string>") else {
-            break;
-        };
-        if let Some(decoded) = xml_unescape(raw) {
-            out.push(decoded);
-        }
+        let (raw, after_close) = after_open.split_once("</string>")?;
+        out.push(xml_unescape(raw)?);
         rest = after_close;
     }
-    out
+    Some(out)
 }
 
 /// Decodes the five predefined XML entities plus decimal and hex character references.
@@ -148,12 +144,12 @@ fn shell_tokens(cmd: &str) -> Option<Vec<ShellToken>> {
                     word.push(next);
                 }
             }
-            '&' | '|' | ';' => {
+            '&' | '|' | ';' | '\n' => {
                 if in_word {
                     tokens.push(ShellToken::Word(std::mem::take(&mut word)));
                     in_word = false;
                 }
-                if ch != ';' && chars.peek() == Some(&ch) {
+                if matches!(ch, '&' | '|') && chars.peek() == Some(&ch) {
                     let _ = chars.next();
                 }
                 tokens.push(ShellToken::Operator);
@@ -225,12 +221,15 @@ fn config_from_shell_command(cmd: &str) -> Option<String> {
     segments.push(segment);
     segments
         .iter()
-        .find_map(|seg| config_from_argv(seg.as_slice()))
+        .find_map(|seg| config_from_argv_strict(seg.as_slice()))
+        .or_else(|| {
+            segments
+                .iter()
+                .find_map(|seg| config_from_argv_fallback(seg.as_slice()))
+        })
 }
 
-/// Recovers the `latchd` config path from a launchd/systemd style argv, descending into
-/// `sh -c <command>` wrappers.
-pub fn config_from_argv(argv: &[String]) -> Option<String> {
+fn config_from_argv_strict(argv: &[String]) -> Option<String> {
     let mut words = argv
         .iter()
         .skip_while(|w| matches!(w.as_str(), "exec" | "env" | "nohup"));
@@ -251,6 +250,15 @@ pub fn config_from_argv(argv: &[String]) -> Option<String> {
     if let Some(pos) = rest.iter().position(|w| is_latchd(w)) {
         return config_after_latchd(rest.get(pos.saturating_add(1)..).unwrap_or_default());
     }
+    None
+}
+
+fn config_from_argv_fallback(argv: &[String]) -> Option<String> {
+    let mut words = argv
+        .iter()
+        .skip_while(|w| matches!(w.as_str(), "exec" | "env" | "nohup"));
+    let _program = words.next()?;
+    let rest: Vec<String> = words.cloned().collect();
     rest.iter().enumerate().find_map(|(i, arg)| {
         if arg == "--config" {
             rest.get(i.saturating_add(1))
@@ -262,6 +270,12 @@ pub fn config_from_argv(argv: &[String]) -> Option<String> {
                 .map(str::to_owned)
         }
     })
+}
+
+/// Recovers the `latchd` config path from a launchd/systemd style argv, descending into
+/// `sh -c <command>` wrappers.
+pub fn config_from_argv(argv: &[String]) -> Option<String> {
+    config_from_argv_strict(argv).or_else(|| config_from_argv_fallback(argv))
 }
 
 #[cfg(test)]

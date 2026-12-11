@@ -1144,9 +1144,17 @@ pub(crate) fn write_file_0600_new(path: &Path, bytes: &[u8]) -> Result<(), Strin
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("failed creating `{}`: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("failed syncing `{}`: {e}", path.display()))?;
+    let write_res = file
+        .write_all(bytes)
+        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))
+        .and_then(|()| {
+            file.sync_all()
+                .map_err(|e| format!("failed syncing `{}`: {e}", path.display()))
+        });
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
     Ok(())
 }
