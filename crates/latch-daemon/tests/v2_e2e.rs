@@ -3,9 +3,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use latch_bitwarden::{
-    CipherLogin, CipherLoginUri, DecryptedField, DecryptedLogin, PreloginRequest, PreloginResponse,
-    SyncCipher, SyncCollection, SyncOrganization, SyncProfile, SyncResponse, TokenResponse,
-    VaultItem,
+    CipherLogin, CipherLoginUri, DecryptedField, DecryptedLogin, DecryptedPasskey, DecryptedUri,
+    PreloginRequest, PreloginResponse, SyncCipher, SyncCollection, SyncOrganization, SyncProfile,
+    SyncResponse, TokenResponse, VaultItem, load_cached_item,
 };
 use latch_crypto::bitwarden::{RsaCipherType, SymmetricKey, encrypt_type2, wrap_rsa_key};
 use latch_crypto::kdf::{
@@ -15,15 +15,17 @@ use latch_crypto::kdf::{
 use latch_crypto::store::VaultMasterKey;
 use latch_daemon::elevation::build_capability_approval_payload;
 use latch_daemon::{
-    BitwardenConfig, DaemonConfig, DaemonSection, ElevationSocketRequest, ElevationSocketResult,
-    LatchDaemon, VaultBackend, VaultConfig,
+    BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection, ElevationSocketRequest,
+    ElevationSocketResult, LatchDaemon, SignerKind, VaultBackend, VaultConfig,
+    canonicalize_handover_output_path, format_handover_export_target,
 };
 use latch_platform::MemoryUnsealer;
 use latch_protocol::{
-    AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, BetakeRequest,
-    BitwardenSyncCredentials, CapId, CapabilityApprovalPayload, CapabilityApprovalSpec,
-    DecisionCode, FillFailureCode, KeyFile, LATCH_CAPABILITY_CONTEXT, ListForOriginRequest,
-    ListForOriginResponse, ResolveFillRequest, ResolveFillResponse, VaultItemKind, b64,
+    AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, ApprovalTier, BetakeRequest,
+    BitwardenSyncCredentials, CapId, CapVerb, CapabilityApprovalPayload, CapabilityApprovalSpec,
+    DecisionCode, DestructiveAction, FillFailureCode, KeyFile, LATCH_CAPABILITY_CONTEXT,
+    ListForOriginRequest, ListForOriginResponse, PendingState, ResolveFillRequest,
+    ResolveFillResponse, ResolvePasskeyRequest, ResolvePasskeyResponse, VaultItemKind, b64,
     decode_ndjson_line, encode_ndjson_line, key_id, signed_message,
 };
 use p256::ecdsa::signature::Signer as _;
@@ -245,7 +247,7 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
             username: Some("traveler@example.com".to_owned()),
             password: Some("luggage-secret-777".to_owned()),
             totp: None,
-            uris: vec!["https://samsonite.com".to_owned()],
+            uris: vec![DecryptedUri::domain_default("https://samsonite.com")],
             passkeys: Vec::new(),
         }),
         fields: Vec::new(),
@@ -266,7 +268,7 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
             username: Some("auto@example.com".to_owned()),
             password: Some("auto-secret-123".to_owned()),
             totp: None,
-            uris: vec!["https://www.autodemo.com".to_owned()],
+            uris: vec![DecryptedUri::domain_default("https://www.autodemo.com")],
             passkeys: Vec::new(),
         }),
         fields: vec![DecryptedField {
@@ -291,7 +293,7 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
             username: Some("a".to_owned()),
             password: Some("tenant-a-secret".to_owned()),
             totp: None,
-            uris: vec!["https://a.github.io".to_owned()],
+            uris: vec![DecryptedUri::domain_default("https://a.github.io")],
             passkeys: Vec::new(),
         }),
         fields: Vec::new(),
@@ -746,7 +748,7 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
         daemon.admin_socket_path(),
         AdminRequest::SecretSet {
             name: "should-fail".to_owned(),
-            kind: VaultItemKind::Secret,
+            kind: Some(VaultItemKind::Secret),
             uris: Vec::new(),
             username: None,
             password: None,
@@ -754,6 +756,7 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
             secret_value: Some("nope".to_owned()),
             fields: BTreeMap::new(),
             browser_fillable: None,
+            replace: false,
         },
     )
     .await?;
@@ -853,7 +856,7 @@ async fn local_backend_crud_handover_manifest_and_t3_profile_host_name() -> Test
         daemon.admin_socket_path(),
         AdminRequest::SecretSet {
             name: "stripe-api".to_owned(),
-            kind: VaultItemKind::Secret,
+            kind: Some(VaultItemKind::Secret),
             uris: Vec::new(),
             username: None,
             password: None,
@@ -861,6 +864,7 @@ async fn local_backend_crud_handover_manifest_and_t3_profile_host_name() -> Test
             secret_value: Some(super_secret.to_owned()),
             fields: BTreeMap::from([("env".to_owned(), "prod-secret-val".to_owned())]),
             browser_fillable: Some(false),
+            replace: false,
         },
     )
     .await?;
@@ -918,6 +922,1151 @@ async fn local_backend_crud_handover_manifest_and_t3_profile_host_name() -> Test
     match list_after.payload {
         Some(AdminResponsePayload::SecretList { items }) => assert!(items.is_empty()),
         other => return Err(format!("unexpected SecretList after delete: {other:?}").into()),
+    }
+
+    daemon.shutdown().await;
+    Ok(())
+}
+
+fn static_browser_cap(
+    id: &str,
+    item_id: &str,
+    target: Option<&str>,
+    tier: ApprovalTier,
+) -> CapabilityConfig {
+    CapabilityConfig {
+        id: id.to_owned(),
+        verb: CapVerb::BrowserFill,
+        description: format!("static browser cap {id}"),
+        target: target.map(str::to_owned),
+        methods: Vec::new(),
+        approval_tier: tier,
+        state: PendingState::Active,
+        default_ttl_secs: 300,
+        default_max_uses: Some(1),
+        vault_item_id: Some(item_id.to_owned()),
+        vault_field: None,
+        service_prefix: None,
+        forward_mitm: false,
+        scheme: "https".to_owned(),
+        host: None,
+        port: None,
+        path_glob: "/**".to_owned(),
+        slot_header: "Authorization".to_owned(),
+        slot_body_field: None,
+        allow_credential_minting: false,
+        oauth_capture: false,
+        block_redirects: false,
+        allow_private_ip: false,
+        max_request_body_bytes: None,
+        signer: SignerKind::None,
+        placeholder: None,
+        header_prefix: None,
+        oci_key_id: None,
+        aws_region: None,
+        aws_allowed_regions: Vec::new(),
+        aws_service: None,
+        aws_endpoint_override: None,
+        github_app_id: None,
+        github_installation_id: None,
+        github_api_base: None,
+        tailscale_api_base: None,
+        env_var: None,
+        ssh_allow_sshsig: false,
+        ssh_allow_login: false,
+        ssh_require_session_bind: false,
+        ssh_allowed_host_keys_b64: Vec::new(),
+        ssh_allow_forwarding: false,
+        browser_fillable: true,
+        cookie_domain: None,
+        allowed_cookie_names: Vec::new(),
+        upstream_base_path: String::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitization() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let t3_sock = tmp.path().join("elevation.sock");
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_shutdown = spawn_mock_t3_relay(&t3_sock, sk, kid, Arc::clone(&observed)).await?;
+
+    let mut daemon_sec = base_daemon_section(tmp.path(), &keys_dir, None);
+    daemon_sec.allow_vault_browser_fill = true;
+    daemon_sec.t3_elevation_socket = Some(t3_sock);
+
+    let cfg = DaemonConfig {
+        daemon: daemon_sec,
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: vec![
+            static_browser_cap(
+                "betake.reddit.signed",
+                "item-reddit-signed",
+                Some("https://www.reddit.com"),
+                ApprovalTier::SignedApproval,
+            ),
+            static_browser_cap(
+                "betake.reddit.auto",
+                "item-reddit-auto",
+                Some("https://www.reddit.com"),
+                ApprovalTier::Auto,
+            ),
+        ],
+    };
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+
+    // Static SignedApproval Reddit item
+    daemon.state().store_vault_item(&VaultItem {
+        id: "item-reddit-signed".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-11T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: true,
+        name: "Reddit Signed".to_owned(),
+        notes: None,
+        login: Some(DecryptedLogin {
+            username: Some("rs".to_owned()),
+            password: Some("rs-pw".to_owned()),
+            totp: None,
+            uris: vec![DecryptedUri::new("https://reddit.com", Some(0))],
+            passkeys: vec![DecryptedPasskey {
+                credential_id: "pk-reddit".to_owned(),
+                rp_id: "reddit.com".to_owned(),
+                user_handle: "uh".to_owned(),
+                private_key_pkcs8: "pk".to_owned(),
+                sign_count: 1,
+            }],
+        }),
+        fields: Vec::new(),
+    })?;
+
+    // Static Auto Reddit item
+    daemon.state().store_vault_item(&VaultItem {
+        id: "item-reddit-auto".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-11T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: true,
+        name: "Reddit Auto".to_owned(),
+        notes: None,
+        login: Some(DecryptedLogin {
+            username: Some("ra".to_owned()),
+            password: Some("ra-pw".to_owned()),
+            totp: None,
+            uris: vec![DecryptedUri::new("https://reddit.com", Some(0))],
+            passkeys: Vec::new(),
+        }),
+        fields: Vec::new(),
+    })?;
+
+    // S4 items on samsonite.com with different Bitwarden URI match types:
+    // 0/None (Domain), 1 (Host), 3 (Exact), 5 (Never)
+    for (id, name, match_type) in [
+        ("item-sam-domain", "Sam Domain", Some(0)),
+        ("item-sam-host", "Sam Host", Some(1)),
+        ("item-sam-exact", "Sam Exact", Some(3)),
+        ("item-sam-never", "Sam Never", Some(5)),
+    ] {
+        daemon.state().store_vault_item(&VaultItem {
+            id: id.to_owned(),
+            cipher_type: 1,
+            revision_date: "2026-12-11T00:00:00Z".to_owned(),
+            organization_id: None,
+            folder_id: None,
+            collection_ids: Vec::new(),
+            browser_fillable: true,
+            name: name.to_owned(),
+            notes: None,
+            login: Some(DecryptedLogin {
+                username: Some(format!("u-{id}")),
+                password: Some(format!("p-{id}")),
+                totp: None,
+                uris: vec![DecryptedUri::new("https://samsonite.com", match_type)],
+                passkeys: Vec::new(),
+            }),
+            fields: Vec::new(),
+        })?;
+    }
+
+    // S12: Item with control chars, newlines, bidi overrides, and >100 chars in name
+    let evil_name = format!(
+        "Bad\nName\r\x1b[31m\u{202E}\u{2066}\u{200E}\u{061C}{}",
+        "A".repeat(90)
+    );
+    daemon.state().store_vault_item(&VaultItem {
+        id: "item-evil-name".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-11T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: true,
+        name: evil_name,
+        notes: None,
+        login: Some(DecryptedLogin {
+            username: Some("u".to_owned()),
+            password: Some("p".to_owned()),
+            totp: None,
+            uris: vec![DecryptedUri::domain_default("https://sanitize.example")],
+            passkeys: Vec::new(),
+        }),
+        fields: Vec::new(),
+    })?;
+
+    // S2: `https://old.reddit.com` MUST NOT list or fill either static Reddit capability!
+    let old_list: ListForOriginResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "s2-old-list".to_owned(),
+            origin: "https://old.reddit.com".to_owned(),
+            frame_origin: "https://old.reddit.com".to_owned(),
+            session_id: "sess".to_owned(),
+        }),
+    )
+    .await?;
+    assert!(old_list.items.is_empty());
+
+    for item_id in ["item-reddit-signed", "item-reddit-auto"] {
+        let resp: ResolveFillResponse = rpc_betake(
+            daemon.betake_socket_path(),
+            &BetakeRequest::ResolveFill(ResolveFillRequest {
+                v: 1,
+                id: format!("s2-old-fill-{item_id}"),
+                origin: "https://old.reddit.com".to_owned(),
+                frame_origin: "https://old.reddit.com".to_owned(),
+                form_action_origin: "https://old.reddit.com".to_owned(),
+                item_id: item_id.to_owned(),
+                fields: vec!["password".to_owned()],
+                purpose: "login".to_owned(),
+                session_id: "sess".to_owned(),
+                tab_id: "t1".to_owned(),
+                nonce: b64::encode(&[0x11u8; 32]),
+            }),
+        )
+        .await?;
+        assert!(
+            matches!(resp, ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch),
+            "expected OriginMismatch for {item_id} on old.reddit.com, got {resp:?}"
+        );
+    }
+
+    // S2: `betake_resolve_passkey` on `https://old.reddit.com` MUST also fail OriginMismatch!
+    let old_pk: ResolvePasskeyResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolvePasskey(ResolvePasskeyRequest {
+            v: 1,
+            id: "s2-old-pk".to_owned(),
+            origin: "https://old.reddit.com".to_owned(),
+            rp_id: "reddit.com".to_owned(),
+            item_id: "item-reddit-signed".to_owned(),
+            purpose: "passkey".to_owned(),
+            session_id: "sess".to_owned(),
+            nonce: b64::encode(&[0x12u8; 32]),
+        }),
+    )
+    .await?;
+    assert!(matches!(
+        old_pk,
+        ResolvePasskeyResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch
+    ));
+
+    // S2: `https://www.reddit.com` matches both static caps, and Auto fills immediately!
+    let www_list: ListForOriginResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "s2-www-list".to_owned(),
+            origin: "https://www.reddit.com".to_owned(),
+            frame_origin: "https://www.reddit.com".to_owned(),
+            session_id: "sess".to_owned(),
+        }),
+    )
+    .await?;
+    assert_eq!(www_list.items.len(), 2);
+
+    let www_auto: ResolveFillResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: "s2-www-auto".to_owned(),
+            origin: "https://www.reddit.com".to_owned(),
+            frame_origin: "https://www.reddit.com".to_owned(),
+            form_action_origin: "https://www.reddit.com".to_owned(),
+            item_id: "item-reddit-auto".to_owned(),
+            fields: vec!["password".to_owned()],
+            purpose: "login".to_owned(),
+            session_id: "sess".to_owned(),
+            tab_id: "t1".to_owned(),
+            nonce: b64::encode(&[0x13u8; 32]),
+        }),
+    )
+    .await?;
+    assert!(matches!(www_auto, ResolveFillResponse::Ok(_)));
+
+    // S4: `https://my.samsonite.com` matches ONLY `match=0` (Domain), NOT Host(1), Exact(3), or Never(5)!
+    let sub_list: ListForOriginResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "s4-sub-list".to_owned(),
+            origin: "https://my.samsonite.com".to_owned(),
+            frame_origin: "https://my.samsonite.com".to_owned(),
+            session_id: "sess".to_owned(),
+        }),
+    )
+    .await?;
+    let sub_ids: Vec<&str> = sub_list.items.iter().map(|i| i.item_id.as_str()).collect();
+    assert_eq!(sub_ids, vec!["item-sam-domain"]);
+
+    for rejected_id in ["item-sam-host", "item-sam-exact", "item-sam-never"] {
+        let resp: ResolveFillResponse = rpc_betake(
+            daemon.betake_socket_path(),
+            &BetakeRequest::ResolveFill(ResolveFillRequest {
+                v: 1,
+                id: format!("s4-sub-{rejected_id}"),
+                origin: "https://my.samsonite.com".to_owned(),
+                frame_origin: "https://my.samsonite.com".to_owned(),
+                form_action_origin: "https://my.samsonite.com".to_owned(),
+                item_id: rejected_id.to_owned(),
+                fields: vec!["password".to_owned()],
+                purpose: "login".to_owned(),
+                session_id: "sess".to_owned(),
+                tab_id: "t1".to_owned(),
+                nonce: b64::encode(&[0x14u8; 32]),
+            }),
+        )
+        .await?;
+        assert!(matches!(
+            resp,
+            ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch
+        ));
+    }
+
+    // S4: Exact `https://samsonite.com` matches Domain(0), Host(1), Exact(3) — NEVER Never(5)!
+    let exact_list: ListForOriginResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ListForOrigin(ListForOriginRequest {
+            v: 1,
+            id: "s4-exact-list".to_owned(),
+            origin: "https://samsonite.com".to_owned(),
+            frame_origin: "https://samsonite.com".to_owned(),
+            session_id: "sess".to_owned(),
+        }),
+    )
+    .await?;
+    let mut exact_ids: Vec<&str> = exact_list
+        .items
+        .iter()
+        .map(|i| i.item_id.as_str())
+        .collect();
+    exact_ids.sort_unstable();
+    assert_eq!(
+        exact_ids,
+        vec!["item-sam-domain", "item-sam-exact", "item-sam-host"]
+    );
+
+    let never_exact: ResolveFillResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: "s4-never-exact".to_owned(),
+            origin: "https://samsonite.com".to_owned(),
+            frame_origin: "https://samsonite.com".to_owned(),
+            form_action_origin: "https://samsonite.com".to_owned(),
+            item_id: "item-sam-never".to_owned(),
+            fields: vec!["password".to_owned()],
+            purpose: "login".to_owned(),
+            session_id: "sess".to_owned(),
+            tab_id: "t1".to_owned(),
+            nonce: b64::encode(&[0x15u8; 32]),
+        }),
+    )
+    .await?;
+    assert!(matches!(
+        never_exact,
+        ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch
+    ));
+
+    // S12: Trigger SignedApproval for item with evil name and verify target sanitization!
+    let evil_fill: ResolveFillResponse = rpc_betake(
+        daemon.betake_socket_path(),
+        &BetakeRequest::ResolveFill(ResolveFillRequest {
+            v: 1,
+            id: "s12-evil".to_owned(),
+            origin: "https://sanitize.example".to_owned(),
+            frame_origin: "https://sanitize.example".to_owned(),
+            form_action_origin: "https://sanitize.example".to_owned(),
+            item_id: "item-evil-name".to_owned(),
+            fields: vec!["password".to_owned()],
+            purpose: "login".to_owned(),
+            session_id: "sess".to_owned(),
+            tab_id: "t1".to_owned(),
+            nonce: b64::encode(&[0x16u8; 32]),
+        }),
+    )
+    .await?;
+    let req_id = match evil_fill {
+        ResolveFillResponse::Err(e) if e.code == FillFailureCode::NeedsApproval => {
+            e.request_id.ok_or("missing request_id")?
+        }
+        ResolveFillResponse::Err(e) => {
+            return Err(format!("expected NeedsApproval, got Err({e:?})").into());
+        }
+        ResolveFillResponse::Ok(ok) => {
+            return Err(format!("expected NeedsApproval, got Ok({ok:?})").into());
+        }
+    };
+    let _ = daemon.state().wait_for_approval(&req_id, 10).await;
+    {
+        let obs = observed.lock().await;
+        let last = obs.last().ok_or("missing observed payload")?;
+        let target = &last.capability.target;
+        assert!(!target.chars().any(char::is_control));
+        for ch in ['\u{061C}', '\u{200E}', '\u{200F}', '\u{202E}', '\u{2066}'] {
+            assert!(!target.contains(ch), "target leaked bidi char {ch:?}");
+        }
+        let item_part = target
+            .strip_prefix("https://sanitize.example (item: ")
+            .and_then(|s| s.strip_suffix(')'))
+            .ok_or("unexpected target format")?;
+        assert_eq!(item_part.chars().count(), 64);
+    }
+
+    let _ = relay_shutdown.send(());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_s11_handover_export_large_payload_lock_order_path_binding_and_pq_default() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let t3_sock = tmp.path().join("elevation.sock");
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_shutdown = spawn_mock_t3_relay(&t3_sock, sk, kid, Arc::clone(&observed)).await?;
+
+    // Write an `age` shim supporting `-e -r <recipient> -o <outpath>`
+    let age_shim = tmp.path().join("fake-age");
+    std::fs::write(
+        &age_shim,
+        r#"#!/bin/sh
+if [ "$1" = "-e" ] && [ "$2" = "-r" ] && [ "$4" = "-o" ]; then
+  recipient="$3"
+  out="$5"
+  {
+    printf 'age-encryption.org/v1\n'
+    case "$recipient" in
+      age1pq1*|age1tagpq1*)
+        printf -- '-> mlkem768x25519 fakepqstanza\n'
+        ;;
+      *)
+        printf -- '-> X25519 fakeclassicalstanza\n'
+        ;;
+    esac
+    printf 'AAAA\n'
+    printf -- '--- FAKEMACVALUE\n'
+    cat
+  } > "$out"
+  exit 0
+fi
+echo "bad args: $*" >&2
+exit 1
+"#,
+    )?;
+    std::fs::set_permissions(&age_shim, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut daemon_sec = base_daemon_section(tmp.path(), &keys_dir, Some("handover-test"));
+    daemon_sec.t3_elevation_socket = Some(t3_sock);
+    daemon_sec.age_bin = Some(age_shim);
+
+    let cfg = DaemonConfig {
+        daemon: daemon_sec,
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: Vec::new(),
+    };
+    let mk = VaultMasterKey::generate()?;
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(mk.clone()))),
+        Vec::new(),
+    )
+    .await?;
+
+    // S3: Store >300 KiB payload in vault to verify zero pipe deadlock on `handover_export`!
+    let big_payload = "X".repeat(320 * 1024);
+    daemon.state().store_vault_item(&VaultItem {
+        id: "big-item-1".to_owned(),
+        cipher_type: 2,
+        revision_date: "2026-12-11T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: false,
+        name: "Big Secret".to_owned(),
+        notes: Some(big_payload),
+        login: None,
+        fields: Vec::new(),
+    })?;
+
+    let pq_recipient = "age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    let classical_recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let out_a = tmp.path().join("export-a.age");
+    let out_b = tmp.path().join("export-b.age");
+    let canonical_a = canonicalize_handover_output_path(&out_a)?;
+
+    let mint_token = |target: String| {
+        let sock = daemon.admin_socket_path().clone();
+        async move {
+            let req = rpc_admin(
+                &sock,
+                AdminRequest::RequestAdminApproval {
+                    action: DestructiveAction::HandoverExport,
+                    target,
+                },
+            )
+            .await?;
+            let req_id = match req.payload {
+                Some(AdminResponsePayload::AdminApprovalPending { request_id, .. }) => request_id,
+                other => return Err(format!("expected pending, got {other:?}").into()),
+            };
+            let wait = rpc_admin(
+                &sock,
+                AdminRequest::WaitAdminApproval {
+                    request_id: req_id,
+                    timeout_secs: 10,
+                },
+            )
+            .await?;
+            match wait.payload {
+                Some(AdminResponsePayload::AdminApprovalGranted { approval_token, .. }) => {
+                    Ok::<String, Box<dyn std::error::Error>>(approval_token)
+                }
+                other => Err(format!("expected granted, got {other:?}").into()),
+            }
+        }
+    };
+
+    // S11a: Classical recipient MUST be rejected by default (`allow_classical_recipient: false`),
+    // and flag-like recipient (`-i`) MUST be rejected even with `allow_classical_recipient: true`.
+    let classical_target = format_handover_export_target(classical_recipient, &canonical_a);
+    let tok_classical = mint_token(classical_target).await?;
+    let classical_denied = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::HandoverExport {
+            approval_token: tok_classical.clone(),
+            recipient_age_pubkey: classical_recipient.to_owned(),
+            output_path: out_a.display().to_string(),
+            allow_classical_recipient: false,
+        },
+    )
+    .await?;
+    assert_eq!(classical_denied.code, DecisionCode::Denied);
+
+    let flag_denied = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::HandoverExport {
+            approval_token: tok_classical.clone(),
+            recipient_age_pubkey: "-i".to_owned(),
+            output_path: out_a.display().to_string(),
+            allow_classical_recipient: true,
+        },
+    )
+    .await?;
+    assert_eq!(flag_denied.code, DecisionCode::Denied);
+
+    // S11b: Explicit `allow_classical_recipient: true` succeeds with the still-unconsumed token!
+    let classical_ok = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::HandoverExport {
+            approval_token: tok_classical,
+            recipient_age_pubkey: classical_recipient.to_owned(),
+            output_path: out_a.display().to_string(),
+            allow_classical_recipient: true,
+        },
+    )
+    .await?;
+    assert_eq!(classical_ok.code, DecisionCode::Ok);
+    assert!(out_a.exists());
+    std::fs::remove_file(&out_a)?;
+
+    // S11c: Path binding mismatch (token approved for `out_a`, caller requests `out_b`) MUST fail!
+    let pq_target_a = format_handover_export_target(pq_recipient, &canonical_a);
+    let tok_pq = mint_token(pq_target_a).await?;
+    let wrong_path = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::HandoverExport {
+            approval_token: tok_pq.clone(),
+            recipient_age_pubkey: pq_recipient.to_owned(),
+            output_path: out_b.display().to_string(),
+            allow_classical_recipient: false,
+        },
+    )
+    .await?;
+    assert_eq!(wrong_path.code, DecisionCode::Denied);
+    assert!(!out_b.exists());
+
+    // S11d: Locked vault check happens BEFORE consuming the single-use `approval_token`!
+    let _ = daemon.state().lock_vault();
+    let locked_resp = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::HandoverExport {
+            approval_token: tok_pq.clone(),
+            recipient_age_pubkey: pq_recipient.to_owned(),
+            output_path: out_a.display().to_string(),
+            allow_classical_recipient: false,
+        },
+    )
+    .await?;
+    assert_eq!(locked_resp.code, DecisionCode::BrokerDown);
+    assert!(!out_a.exists());
+
+    // Unlock and retry with the EXACT SAME token — MUST succeed and export >320 KiB without hanging!
+    daemon.state().unlock_with_master_key(mk)?;
+    let pq_ok = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        rpc_admin(
+            daemon.admin_socket_path(),
+            AdminRequest::HandoverExport {
+                approval_token: tok_pq,
+                recipient_age_pubkey: pq_recipient.to_owned(),
+                output_path: out_a.display().to_string(),
+                allow_classical_recipient: false,
+            },
+        ),
+    )
+    .await??;
+    assert_eq!(pq_ok.code, DecisionCode::Ok);
+    match pq_ok.payload {
+        Some(AdminResponsePayload::HandoverExported {
+            items_exported,
+            bytes_written,
+            ..
+        }) => {
+            assert_eq!(items_exported, 1);
+            assert!(bytes_written > 256 * 1024);
+        }
+        other => return Err(format!("unexpected payload: {other:?}").into()),
+    }
+    assert_eq!(
+        std::fs::metadata(&out_a)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let _ = relay_shutdown.send(());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout() -> TestResult {
+    struct BwMock {
+        sync_response: SyncResponse,
+        hits: usize,
+        delay_ms: u64,
+    }
+
+    let email = "migrate@example.com";
+    let master_pw = "legacy-v1-master-password-must-be-deleted";
+    let test_kdf = KdfPolicy::custom_for_tests(1_000, 1024, 1);
+    let master_key = derive_master_key_with_policy(
+        master_pw.as_bytes(),
+        email,
+        KdfSpec::Argon2id {
+            iterations: 2,
+            memory_kib: 4 * 1024,
+            parallelism: 1,
+        },
+        test_kdf,
+    )?;
+    let stretched = stretch_master_key(&master_key)?;
+    let user_key = SymmetricKey::generate_v1()?;
+    let protected_user_key = encrypt_type2(
+        stretched.enc_key(),
+        stretched.mac_key(),
+        user_key.to_secret_bytes().as_slice(),
+    )?;
+    let mut rng = OsRng;
+    let user_rsa = RsaPrivateKey::new(&mut rng, 2048)?;
+    let user_rsa_pub = RsaPublicKey::from(&user_rsa);
+    let protected_priv = user_key.encrypt(user_rsa.to_pkcs8_der()?.as_bytes())?;
+    let org_key = SymmetricKey::generate_v1()?;
+    let wrapped_org_key = wrap_rsa_key(
+        &user_rsa_pub,
+        RsaCipherType::OaepSha256,
+        org_key.to_secret_bytes().as_slice(),
+    )?;
+
+    let make_sync =
+        |cipher_id: &str, col_id: &str| -> Result<SyncResponse, Box<dyn std::error::Error>> {
+            Ok(SyncResponse {
+                profile: SyncProfile {
+                    id: "u-mig-1".to_owned(),
+                    email: email.to_owned(),
+                    key: protected_user_key.clone(),
+                    private_key: Some(protected_priv.clone()),
+                    organizations: vec![SyncOrganization {
+                        id: "org-1".to_owned(),
+                        name: "Org".to_owned(),
+                        key: wrapped_org_key.clone(),
+                    }],
+                },
+                folders: Vec::new(),
+                collections: vec![
+                    SyncCollection {
+                        id: "col-a".to_owned(),
+                        organization_id: "org-1".to_owned(),
+                        name: org_key.encrypt(b"ColA")?,
+                    },
+                    SyncCollection {
+                        id: "col-b".to_owned(),
+                        organization_id: "org-1".to_owned(),
+                        name: org_key.encrypt(b"ColB")?,
+                    },
+                ],
+                ciphers: vec![SyncCipher {
+                    id: cipher_id.to_owned(),
+                    cipher_type: 1,
+                    revision_date: "2026-12-11T00:00:00Z".to_owned(),
+                    deleted_date: None,
+                    organization_id: Some("org-1".to_owned()),
+                    folder_id: None,
+                    collection_ids: vec![col_id.to_owned()],
+                    key: None,
+                    data: None,
+                    name: Some(org_key.encrypt(b"Synced Item")?),
+                    notes: None,
+                    login: Some(CipherLogin {
+                        username: Some(org_key.encrypt(b"u")?),
+                        password: Some(org_key.encrypt(b"p")?),
+                        totp: None,
+                        uris: vec![CipherLoginUri {
+                            uri: Some(org_key.encrypt(b"https://example.org")?),
+                            r#match: Some(0),
+                        }],
+                        fido2_credentials: Vec::new(),
+                    }),
+                    fields: Vec::new(),
+                }],
+            })
+        };
+
+    let spawn_bw = |st: Arc<Mutex<BwMock>>| async move {
+        let app = Router::new()
+            .route(
+                "/identity/accounts/prelogin",
+                post(|| async {
+                    Json(PreloginResponse {
+                        kdf: 1,
+                        kdf_iterations: 2,
+                        kdf_memory: Some(4),
+                        kdf_parallelism: Some(1),
+                    })
+                }),
+            )
+            .route(
+                "/identity/connect/token",
+                post(
+                    |State(s): State<Arc<Mutex<BwMock>>>,
+                     Form(_form): Form<HashMap<String, String>>| async move {
+                        let delay = s.lock().await.delay_ms;
+                        if delay > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        let mut g = s.lock().await;
+                        g.hits += 1;
+                        Ok::<_, StatusCode>(Json(TokenResponse {
+                            access_token: "tok".to_owned(),
+                            expires_in: 3600,
+                            token_type: "Bearer".to_owned(),
+                            refresh_token: None,
+                            key: Some(g.sync_response.profile.key.clone()),
+                            private_key: g.sync_response.profile.private_key.clone(),
+                            kdf: Some(1),
+                            kdf_iterations: Some(2),
+                            kdf_memory: Some(4),
+                            kdf_parallelism: Some(1),
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/api/sync",
+                get(|State(s): State<Arc<Mutex<BwMock>>>| async move {
+                    let g = s.lock().await;
+                    Json(g.sync_response.clone())
+                }),
+            )
+            .with_state(st);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        Ok::<_, Box<dyn std::error::Error>>((addr, tx))
+    };
+
+    let st_a = Arc::new(Mutex::new(BwMock {
+        sync_response: make_sync("item-from-a", "col-a")?,
+        hits: 0,
+        delay_ms: 0,
+    }));
+    let (addr_a, stop_a) = spawn_bw(Arc::clone(&st_a)).await?;
+
+    let st_b = Arc::new(Mutex::new(BwMock {
+        sync_response: make_sync("item-from-b", "col-b")?,
+        hits: 0,
+        delay_ms: 0,
+    }));
+    let (addr_b, stop_b) = spawn_bw(Arc::clone(&st_b)).await?;
+
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let _ = setup_enrolled_key(&keys_dir)?;
+    let daemon_sec = base_daemon_section(tmp.path(), &keys_dir, None);
+    let db_path = daemon_sec.vault_db_path.clone();
+    let mk = VaultMasterKey::generate()?;
+
+    // S5 Case A: Seed legacy `bitwarden_sync_creds_v1` with API key + master password in SQLite BEFORE unlock.
+    {
+        let pre_store = latch_crypto::store::VaultStore::open_file(&db_path, mk.clone())?;
+        let legacy_v1 = BitwardenSyncCredentials {
+            master_password: Some(master_pw.to_owned()),
+            api_client_id: Some("user.v1".to_owned()),
+            api_client_secret: Some("v1-secret".to_owned()),
+        };
+        pre_store.set_sealed_meta("bitwarden_sync_creds_v1", &serde_json::to_vec(&legacy_v1)?)?;
+    }
+
+    let cfg = DaemonConfig {
+        daemon: daemon_sec,
+        vault: None,
+        bitwarden: Some(BitwardenConfig {
+            base_url: format!("http://{addr_a}"),
+            device_identifier: "dev-mig".to_owned(),
+            allowed_collection_ids: vec!["col-a".to_owned()],
+            email: Some(email.to_owned()),
+            api_client_id: Some("user.v1".to_owned()),
+            test_kdf_policy: true,
+        }),
+        backup: None,
+        capabilities: Vec::new(),
+    };
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(mk.clone()))),
+        Vec::new(),
+    )
+    .await?;
+
+    // Credential-less sync migrates v1 -> v2, deletes v1 (no master password left sealed!), and syncs item-from-a!
+    let mig_resp = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::Sync {
+            credentials: None,
+            save_credentials: false,
+        },
+    )
+    .await?;
+    assert_eq!(mig_resp.code, DecisionCode::Ok);
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        assert!(store.get_sealed_meta("bitwarden_sync_creds_v1")?.is_none());
+        let v2 = store
+            .get_sealed_meta("bitwarden_auto_sync_v2")?
+            .ok_or("missing v2")?;
+        assert!(!String::from_utf8_lossy(v2.as_slice()).contains(master_pw));
+        assert!(load_cached_item(store, "item-from-a")?.is_some());
+    }
+
+    // S8 & S9: Update DaemonConfig to point to server B + col-b; auto-sync MUST use current config (NOT cached server A)!
+    {
+        let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
+        if let Some(bw) = cfg_w.bitwarden.as_mut() {
+            bw.base_url = format!("http://{addr_b}");
+            bw.allowed_collection_ids = vec!["col-b".to_owned()];
+        }
+    }
+    let ran = daemon
+        .state()
+        .try_auto_sync_if_configured(std::time::Duration::ZERO)
+        .await?;
+    assert!(ran);
+    assert_eq!(st_a.lock().await.hits, 1);
+    assert_eq!(st_b.lock().await.hits, 1);
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        assert!(load_cached_item(store, "item-from-b")?.is_some());
+        assert!(load_cached_item(store, "item-from-a")?.is_none());
+    }
+
+    // S8: Monotonic cooldown skips immediate re-call within `min_interval`!
+    let skipped = daemon
+        .state()
+        .try_auto_sync_if_configured(std::time::Duration::from_secs(60))
+        .await?;
+    assert!(!skipped);
+    assert_eq!(st_b.lock().await.hits, 1);
+
+    // S7: Bounded inline on-demand sync timeout prevents slow Bitwarden server from stalling betake!
+    let tmp_slow = tempfile::tempdir()?;
+    let keys_slow = tmp_slow.path().join("keys");
+    let _ = setup_enrolled_key(&keys_slow)?;
+    let mut slow_sec = base_daemon_section(tmp_slow.path(), &keys_slow, None);
+    slow_sec.allow_vault_browser_fill = true;
+    let slow_cfg = DaemonConfig {
+        daemon: slow_sec,
+        vault: None,
+        bitwarden: Some(BitwardenConfig {
+            base_url: format!("http://{addr_b}"),
+            device_identifier: "dev-slow".to_owned(),
+            allowed_collection_ids: vec!["col-b".to_owned()],
+            email: Some(email.to_owned()),
+            api_client_id: Some("user.v1".to_owned()),
+            test_kdf_policy: true,
+        }),
+        backup: None,
+        capabilities: Vec::new(),
+    };
+    let slow_daemon = LatchDaemon::start(
+        slow_cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+    // Seed v2 creds in slow_daemon and make server B stall for 5 seconds
+    {
+        let v2_bytes = {
+            let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+            let store = guard.as_ref().ok_or("locked")?;
+            store
+                .get_sealed_meta("bitwarden_auto_sync_v2")?
+                .ok_or("missing v2")?
+                .as_slice()
+                .to_vec()
+        };
+        let guard = slow_daemon
+            .state()
+            .vault_store
+            .lock()
+            .map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        store.set_sealed_meta("bitwarden_auto_sync_v2", &v2_bytes)?;
+    }
+    st_b.lock().await.delay_ms = 5_000;
+    let t0 = tokio::time::Instant::now();
+    let slow_res = slow_daemon
+        .state()
+        .betake_list_for_origin_with_sync_timeout(
+            &ListForOriginRequest {
+                v: 1,
+                id: "s7-slow".to_owned(),
+                origin: "https://never-cached.example".to_owned(),
+                frame_origin: "https://never-cached.example".to_owned(),
+                session_id: "sess".to_owned(),
+            },
+            std::time::Duration::from_millis(150),
+        )
+        .await
+        .map_err(|e| format!("unexpected betake list failure: {e:?}"))?;
+    assert!(slow_res.ok);
+    assert!(slow_res.items.is_empty());
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    st_b.lock().await.delay_ms = 0;
+    slow_daemon.shutdown().await;
+
+    // S9: When `vault.backend == Local`, auto-sync MUST refuse and NOT hit the server!
+    let hits_before_local = st_b.lock().await.hits;
+    {
+        let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
+        cfg_w.vault = Some(VaultConfig {
+            backend: VaultBackend::Local,
+        });
+    }
+    assert!(!daemon.state().has_stored_auto_sync_creds());
+    let local_ran = daemon
+        .state()
+        .try_auto_sync_if_configured(std::time::Duration::ZERO)
+        .await?;
+    assert!(!local_ran);
+    assert_eq!(st_b.lock().await.hits, hits_before_local);
+
+    // S5 Case B: Password-only `bitwarden_sync_creds_v1` (no API key) is deleted immediately on unlock!
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        let _ = store.delete_sealed_meta("bitwarden_auto_sync_v2")?;
+        let pw_only = BitwardenSyncCredentials {
+            master_password: Some(master_pw.to_owned()),
+            api_client_id: None,
+            api_client_secret: None,
+        };
+        store.set_sealed_meta("bitwarden_sync_creds_v1", &serde_json::to_vec(&pw_only)?)?;
+    }
+    let _ = daemon.state().lock_vault();
+    daemon.state().unlock_with_master_key(mk)?;
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        assert!(store.get_sealed_meta("bitwarden_sync_creds_v1")?.is_none());
+    }
+
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s15_secret_set_merges_omitted_fields_and_supports_replace() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let _ = setup_enrolled_key(&keys_dir)?;
+    let cfg = DaemonConfig {
+        daemon: base_daemon_section(tmp.path(), &keys_dir, Some("merge-test")),
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: Vec::new(),
+    };
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+
+    // 1. Create initial Login item with username, password, totp, uri, and custom field
+    let create = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::SecretSet {
+            name: "github-work".to_owned(),
+            kind: Some(VaultItemKind::Login),
+            uris: vec!["https://github.com".to_owned()],
+            username: Some("octocat".to_owned()),
+            password: Some("initial-pw".to_owned()),
+            totp: Some("JBSWY3DPEHPK3PXP".to_owned()),
+            secret_value: None,
+            fields: BTreeMap::from([("recovery_code".to_owned(), "rec-1".to_owned())]),
+            browser_fillable: Some(true),
+            replace: false,
+        },
+    )
+    .await?;
+    assert_eq!(create.code, DecisionCode::Ok);
+    let item_id = match create.payload {
+        Some(AdminResponsePayload::SecretSaved { item }) => item.id,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    // 2. Partial update adding only a new custom field (`replace: false`) MUST preserve all omitted fields!
+    let merged = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::SecretSet {
+            name: "github-work".to_owned(),
+            kind: None,
+            uris: Vec::new(),
+            username: None,
+            password: None,
+            totp: None,
+            secret_value: None,
+            fields: BTreeMap::from([("api_key".to_owned(), "ghp_secret".to_owned())]),
+            browser_fillable: None,
+            replace: false,
+        },
+    )
+    .await?;
+    assert_eq!(merged.code, DecisionCode::Ok);
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        let stored = load_cached_item(store, &item_id)?.ok_or("missing item")?;
+        assert!(stored.browser_fillable);
+        let login = stored.login.as_ref().ok_or("missing login")?;
+        assert_eq!(login.username.as_deref(), Some("octocat"));
+        assert_eq!(login.password.as_deref(), Some("initial-pw"));
+        assert_eq!(login.totp.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert_eq!(login.uris.len(), 1);
+        assert_eq!(login.uris[0].uri, "https://github.com");
+        assert!(
+            stored
+                .fields
+                .iter()
+                .any(|f| f.name == "recovery_code" && f.value == "rec-1")
+        );
+        assert!(
+            stored
+                .fields
+                .iter()
+                .any(|f| f.name == "api_key" && f.value == "ghp_secret")
+        );
+    }
+
+    // 3. Full replace (`replace: true`) clears omitted fields!
+    let replaced = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::SecretSet {
+            name: "github-work".to_owned(),
+            kind: Some(VaultItemKind::Login),
+            uris: Vec::new(),
+            username: Some("new-user".to_owned()),
+            password: None,
+            totp: None,
+            secret_value: None,
+            fields: BTreeMap::new(),
+            browser_fillable: Some(false),
+            replace: true,
+        },
+    )
+    .await?;
+    assert_eq!(replaced.code, DecisionCode::Ok);
+    {
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        let stored = load_cached_item(store, &item_id)?.ok_or("missing item")?;
+        assert!(!stored.browser_fillable);
+        assert!(stored.fields.is_empty());
+        let login = stored.login.as_ref().ok_or("missing login")?;
+        assert_eq!(login.username.as_deref(), Some("new-user"));
+        assert!(login.password.is_none());
+        assert!(login.totp.is_none());
+        assert!(login.uris.is_empty());
     }
 
     daemon.shutdown().await;

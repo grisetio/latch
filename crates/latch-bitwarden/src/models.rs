@@ -318,12 +318,81 @@ impl fmt::Debug for VaultItem {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Zeroize, ZeroizeOnDrop)]
+pub struct DecryptedUri {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_type: Option<u8>,
+}
+
+impl DecryptedUri {
+    pub fn new(uri: impl Into<String>, match_type: Option<u8>) -> Self {
+        Self {
+            uri: uri.into(),
+            match_type,
+        }
+    }
+
+    pub fn domain_default(uri: impl Into<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            match_type: None,
+        }
+    }
+}
+
+impl From<String> for DecryptedUri {
+    fn from(uri: String) -> Self {
+        Self::domain_default(uri)
+    }
+}
+
+impl From<&str> for DecryptedUri {
+    fn from(uri: &str) -> Self {
+        Self::domain_default(uri)
+    }
+}
+
+impl fmt::Debug for DecryptedUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptedUri")
+            .field("uri", &self.uri)
+            .field("match_type", &self.match_type)
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for DecryptedUri {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum UriRepr {
+            Plain(String),
+            Structured {
+                uri: String,
+                #[serde(default, alias = "match", alias = "matchType")]
+                match_type: Option<u8>,
+            },
+        }
+        match UriRepr::deserialize(deserializer)? {
+            UriRepr::Plain(uri) => Ok(Self {
+                uri,
+                match_type: None,
+            }),
+            UriRepr::Structured { uri, match_type } => Ok(Self { uri, match_type }),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DecryptedLogin {
     pub username: Option<String>,
     pub password: Option<String>,
     pub totp: Option<String>,
-    pub uris: Vec<String>,
+    pub uris: Vec<DecryptedUri>,
     pub passkeys: Vec<DecryptedPasskey>,
 }
 
@@ -432,5 +501,47 @@ mod tests {
             assert!(sync.folders.is_empty());
             assert!(sync.collections.is_empty());
         }
+    }
+
+    #[test]
+    fn decrypted_uri_deserializes_legacy_strings_and_structured_match_types()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy_json = r#"{
+            "username": "alice",
+            "password": "pw",
+            "totp": null,
+            "uris": ["https://samsonite.com", "https://example.com"],
+            "passkeys": []
+        }"#;
+        let legacy: DecryptedLogin = serde_json::from_str(legacy_json)?;
+        assert_eq!(
+            legacy.uris,
+            vec![
+                DecryptedUri::new("https://samsonite.com", None),
+                DecryptedUri::new("https://example.com", None),
+            ]
+        );
+
+        let structured_json = r#"{
+            "username": "alice",
+            "password": "pw",
+            "totp": null,
+            "uris": [
+                {"uri": "https://samsonite.com", "match_type": 0},
+                {"uri": "https://exact.example.com", "match": 3},
+                {"uri": "https://never.example.com", "matchType": 5}
+            ],
+            "passkeys": []
+        }"#;
+        let structured: DecryptedLogin = serde_json::from_str(structured_json)?;
+        assert_eq!(
+            structured.uris,
+            vec![
+                DecryptedUri::new("https://samsonite.com", Some(0)),
+                DecryptedUri::new("https://exact.example.com", Some(3)),
+                DecryptedUri::new("https://never.example.com", Some(5)),
+            ]
+        );
+        Ok(())
     }
 }

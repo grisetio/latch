@@ -6,9 +6,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use latch_bitwarden::{
     BitwardenClient, BitwardenError, CipherField, CipherLogin, CipherLoginUri, ClientConfig,
-    CreateCipherRequest, DecryptedField, DecryptedLogin, PreloginRequest, PreloginResponse,
-    SyncCipher, SyncCollection, SyncFolder, SyncOptions, SyncOrganization, SyncProfile,
-    SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem, load_cached_item,
+    CreateCipherRequest, DecryptedField, DecryptedLogin, DecryptedUri, PreloginRequest,
+    PreloginResponse, SyncCipher, SyncCollection, SyncFolder, SyncOptions, SyncOrganization,
+    SyncProfile, SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem, load_cached_item,
 };
 use latch_crypto::bitwarden::{
     RsaCipherType, SymmetricKey, encrypt_type2, encrypt_v2_data_envelope, wrap_rsa_key,
@@ -445,11 +445,14 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let options = SyncOptions {
         allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
-        collection_name: None,
     };
-    let sync_res = client
-        .sync_into_store_returning_user_key(&derived_mk, &store, &options)
-        .await?;
+    let fetched_sync = client.fetch_sync().await?;
+    let sync_res = BitwardenClient::apply_sync_response_returning_user_key(
+        &fetched_sync,
+        &derived_mk,
+        &store,
+        &options,
+    )?;
     let report = sync_res.report;
     let derived_user_key = sync_res.user_key;
     assert_eq!(report.folders_decrypted, 1);
@@ -462,18 +465,15 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     let user_key_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let uk_client_cfg = ClientConfig::new(format!("http://{addr}"), "device-test-002");
     let uk_client = BitwardenClient::new(uk_client_cfg)?;
-    let uk_report = uk_client
-        .sync_with_user_key(
-            "user.client-123",
-            "api-secret-xyz",
-            &derived_user_key,
-            &user_key_store,
-            &SyncOptions {
-                allowed_collection_ids: HashSet::new(),
-                collection_name: Some("Agent Secrets".to_owned()),
-            },
-        )
+    let uk_sync = uk_client
+        .fetch_sync_with_client_credentials("user.client-123", "api-secret-xyz")
         .await?;
+    let uk_report = BitwardenClient::apply_sync_response_with_user_key(
+        &uk_sync,
+        &derived_user_key,
+        &user_key_store,
+        &options,
+    )?;
     assert_eq!(uk_report.items_synced, 2);
     assert!(load_cached_item(&user_key_store, "cipher-v1-in-scope")?.is_some());
     assert!(load_cached_item(&user_key_store, "cipher-v2-in-scope")?.is_some());
@@ -494,7 +494,7 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
             username: Some("bot".to_owned()),
             password: Some("onboarded-token".to_owned()),
             totp: None,
-            uris: vec!["https://api.github.com".to_owned()],
+            uris: vec![DecryptedUri::domain_default("https://api.github.com")],
             passkeys: Vec::new(),
         }),
         fields: vec![DecryptedField {
@@ -546,7 +546,13 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         }
         orig
     };
-    let tampered_sync = client.sync_into_store(&derived_mk, &store, &options).await;
+    let tampered_sync_resp = client.fetch_sync().await?;
+    let tampered_sync = BitwardenClient::apply_sync_response_returning_user_key(
+        &tampered_sync_resp,
+        &derived_mk,
+        &store,
+        &options,
+    );
     assert!(matches!(tampered_sync, Err(BitwardenError::Crypto(_))));
 
     // Failed/tampered sync MUST NOT prune previously synced valid items
@@ -560,17 +566,26 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
             c.data = original_v2_data.clone();
         }
     }
-    let clean_sync = client
-        .sync_into_store(&derived_mk, &store, &options)
-        .await?;
+    let clean_sync_resp = client.fetch_sync().await?;
+    let clean_sync = BitwardenClient::apply_sync_response_returning_user_key(
+        &clean_sync_resp,
+        &derived_mk,
+        &store,
+        &options,
+    )?
+    .report;
     assert_eq!(clean_sync.items_synced, 2);
     assert_eq!(clean_sync.items_pruned, 0);
 
     // Now test pruning in a separate store clone so offline checks below still see v1+v2
     let prune_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
-    client
-        .sync_into_store(&derived_mk, &prune_store, &options)
-        .await?;
+    let initial_prune_resp = client.fetch_sync().await?;
+    BitwardenClient::apply_sync_response_returning_user_key(
+        &initial_prune_resp,
+        &derived_mk,
+        &prune_store,
+        &options,
+    )?;
     assert!(load_cached_item(&prune_store, "cipher-v1-in-scope")?.is_some());
     assert!(load_cached_item(&prune_store, "cipher-v2-in-scope")?.is_some());
     {
@@ -582,9 +597,14 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
             c2.collection_ids = vec!["col-human-only".to_owned()];
         }
     }
-    let pruned_report = client
-        .sync_into_store(&derived_mk, &prune_store, &options)
-        .await?;
+    let pruned_sync_resp = client.fetch_sync().await?;
+    let pruned_report = BitwardenClient::apply_sync_response_returning_user_key(
+        &pruned_sync_resp,
+        &derived_mk,
+        &prune_store,
+        &options,
+    )?
+    .report;
     assert_eq!(pruned_report.items_synced, 0);
     assert_eq!(pruned_report.items_skipped_deleted, 1);
     assert_eq!(pruned_report.items_pruned, 2);

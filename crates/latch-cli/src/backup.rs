@@ -9,7 +9,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use latch_crypto::random_bytes;
 use latch_crypto::store::{BackupKey, VaultMasterKey, VaultStore};
-use latch_daemon::{BackupTargetConfig, DaemonConfig, validate_pq_age_recipient};
+use latch_daemon::{
+    BackupTargetConfig, DaemonConfig, validate_pq_age_recipient, verify_age_pq_only_header,
+};
 use latch_protocol::{AdminRequest, BackupMaterial, DecisionCode, DestructiveAction};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -43,6 +45,42 @@ struct UploadedTargetResult {
     key_dest: String,
     backup_sha256: String,
     key_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackupFileKind {
+    Backup,
+    KeyAge,
+}
+
+pub fn is_valid_backup_stamp(stamp: &str) -> bool {
+    let b = stamp.as_bytes();
+    b.len() == 16
+        && b.get(0..8)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        && b.get(8) == Some(&b'T')
+        && b.get(9..15)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        && b.get(15) == Some(&b'Z')
+}
+
+fn parse_profile_backup_filename<'a>(
+    profile: &str,
+    filename: &'a str,
+) -> Option<(&'a str, BackupFileKind)> {
+    let prefix = backup_prefix(profile);
+    let rest = filename.strip_prefix(&prefix)?;
+    if let Some(stamp) = rest.strip_suffix(".backup")
+        && is_valid_backup_stamp(stamp)
+    {
+        return Some((stamp, BackupFileKind::Backup));
+    }
+    if let Some(stamp) = rest.strip_suffix(".key.age")
+        && is_valid_backup_stamp(stamp)
+    {
+        return Some((stamp, BackupFileKind::KeyAge));
+    }
+    None
 }
 
 fn backup_prefix(profile: &str) -> String {
@@ -143,65 +181,6 @@ pub fn md5_hex(data: &[u8]) -> String {
     out[8..12].copy_from_slice(&c0.to_le_bytes());
     out[12..16].copy_from_slice(&d0.to_le_bytes());
     hex::encode(out)
-}
-
-/// Verifies an `age` file header contains ONLY post-quantum recipient stanzas
-/// (rejecting `X25519`, `piv-p256`, `scrypt`, `ssh-rsa`, `ssh-ed25519`, or empty stanzas).
-pub fn verify_age_pq_only_header(age_bytes: &[u8]) -> Result<(), String> {
-    // Parse ASCII lines up to the `--- ` MAC header delimiter.
-    let mut header_end = None;
-    let mut offset = 0usize;
-    let mut lines: Vec<&str> = Vec::new();
-    while offset < age_bytes.len() {
-        let slice = age_bytes.get(offset..).unwrap_or(&[]);
-        let nl_pos = slice.iter().position(|b| *b == b'\n');
-        let line_bytes = match nl_pos {
-            Some(pos) => slice.get(..pos).unwrap_or(&[]),
-            None => slice,
-        };
-        let line = std::str::from_utf8(line_bytes)
-            .map_err(|_| "age header contains non-UTF-8 bytes".to_owned())?;
-        lines.push(line);
-        if line.starts_with("--- ") {
-            header_end = Some(offset + line_bytes.len());
-            break;
-        }
-        match nl_pos {
-            Some(pos) => offset += pos + 1,
-            None => break,
-        }
-    }
-
-    if header_end.is_none() {
-        return Err("age header missing `--- ` MAC delimiter".to_owned());
-    }
-    if lines.first().copied() != Some("age-encryption.org/v1") {
-        return Err("age file missing `age-encryption.org/v1` magic header".to_owned());
-    }
-
-    let mut stanza_count = 0usize;
-    for line in &lines {
-        if let Some(rest) = line.strip_prefix("-> ") {
-            stanza_count += 1;
-            let stanza_type = rest.split_whitespace().next().unwrap_or("");
-            let lower = stanza_type.to_ascii_lowercase();
-            let forbidden = matches!(
-                lower.as_str(),
-                "x25519" | "piv-p256" | "scrypt" | "ssh-rsa" | "ssh-ed25519"
-            ) || lower.starts_with("ssh-");
-            let is_pq = lower.starts_with("mlkem") || lower.contains("pq");
-            if forbidden || !is_pq {
-                return Err(format!(
-                    "age header contains non-post-quantum stanza `{stanza_type}`"
-                ));
-            }
-        }
-    }
-
-    if stanza_count == 0 {
-        return Err("age header contains no recipient stanzas".to_owned());
-    }
-    Ok(())
 }
 
 fn select_targets<'a>(
@@ -738,20 +717,19 @@ pub fn list_profile_backups_on_targets(
     profile: &str,
     targets: &[BackupTargetConfig],
 ) -> Result<Vec<TargetStampInventory>, String> {
-    let prefix = backup_prefix(profile);
     let mut inventories = Vec::with_capacity(targets.len());
 
     for target in targets {
         let files = list_target_filenames(target)?;
         let mut by_stamp: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         for name in files {
-            let Some(rest) = name.strip_prefix(&prefix) else {
+            let Some((stamp, kind)) = parse_profile_backup_filename(profile, &name) else {
                 continue;
             };
-            if let Some(stamp) = rest.strip_suffix(".backup") {
-                by_stamp.entry(stamp.to_owned()).or_insert((false, false)).0 = true;
-            } else if let Some(stamp) = rest.strip_suffix(".key.age") {
-                by_stamp.entry(stamp.to_owned()).or_insert((false, false)).1 = true;
+            let slot = by_stamp.entry(stamp.to_owned()).or_insert((false, false));
+            match kind {
+                BackupFileKind::Backup => slot.0 = true,
+                BackupFileKind::KeyAge => slot.1 = true,
             }
         }
         let mut stamps: Vec<BackupStampEntry> = by_stamp
@@ -903,6 +881,11 @@ pub fn backup_restore(
             })
             .ok_or_else(|| format!("no complete backup stamps found on target `{from_target}`"))?
     } else {
+        if !is_valid_backup_stamp(stamp_arg) {
+            return Err(format!(
+                "invalid backup stamp `{stamp_arg}`: expected `YYYYMMDDTHHMMSSZ` or `latest`"
+            ));
+        }
         stamp_arg.to_owned()
     };
 
@@ -1033,15 +1016,12 @@ pub fn purge_profile_backups_on_targets(
     profile: &str,
     targets: &[BackupTargetConfig],
 ) -> Result<Vec<String>, String> {
-    let prefix = backup_prefix(profile);
     let mut deleted = Vec::new();
     for target in targets {
         let files = list_target_filenames(target)?;
         let matching: Vec<String> = files
             .into_iter()
-            .filter(|f| {
-                f.starts_with(&prefix) && (f.ends_with(".backup") || f.ends_with(".key.age"))
-            })
+            .filter(|f| parse_profile_backup_filename(profile, f).is_some())
             .collect();
         delete_files_on_target(target, &matching)?;
         for f in matching {
@@ -1049,6 +1029,33 @@ pub fn purge_profile_backups_on_targets(
         }
     }
     Ok(deleted)
+}
+
+/// Plans filenames to prune for a single target (stamps sorted newest-first).
+/// Only complete `(has_backup && has_key_age)` pairs count toward `keep`, so a failed/incomplete
+/// upload can never evict the last restorable backup.
+pub fn plan_prune_stamps(profile: &str, stamps: &[BackupStampEntry], keep: usize) -> Vec<String> {
+    let mut to_delete = Vec::new();
+    let mut complete_kept = 0usize;
+    for entry in stamps {
+        let is_complete = entry.has_backup && entry.has_key_age;
+        if is_complete {
+            if complete_kept < keep {
+                complete_kept += 1;
+                continue;
+            }
+        } else if complete_kept < keep {
+            continue;
+        }
+        let (b, k) = backup_filenames(profile, &entry.stamp);
+        if entry.has_backup {
+            to_delete.push(b);
+        }
+        if entry.has_key_age {
+            to_delete.push(k);
+        }
+    }
+    to_delete
 }
 
 pub fn backup_prune(
@@ -1079,17 +1086,9 @@ pub fn backup_prune(
     let mut all_planned_files = Vec::new();
 
     for (target, inv) in selected.into_iter().zip(inventories) {
-        let mut to_delete = Vec::new();
-        for entry in inv.stamps.iter().skip(keep) {
-            let (b, k) = backup_filenames(&eff_profile, &entry.stamp);
-            if entry.has_backup {
-                all_planned_files.push(format!("{}:{b}", target.name()));
-                to_delete.push(b);
-            }
-            if entry.has_key_age {
-                all_planned_files.push(format!("{}:{k}", target.name()));
-                to_delete.push(k);
-            }
+        let to_delete = plan_prune_stamps(&eff_profile, &inv.stamps, keep);
+        for f in &to_delete {
+            all_planned_files.push(format!("{}:{f}", target.name()));
         }
         plan.push((target, to_delete));
     }
@@ -1186,7 +1185,6 @@ pub fn backup_purge(
         .cloned()
         .collect();
 
-    let prefix = backup_prefix(&eff_profile);
     let mut plan: Vec<(BackupTargetConfig, Vec<String>)> = Vec::new();
     let mut all_planned_files = Vec::new();
     let mut target_names = BTreeSet::new();
@@ -1196,9 +1194,7 @@ pub fn backup_purge(
         let files = list_target_filenames(&target)?;
         let matching: Vec<String> = files
             .into_iter()
-            .filter(|f| {
-                f.starts_with(&prefix) && (f.ends_with(".backup") || f.ends_with(".key.age"))
-            })
+            .filter(|f| parse_profile_backup_filename(&eff_profile, f).is_some())
             .collect();
         for f in &matching {
             all_planned_files.push(format!("{}:{f}", target.name()));
@@ -1308,5 +1304,107 @@ mod tests {
     fn shell_single_quote_escapes_embedded_quotes() {
         assert_eq!(shell_single_quote("/var/backups"), "'/var/backups'");
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn strict_backup_filename_parser_prevents_profile_prefix_collision_and_traversal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(is_valid_backup_stamp("20261211T153000Z"));
+        for bad in [
+            "",
+            "latest",
+            "../escape",
+            "20261211T15300Z",
+            "20261211T153000",
+            "20261211X153000Z",
+            "prod-20261211T153000Z",
+            "20261211T153000Z/../../etc/passwd",
+        ] {
+            assert!(!is_valid_backup_stamp(bad), "expected invalid stamp: {bad}");
+        }
+
+        let dir = tempfile::tempdir()?;
+        let acme_b = "latch-vault-acme-20261211T120000Z.backup";
+        let acme_k = "latch-vault-acme-20261211T120000Z.key.age";
+        let prod_b = "latch-vault-acme-prod-20261211T130000Z.backup";
+        let prod_k = "latch-vault-acme-prod-20261211T130000Z.key.age";
+        for f in [acme_b, acme_k, prod_b, prod_k] {
+            std::fs::write(dir.path().join(f), b"data")?;
+        }
+        let target = BackupTargetConfig::Local {
+            name: "disk".to_owned(),
+            path: dir.path().to_path_buf(),
+        };
+
+        let acme_invs = list_profile_backups_on_targets("acme", std::slice::from_ref(&target))?;
+        assert_eq!(acme_invs.len(), 1);
+        assert_eq!(acme_invs[0].stamps.len(), 1);
+        assert_eq!(acme_invs[0].stamps[0].stamp, "20261211T120000Z");
+
+        let prod_invs =
+            list_profile_backups_on_targets("acme-prod", std::slice::from_ref(&target))?;
+        assert_eq!(prod_invs[0].stamps.len(), 1);
+        assert_eq!(prod_invs[0].stamps[0].stamp, "20261211T130000Z");
+
+        // Purging `acme` MUST NOT touch `acme-prod`'s files!
+        let deleted = purge_profile_backups_on_targets("acme", std::slice::from_ref(&target))?;
+        assert_eq!(deleted.len(), 2);
+        assert!(!dir.path().join(acme_b).exists());
+        assert!(!dir.path().join(acme_k).exists());
+        assert!(dir.path().join(prod_b).exists());
+        assert!(dir.path().join(prod_k).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_counts_only_complete_backup_pairs_toward_keep() {
+        let stamps = vec![
+            // Newest is an incomplete failed upload (missing .key.age)
+            BackupStampEntry {
+                stamp: "20261211T150000Z".to_owned(),
+                has_backup: true,
+                has_key_age: false,
+            },
+            // Only complete restorable backup
+            BackupStampEntry {
+                stamp: "20261211T140000Z".to_owned(),
+                has_backup: true,
+                has_key_age: true,
+            },
+            // Older complete backup
+            BackupStampEntry {
+                stamp: "20261211T130000Z".to_owned(),
+                has_backup: true,
+                has_key_age: true,
+            },
+            // Older incomplete orphan
+            BackupStampEntry {
+                stamp: "20261211T120000Z".to_owned(),
+                has_backup: false,
+                has_key_age: true,
+            },
+        ];
+
+        // keep=1 MUST keep 140000Z (last complete pair) and prune 130000Z + 120000Z!
+        let del = plan_prune_stamps("acme", &stamps, 1);
+        assert_eq!(
+            del,
+            vec![
+                "latch-vault-acme-20261211T130000Z.backup".to_owned(),
+                "latch-vault-acme-20261211T130000Z.key.age".to_owned(),
+                "latch-vault-acme-20261211T120000Z.key.age".to_owned(),
+            ]
+        );
+
+        // keep=2 keeps both complete pairs (140000Z and 130000Z), pruning only older 120000Z!
+        let del2 = plan_prune_stamps("acme", &stamps, 2);
+        assert_eq!(
+            del2,
+            vec!["latch-vault-acme-20261211T120000Z.key.age".to_owned()]
+        );
+
+        // keep=0 prunes everything including incomplete newest
+        let del0 = plan_prune_stamps("acme", &stamps, 0);
+        assert_eq!(del0.len(), 6);
     }
 }

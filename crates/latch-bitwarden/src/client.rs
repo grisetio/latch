@@ -3,9 +3,9 @@
 use crate::error::BitwardenError;
 use crate::models::{
     CipherFido2Credential, CipherField, CipherLogin, CipherLoginUri, CreateCipherRequest,
-    DecryptedField, DecryptedLogin, DecryptedPasskey, PreloginRequest, PreloginResponse,
-    SyncCipher, SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest, V2CipherDataPayload,
-    VaultItem,
+    DecryptedField, DecryptedLogin, DecryptedPasskey, DecryptedUri, PreloginRequest,
+    PreloginResponse, SyncCipher, SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest,
+    V2CipherDataPayload, VaultItem,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -23,6 +23,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use rsa::RsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey as _;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use zeroize::Zeroize as _;
 
 const BROWSER_FILLABLE_FIELD: &str = "latch.browser_fillable";
@@ -73,8 +74,6 @@ pub struct SyncOptions {
     /// Strict collection ID allowlist. Only ciphers belonging to at least one
     /// listed collection are decrypted and persisted into the local `VaultStore`.
     pub allowed_collection_ids: HashSet<String>,
-    /// Optional decrypted collection name filter (matches any org collection whose decrypted name equals this).
-    pub collection_name: Option<String>,
 }
 
 pub struct BitwardenClient {
@@ -85,7 +84,11 @@ pub struct BitwardenClient {
 
 impl BitwardenClient {
     pub fn new(config: ClientConfig) -> Result<Self, BitwardenError> {
-        let http = reqwest::Client::builder().use_rustls_tls().build()?;
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()?;
         Ok(Self {
             http,
             config,
@@ -275,58 +278,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Syncs using `grant_type=client_credentials` + an already-derived `UserKey` (zero master password!).
-    pub async fn sync_with_user_key(
-        &self,
-        client_id: &str,
-        client_secret: &str,
-        user_key: &UserKey,
-        store: &VaultStore,
-        options: &SyncOptions,
-    ) -> Result<SyncReport, BitwardenError> {
-        let sync = self
-            .fetch_sync_with_client_credentials(client_id, client_secret)
-            .await?;
-        Self::apply_sync_response_with_user_key(&sync, user_key, store, options)
-    }
-
-    /// Fetches `/api/sync`, decrypts user key, org keys, folders, collections, and in-scope
-    /// v1/v2 ciphers, and writes them encrypted at rest into `store`.
-    pub async fn sync_into_store(
-        &self,
-        master_key: &SecretBytes,
-        store: &VaultStore,
-        options: &SyncOptions,
-    ) -> Result<SyncReport, BitwardenError> {
-        let res = self
-            .sync_into_store_returning_user_key(master_key, store, options)
-            .await?;
-        Ok(res.report)
-    }
-
-    /// Same as `sync_into_store`, also returning the derived `UserKey` so callers can cache
-    /// it for subsequent passwordless `sync_with_user_key` refreshes.
-    pub async fn sync_into_store_returning_user_key(
-        &self,
-        master_key: &SecretBytes,
-        store: &VaultStore,
-        options: &SyncOptions,
-    ) -> Result<SyncResult, BitwardenError> {
-        let sync = self.fetch_sync().await?;
-        Self::apply_sync_response_returning_user_key(&sync, master_key, store, options)
-    }
-
-    /// Decrypts a fetched `SyncResponse` and writes all in-scope items into `store` synchronously.
-    pub fn apply_sync_response(
-        sync: &SyncResponse,
-        master_key: &SecretBytes,
-        store: &VaultStore,
-        options: &SyncOptions,
-    ) -> Result<SyncReport, BitwardenError> {
-        let res = Self::apply_sync_response_returning_user_key(sync, master_key, store, options)?;
-        Ok(res.report)
-    }
-
     /// Decrypts a fetched `SyncResponse`, returning both the `SyncReport` and derived `UserKey`.
     pub fn apply_sync_response_returning_user_key(
         sync: &SyncResponse,
@@ -388,17 +339,11 @@ impl BitwardenClient {
             folders_decrypted += 1;
         }
         let mut collections_decrypted = 0usize;
-        let mut effective_collection_ids = options.allowed_collection_ids.clone();
         for col in &sync.collections {
             let key = org_keys
                 .get(&col.organization_id)
                 .ok_or_else(|| BitwardenError::MissingOrgKey(col.organization_id.clone()))?;
-            let decrypted_name = decrypt_utf8(key, &col.name)?;
-            if let Some(target_name) = &options.collection_name
-                && decrypted_name == *target_name
-            {
-                effective_collection_ids.insert(col.id.clone());
-            }
+            let _ = decrypt_utf8(key, &col.name)?;
             collections_decrypted += 1;
         }
 
@@ -417,7 +362,7 @@ impl BitwardenClient {
             let in_scope = cipher
                 .collection_ids
                 .iter()
-                .any(|cid| effective_collection_ids.contains(cid));
+                .any(|cid| options.allowed_collection_ids.contains(cid));
             if !in_scope {
                 items_skipped_out_of_scope += 1;
                 continue;
@@ -723,9 +668,12 @@ fn decrypt_login(key: &SymmetricKey, enc: &CipherLogin) -> Result<DecryptedLogin
         None => None,
     };
     let mut uris = Vec::with_capacity(enc.uris.len());
-    for CipherLoginUri { uri, .. } in &enc.uris {
+    for CipherLoginUri { uri, r#match } in &enc.uris {
         if let Some(u) = uri {
-            uris.push(decrypt_utf8(key, u)?);
+            uris.push(DecryptedUri {
+                uri: decrypt_utf8(key, u)?,
+                match_type: *r#match,
+            });
         }
     }
     let mut passkeys = Vec::with_capacity(enc.fido2_credentials.len());

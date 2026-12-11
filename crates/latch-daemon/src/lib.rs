@@ -8,8 +8,10 @@ pub mod state;
 
 pub use config::{
     BackupConfig, BackupKeyMode, BackupTargetConfig, BitwardenConfig, CapabilityConfig,
-    DaemonConfig, DaemonSection, SignerKind, VaultBackend, VaultConfig, default_runtime_dir,
+    DaemonConfig, DaemonSection, SignerKind, VaultBackend, VaultConfig,
+    canonicalize_handover_output_path, default_runtime_dir, format_handover_export_target,
     validate_age_recipient, validate_pq_age_recipient, validate_profile_name,
+    verify_age_pq_only_header,
 };
 pub use daemon::{DaemonHandle, LatchDaemon};
 pub use elevation::{ElevationSocketMessage, ElevationSocketRequest, ElevationSocketResult};

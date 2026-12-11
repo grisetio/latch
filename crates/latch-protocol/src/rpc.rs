@@ -471,8 +471,8 @@ pub enum AdminRequest {
     },
     SecretSet {
         name: String,
-        #[serde(default)]
-        kind: VaultItemKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<VaultItemKind>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         uris: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,6 +487,8 @@ pub enum AdminRequest {
         fields: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         browser_fillable: Option<bool>,
+        #[serde(default)]
+        replace: bool,
     },
     SecretList,
     SecretDelete {
@@ -511,6 +513,8 @@ pub enum AdminRequest {
         approval_token: String,
         recipient_age_pubkey: String,
         output_path: String,
+        #[serde(default)]
+        allow_classical_recipient: bool,
     },
     Shutdown,
 }
@@ -583,6 +587,7 @@ impl fmt::Debug for AdminRequest {
                 secret_value,
                 fields,
                 browser_fillable,
+                replace,
             } => f
                 .debug_struct("SecretSet")
                 .field("name", name)
@@ -594,6 +599,7 @@ impl fmt::Debug for AdminRequest {
                 .field("has_secret_value", &secret_value.is_some())
                 .field("field_count", &fields.len())
                 .field("browser_fillable", browser_fillable)
+                .field("replace", replace)
                 .finish(),
             Self::SecretList => f.write_str("SecretList"),
             Self::SecretDelete { id_or_name } => f
@@ -627,12 +633,14 @@ impl fmt::Debug for AdminRequest {
             Self::HandoverExport {
                 recipient_age_pubkey,
                 output_path,
+                allow_classical_recipient,
                 ..
             } => f
                 .debug_struct("HandoverExport")
                 .field("approval_token", &"[REDACTED]")
                 .field("recipient_age_pubkey", recipient_age_pubkey)
                 .field("output_path", output_path)
+                .field("allow_classical_recipient", allow_classical_recipient)
                 .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }

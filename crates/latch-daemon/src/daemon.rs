@@ -189,7 +189,7 @@ impl LatchDaemon {
                     tokio::select! {
                         _ = &mut rx => break,
                         _ = ticker.tick() => {
-                            let min_interval = i64::try_from(interval_secs).unwrap_or(30).max(30);
+                            let min_interval = Duration::from_secs(interval_secs.saturating_sub(1).max(1));
                             if let Err(e) = st.try_auto_sync_if_configured(min_interval).await {
                                 tracing::warn!("background bitwarden auto-sync failed: {e}");
                             }

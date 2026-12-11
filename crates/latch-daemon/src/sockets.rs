@@ -730,6 +730,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             secret_value,
             fields,
             browser_fillable,
+            replace,
         } => match state.secret_set(
             peer.uid,
             name,
@@ -741,6 +742,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             secret_value,
             fields,
             browser_fillable,
+            replace,
         ) {
             Ok(item) => {
                 let mut details = BTreeMap::new();
@@ -874,12 +876,17 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             approval_token,
             recipient_age_pubkey,
             output_path,
-        } => match state.handover_export(
-            peer.uid,
-            &approval_token,
-            &recipient_age_pubkey,
-            Path::new(&output_path),
-        ) {
+            allow_classical_recipient,
+        } => match state
+            .handover_export(
+                peer.uid,
+                &approval_token,
+                &recipient_age_pubkey,
+                Path::new(&output_path),
+                allow_classical_recipient,
+            )
+            .await
+        {
             Ok((items_exported, bytes_written)) => {
                 let mut details = BTreeMap::new();
                 details.insert(

@@ -2513,7 +2513,9 @@ master_password = "leaked-in-nix-store"
                 username: Some("alice".to_owned()),
                 password: Some("console-pass-99".to_owned()),
                 totp: None,
-                uris: vec!["https://console.example.com".to_owned()],
+                uris: vec![latch_bitwarden::DecryptedUri::domain_default(
+                    "https://console.example.com",
+                )],
                 passkeys: vec![latch_bitwarden::DecryptedPasskey {
                     credential_id: "pk-cred-1".to_owned(),
                     rp_id: "console.example.com".to_owned(),

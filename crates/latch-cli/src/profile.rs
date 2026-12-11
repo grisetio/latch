@@ -5,7 +5,8 @@ use crate::backup::{list_profile_backups_on_targets, purge_profile_backups_on_ta
 use crate::client::{default_runtime_dir, send_admin_request, send_agent_request};
 use latch_daemon::{
     BackupConfig, BackupKeyMode, BackupTargetConfig, DaemonConfig, DaemonSection, VaultBackend,
-    VaultConfig, validate_age_recipient, validate_pq_age_recipient, validate_profile_name,
+    VaultConfig, canonicalize_handover_output_path, format_handover_export_target,
+    validate_age_recipient, validate_pq_age_recipient, validate_profile_name,
 };
 use latch_protocol::{
     AdminRequest, AdminResponsePayload, AgentRequest, AgentResponsePayload, DestructiveAction, b64,
@@ -285,14 +286,14 @@ pub fn request_and_consume_hardware_approval(
 /// Requests and waits for a Tier 3 `HandoverExport` approval token (consumed inside `HandoverExport`).
 pub fn request_handover_export_token(
     admin_sock: &Path,
-    recipient_age_pubkey: &str,
+    approval_target: &str,
     timeout_secs: u64,
 ) -> Result<(String, String), String> {
     let req_resp = send_admin_request(
         admin_sock,
         AdminRequest::RequestAdminApproval {
             action: DestructiveAction::HandoverExport,
-            target: recipient_age_pubkey.to_owned(),
+            target: approval_target.to_owned(),
         },
     )
     .map_err(|e| format!("failed requesting handover export approval: {e}"))?;
@@ -375,7 +376,7 @@ pub fn profile_create(args: ProfileCreateArgs, json_mode: bool) -> Result<(), St
 
     let (rev_port, fwd_port) = allocate_profile_ports(&args.name);
     let hostname = current_hostname();
-    let user = std::env::var("USER").unwrap_or_else(|_| "kgriset".to_owned());
+    let user = resolve_current_username()?;
     let machine_id_bytes: [u8; 32] =
         Sha256::digest(format!("{hostname}:{}", args.name).as_bytes()).into();
     let machine_id = b64::encode(&machine_id_bytes);
@@ -639,6 +640,7 @@ pub fn profile_handover(
     explicit_admin_sock: Option<&Path>,
     explicit_config: Option<&Path>,
     export_to: Option<(&str, &Path)>,
+    allow_classical_recipient: bool,
     json_mode: bool,
 ) -> Result<(), String> {
     validate_profile_name(name).map_err(|e| e.to_string())?;
@@ -679,15 +681,22 @@ pub fn profile_handover(
     };
 
     let export_result = if let Some((recipient, out_path)) = export_to {
-        validate_age_recipient(recipient).map_err(|e| e.to_string())?;
+        if allow_classical_recipient {
+            validate_age_recipient(recipient).map_err(|e| e.to_string())?;
+        } else {
+            validate_pq_age_recipient(recipient).map_err(|e| e.to_string())?;
+        }
+        let canonical_out = canonicalize_handover_output_path(out_path)?;
+        let approval_target = format_handover_export_target(recipient, &canonical_out);
         let (approval_token, approving_key_id) =
-            request_handover_export_token(&admin_sock, recipient, 120)?;
+            request_handover_export_token(&admin_sock, &approval_target, 120)?;
         let exp_resp = send_admin_request(
             &admin_sock,
             AdminRequest::HandoverExport {
                 approval_token,
                 recipient_age_pubkey: recipient.to_owned(),
-                output_path: out_path.display().to_string(),
+                output_path: canonical_out.display().to_string(),
+                allow_classical_recipient,
             },
         )
         .map_err(|e| format!("failed exporting handover bundle: {e}"))?;
@@ -775,8 +784,22 @@ pub fn profile_destroy(
     let cfg_path = explicit_config
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.config_path.clone());
+    if explicit_config.is_some() && !cfg_path.exists() {
+        return Err(format!(
+            "explicit config `{}` does not exist",
+            cfg_path.display()
+        ));
+    }
     let cfg_opt = if cfg_path.exists() {
-        Some(DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?)
+        let cfg = DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+        if cfg.effective_profile() != name {
+            return Err(format!(
+                "config `{}` belongs to profile `{}`, not `{name}`",
+                cfg_path.display(),
+                cfg.effective_profile()
+            ));
+        }
+        Some(cfg)
     } else {
         None
     };
@@ -866,7 +889,26 @@ pub fn profile_destroy(
         }
     }
 
-    let approval_target = format!("profile:{name}");
+    let mut target_parts = vec![
+        format!("profile:{name}"),
+        format!("config={}", paths.config_dir.display()),
+        format!("data={}", paths.data_dir.display()),
+        format!("runtime={}", paths.runtime_dir.display()),
+    ];
+    if let Some(p) = &local_key_path {
+        target_parts.push(format!("key={}", p.display()));
+    }
+    if let Some(p) = &betake_profile_dir {
+        target_parts.push(format!("betake={}", p.display()));
+    }
+    if !remote_targets.is_empty() {
+        let backups: Vec<String> = remote_targets
+            .iter()
+            .map(|t| format!("{}({})={}", t.name(), t.kind_str(), t.destination_display()))
+            .collect();
+        target_parts.push(format!("backups=[{}]", backups.join(", ")));
+    }
+    let approval_target = target_parts.join(" ");
     let (_approved_sock, approving_key_id) = request_and_consume_hardware_approval(
         &candidate_socks,
         DestructiveAction::DestroyProfile,
@@ -1009,6 +1051,32 @@ fn allocate_profile_ports(name: &str) -> (u16, u16) {
         }
     }
     (port, port + 1)
+}
+
+fn resolve_current_username() -> Result<String, String> {
+    for key in ["USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_owned());
+            }
+        }
+    }
+    if let Ok(out) = Command::new("id")
+        .arg("-un")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err("unable to determine current username from USER, LOGNAME, or `id -un`".to_owned())
 }
 
 fn current_hostname() -> String {

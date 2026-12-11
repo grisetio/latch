@@ -49,15 +49,34 @@ exit 1
         &bin_dir.join("age"),
         r#"#!/bin/sh
 if [ "$1" = "-e" ] && [ "$2" = "-r" ]; then
-  printf 'age-encryption.org/v1\n'
-  if [ "$FAKE_AGE_EMIT_CLASSICAL" = "1" ]; then
-    printf -- '-> X25519 fakeclassicalstanza\n'
-  else
-    printf -- '-> mlkem768x25519 fakepqstanza\n'
+  recipient="$3"
+  out=""
+  if [ "$4" = "-o" ] && [ -n "$5" ]; then
+    out="$5"
   fi
-  printf 'AAAA\n'
-  printf -- '--- FAKEMACVALUE\n'
-  cat
+  emit() {
+    printf 'age-encryption.org/v1\n'
+    if [ "$FAKE_AGE_EMIT_CLASSICAL" = "1" ]; then
+      printf -- '-> X25519 fakeclassicalstanza\n'
+    else
+      case "$recipient" in
+        age1pq1*|age1tagpq1*)
+          printf -- '-> mlkem768x25519 fakepqstanza\n'
+          ;;
+        *)
+          printf -- '-> X25519 fakeclassicalstanza\n'
+          ;;
+      esac
+    fi
+    printf 'AAAA\n'
+    printf -- '--- FAKEMACVALUE\n'
+    cat
+  }
+  if [ -n "$out" ]; then
+    emit > "$out"
+  else
+    emit
+  fi
   exit 0
 fi
 if [ "$1" = "-d" ] && [ "$2" = "-i" ]; then
@@ -156,11 +175,11 @@ esac
     write_executable(
         &bin_dir.join("sops-pq"),
         r#"#!/bin/sh
-if [ "$1" = "-d" ] && [ -f "$2" ]; then
-  printf 'stripe_sops_key: "sk_live_sops_secret_123"\n'
-  printf 'db_sops_pass: "db_sops_password_456"\n'
+if [ "$1" = "-d" ] && [ "$2" = "--output-type" ] && [ "$3" = "json" ] && [ -f "$4" ]; then
+  printf '{"stripe_sops_key":"sk_live_sops_secret_123","db_sops_pass":"db_sops_password_456"}\n'
   exit 0
 fi
+echo "unexpected sops-pq args: $*" >&2
 exit 1
 "#,
     )?;
@@ -630,13 +649,32 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         0
     );
 
-    // Verify T3 received `[acme]` host.name label on hardware approvals!
+    // Verify T3 received `[acme]` host.name label and explicit S10 destruction targets!
     {
         let obs = observed.lock().await;
         assert!(obs.iter().any(|p| p.host.name.ends_with(" [acme]")));
+        let destroy_payload = obs
+            .iter()
+            .find(|p| p.capability.id.as_str() == "latch.admin.destroy_profile")
+            .ok_or("missing destroy_profile approval payload")?;
+        assert!(destroy_payload.capability.target.contains("profile:acme"));
         assert!(
-            obs.iter()
-                .any(|p| p.capability.id.as_str() == "latch.admin.destroy_profile")
+            destroy_payload
+                .capability
+                .target
+                .contains(&betake_dir.display().to_string())
+        );
+        assert!(
+            destroy_payload
+                .capability
+                .target
+                .contains(&local1.display().to_string())
+        );
+        assert!(
+            destroy_payload
+                .capability
+                .target
+                .contains(&k_profile_path.display().to_string())
         );
         assert!(
             obs.iter()
@@ -747,6 +785,323 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     assert!(!beta_cfg.exists());
 
     personal_daemon.shutdown().await;
+    let _ = relay_tx.send(());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    let shared_backup_dir = tmp.path().join("shared-backups");
+    let keys_dir = tmp.path().join("keys");
+    let t3_sock = tmp.path().join("t3-elevation.sock");
+
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&xdg_runtime)?;
+    std::fs::create_dir_all(&rclone_root)?;
+    std::fs::create_dir_all(&shared_backup_dir)?;
+
+    install_test_shims(&shim_bin)?;
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let approve_flag = Arc::new(AtomicBool::new(true));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_tx = spawn_toggleable_t3_relay(
+        &t3_sock,
+        sk,
+        kid,
+        Arc::clone(&approve_flag),
+        Arc::clone(&observed),
+    )
+    .await?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+
+    // S16: `profile create` resolves username from USER / LOGNAME (never hardcoded "kgriset")
+    let create_acme = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("USER", "")
+        .env("LOGNAME", "alice-ci")
+        .args([
+            "profile",
+            "create",
+            "acme",
+            "--backend",
+            "local",
+            "--backup-mode",
+            "crypto-shred",
+            "--local-target",
+            &format!("disk={}", shared_backup_dir.display()),
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--t3-elevation-socket",
+            &t3_sock.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        create_acme.status.success(),
+        "create acme failed: {}",
+        String::from_utf8_lossy(&create_acme.stderr)
+    );
+    let acme_json: serde_json::Value = serde_json::from_slice(&create_acme.stdout)?;
+    let acme_cfg_path = PathBuf::from(acme_json["config_path"].as_str().ok_or("no cfg")?);
+    let acme_key_path = PathBuf::from(acme_json["local_key_path"].as_str().ok_or("no key")?);
+    let mut acme_cfg = DaemonConfig::load_from_path(&acme_cfg_path)?;
+    assert_eq!(acme_cfg.daemon.user, "alice-ci");
+
+    // Create a second profile `acme-prod` sharing the SAME backup directory!
+    let create_prod = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("USER", "bob-ci")
+        .args([
+            "profile",
+            "create",
+            "acme-prod",
+            "--backend",
+            "local",
+            "--backup-mode",
+            "crypto-shred",
+            "--local-target",
+            &format!("disk={}", shared_backup_dir.display()),
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--t3-elevation-socket",
+            &t3_sock.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(create_prod.status.success());
+    let prod_json: serde_json::Value = serde_json::from_slice(&create_prod.stdout)?;
+    let prod_cfg_path = PathBuf::from(prod_json["config_path"].as_str().ok_or("no prod cfg")?);
+
+    // S10: `profile destroy acme --config <acme-prod.toml>` MUST be refused!
+    let mismatch_destroy = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "destroy",
+            "acme",
+            "--config",
+            &prod_cfg_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(!mismatch_destroy.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch_destroy.stderr).contains("belongs to profile"),
+        "expected profile mismatch error, got: {}",
+        String::from_utf8_lossy(&mismatch_destroy.stderr)
+    );
+    assert!(acme_cfg_path.exists());
+    assert!(prod_cfg_path.exists());
+
+    // Start `acme` daemon
+    acme_cfg.daemon.allow_non_root_keys_dir = true;
+    acme_cfg.daemon.age_bin = Some(shim_bin.join("age"));
+    acme_cfg.daemon.reverse_proxy_addr = "127.0.0.1:0".parse()?;
+    acme_cfg.daemon.forward_proxy_addr = "127.0.0.1:0".parse()?;
+    let daemon = LatchDaemon::start(
+        acme_cfg,
+        Some(acme_cfg_path.clone()),
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+
+    // S15: `--field-stdin` reads custom field value from stdin (never argv) and merges on update!
+    let mut set1 = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "secret",
+            "set",
+            "svc-cred",
+            "--username",
+            "svc-user",
+            "--password-stdin",
+            "--field-stdin",
+            "api_token",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = set1.stdin.take() {
+        writeln!(stdin, "pw-initial")?;
+        writeln!(stdin, "tok-from-stdin")?;
+    }
+    assert!(set1.wait_with_output()?.status.success());
+
+    // Merge update adding second field via `--field-stdin` preserves first field & username!
+    let mut set2 = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "secret",
+            "set",
+            "svc-cred",
+            "--field-stdin",
+            "webhook_secret",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = set2.stdin.take() {
+        writeln!(stdin, "whsec-stdin")?;
+    }
+    assert!(set2.wait_with_output()?.status.success());
+
+    let list_sec = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "secret", "list"])
+        .output()?;
+    let list_sec_text = String::from_utf8(list_sec.stdout)?;
+    assert!(list_sec_text.contains("api_token"));
+    assert!(list_sec_text.contains("webhook_secret"));
+    assert!(!list_sec_text.contains("tok-from-stdin"));
+    assert!(!list_sec_text.contains("whsec-stdin"));
+
+    // S11: `profile handover --export-to` rejects classical recipient without `--allow-classical-recipient`
+    let classical_key = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let handover_classical_out = tmp.path().join("handover-classical.age");
+    let rejected_handover = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "handover",
+            "acme",
+            "--export-to",
+            classical_key,
+            &handover_classical_out.display().to_string(),
+        ])
+        .output()?;
+    assert!(!rejected_handover.status.success());
+    assert!(!handover_classical_out.exists());
+
+    // Succeeds when `--allow-classical-recipient` is explicitly passed!
+    let allowed_handover = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "handover",
+            "acme",
+            "--export-to",
+            classical_key,
+            &handover_classical_out.display().to_string(),
+            "--allow-classical-recipient",
+        ])
+        .output()?;
+    assert!(
+        allowed_handover.status.success(),
+        "classical opt-in handover failed: {}",
+        String::from_utf8_lossy(&allowed_handover.stderr)
+    );
+    assert!(handover_classical_out.exists());
+
+    // S1 & S14: Create real backup for `acme`, plus seed:
+    // - `acme-prod` complete backup in the SAME directory
+    // - an older `acme` complete backup
+    // - a newer INCOMPLETE `acme` backup (missing `.key.age`)
+    let run_bk = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "run"])
+        .output()?;
+    assert!(run_bk.status.success());
+
+    let prod_b = shared_backup_dir.join("latch-vault-acme-prod-20261211T160000Z.backup");
+    let prod_k = shared_backup_dir.join("latch-vault-acme-prod-20261211T160000Z.key.age");
+    std::fs::write(&prod_b, b"acme-prod-backup-bytes")?;
+    std::fs::write(&prod_k, b"acme-prod-key-bytes")?;
+
+    let older_acme_b = shared_backup_dir.join("latch-vault-acme-20200101T000000Z.backup");
+    let older_acme_k = shared_backup_dir.join("latch-vault-acme-20200101T000000Z.key.age");
+    std::fs::write(&older_acme_b, b"old-acme-backup")?;
+    std::fs::write(&older_acme_k, b"old-acme-key")?;
+
+    let incomplete_new_acme_b = shared_backup_dir.join("latch-vault-acme-20991231T235959Z.backup");
+    std::fs::write(&incomplete_new_acme_b, b"partial-failed-upload")?;
+
+    // S1: `acme`'s `backup list` must NEVER include `acme-prod`!
+    let acme_list = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "list", "--json"])
+        .output()?;
+    assert!(acme_list.status.success());
+    let acme_list_text = String::from_utf8(acme_list.stdout)?;
+    assert!(!acme_list_text.contains("acme-prod"));
+    assert!(!acme_list_text.contains("20261211T160000Z"));
+
+    // S1: `backup restore ../escape` MUST be rejected!
+    let bad_restore = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "backup",
+            "restore",
+            "../escape",
+            "--from",
+            "disk",
+            "--identity",
+            &acme_key_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(!bad_restore.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_restore.stderr).contains("invalid backup stamp"),
+        "expected invalid stamp error, got: {}",
+        String::from_utf8_lossy(&bad_restore.stderr)
+    );
+
+    // S1 & S14: `acme`'s `backup prune --keep 1` keeps the real complete backup (not evicted by
+    // the newer incomplete 20991231T235959Z upload!), prunes the older 20200101T000000Z pair,
+    // and NEVER touches `acme-prod`!
+    let prune_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "prune", "--keep", "1"])
+        .output()?;
+    assert!(
+        prune_out.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&prune_out.stderr)
+    );
+    assert!(!older_acme_b.exists());
+    assert!(!older_acme_k.exists());
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    // S1: `acme`'s `backup restore latest` restores the preserved complete backup cleanly!
+    let restore_ok = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "backup",
+            "restore",
+            "latest",
+            "--from",
+            "disk",
+            "--identity",
+            &acme_key_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(
+        restore_ok.status.success(),
+        "restore latest failed after prune: {}",
+        String::from_utf8_lossy(&restore_ok.stderr)
+    );
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    // S1: `acme`'s `backup purge` and `profile destroy acme` NEVER touch `acme-prod`'s files!
+    let purge_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "purge"])
+        .output()?;
+    assert!(purge_out.status.success());
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    let destroy_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "destroy", "acme"])
+        .output()?;
+    assert!(destroy_out.status.success());
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    daemon.shutdown().await;
     let _ = relay_tx.send(());
     Ok(())
 }

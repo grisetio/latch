@@ -253,6 +253,9 @@ enum ProfileCommands {
         name: String,
         #[arg(long, num_args = 2, value_names = ["AGE_PUBKEY", "OUT_AGE"])]
         export_to: Option<Vec<String>>,
+        /// Allow classical (`age1...`) handover recipients instead of post-quantum (`age1pq1...`).
+        #[arg(long)]
+        allow_classical_recipient: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -285,8 +288,14 @@ enum SecretCommands {
         totp_stdin: bool,
         #[arg(long = "field")]
         fields: Vec<String>,
+        /// Read a secret custom field value from stdin (never argv); repeatable.
+        #[arg(long = "field-stdin", value_name = "NAME")]
+        field_stdin: Vec<String>,
         #[arg(long)]
         browser_fillable: Option<bool>,
+        /// Replace all omitted fields instead of merging into an existing item.
+        #[arg(long)]
+        replace: bool,
     },
     /// List value-free summaries of stored secrets.
     List,
@@ -993,6 +1002,7 @@ fn dispatch(
                 ProfileCommands::Handover {
                     name,
                     export_to,
+                    allow_classical_recipient,
                     config,
                 } => {
                     let export_pair = match &export_to {
@@ -1010,6 +1020,7 @@ fn dispatch(
                         explicit_admin_sock,
                         config.as_deref(),
                         export_pair,
+                        allow_classical_recipient,
                         json_mode,
                     )
                 }
@@ -1043,13 +1054,16 @@ fn dispatch(
                 value_stdin,
                 totp_stdin,
                 fields,
+                field_stdin,
                 browser_fillable,
+                replace,
             } => {
-                let mut stdin_lines = if password_stdin || value_stdin || totp_stdin {
-                    Some(std::io::stdin().lock().lines())
-                } else {
-                    None
-                };
+                let mut stdin_lines =
+                    if password_stdin || value_stdin || totp_stdin || !field_stdin.is_empty() {
+                        Some(std::io::stdin().lock().lines())
+                    } else {
+                        None
+                    };
                 let password = if password_stdin {
                     match stdin_lines.as_mut().and_then(Iterator::next) {
                         Some(Ok(l)) => Some(trim_line_endings(l)),
@@ -1095,26 +1109,36 @@ fn dispatch(
                     };
                     parsed_fields.insert(k.to_owned(), v.to_owned());
                 }
-
-                let resolved_kind = match kind {
-                    Some(k) => k.to_item_kind(),
-                    None => {
-                        if username.is_some()
-                            || password.is_some()
-                            || totp.is_some()
-                            || !uris.is_empty()
-                        {
-                            VaultItemKind::Login
-                        } else {
-                            VaultItemKind::Secret
+                for field_name in field_stdin {
+                    let trimmed = field_name.trim();
+                    if trimmed.is_empty() {
+                        eprintln!("latch: `--field-stdin` name must not be empty");
+                        return EXIT_ERROR;
+                    }
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => {
+                            parsed_fields.insert(trimmed.to_owned(), trim_line_endings(l));
+                        }
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading `--field-stdin {trimmed}`: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => {
+                            eprintln!("latch: missing stdin line for `--field-stdin {trimmed}`");
+                            return EXIT_ERROR;
                         }
                     }
-                };
+                }
+
+                let resolved_kind = kind.map(SecretKindArg::to_item_kind);
 
                 if password.is_none()
                     && secret_value.is_none()
                     && totp.is_none()
                     && parsed_fields.is_empty()
+                    && username.is_none()
+                    && uris.is_empty()
+                    && browser_fillable.is_none()
                 {
                     match latch_platform::read_secret_line("Secret value: ") {
                         Ok(v) if !v.is_empty() => secret_value = Some(v),
@@ -1138,6 +1162,7 @@ fn dispatch(
                         secret_value,
                         fields: parsed_fields,
                         browser_fillable,
+                        replace,
                     },
                 ) {
                     Ok(r) => r,
@@ -1209,7 +1234,7 @@ fn dispatch(
                         admin_sock,
                         AdminRequest::SecretSet {
                             name: key.clone(),
-                            kind: VaultItemKind::Secret,
+                            kind: Some(VaultItemKind::Secret),
                             uris: Vec::new(),
                             username: None,
                             password: None,
@@ -1217,6 +1242,7 @@ fn dispatch(
                             secret_value: Some(value.clone()),
                             fields: BTreeMap::new(),
                             browser_fillable: Some(false),
+                            replace: true,
                         },
                     ) {
                         Ok(r) => r,

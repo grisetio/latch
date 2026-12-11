@@ -2,7 +2,9 @@
 
 use crate::DaemonError;
 use crate::config::{
-    CapabilityConfig, DaemonConfig, SignerKind, VaultBackend, validate_age_recipient,
+    CapabilityConfig, DaemonConfig, SignerKind, VaultBackend, canonicalize_handover_output_path,
+    format_handover_export_target, validate_age_recipient, validate_pq_age_recipient,
+    verify_age_pq_only_header,
 };
 use crate::elevation::{
     ElevationRelayOutcome, build_capability_approval_payload, exchange_elevation_relay,
@@ -12,8 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
 use latch_bitwarden::{
-    BitwardenClient, ClientConfig, DecryptedField, DecryptedLogin, SyncOptions, UserKey, VaultItem,
-    load_cached_item,
+    BitwardenClient, ClientConfig, DecryptedField, DecryptedLogin, DecryptedUri, SyncOptions,
+    UserKey, VaultItem, load_cached_item,
 };
 use latch_crypto::random_bytes;
 use latch_crypto::secret::SecretString;
@@ -50,12 +52,11 @@ use p256::pkcs8::EncodePublicKey as _;
 use rand::rngs::OsRng;
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use subtle::ConstantTimeEq as _;
@@ -71,6 +72,7 @@ const SEALED_OAUTH_META_PREFIX: &str = "oauth_tokens_v1:";
 /// Cached Bitwarden auto-sync credentials sealed in `vault_meta` (NEVER stores master password).
 #[derive(Clone, serde::Serialize, serde::Deserialize, zeroize::Zeroize, ZeroizeOnDrop)]
 struct CachedBitwardenAutoSyncCreds {
+    #[serde(default)]
     server_url: String,
     #[serde(default)]
     allowed_collection_ids: Vec<String>,
@@ -152,7 +154,7 @@ pub struct DaemonState {
     pub unsealer: Option<Arc<dyn KeyUnsealer>>,
     pub bound_reverse_addr: RwLock<Option<SocketAddr>>,
     pub bound_forward_addr: RwLock<Option<SocketAddr>>,
-    pub last_auto_sync_unix: AtomicI64,
+    last_auto_sync: Mutex<Option<tokio::time::Instant>>,
     auto_sync_lock: tokio::sync::Mutex<()>,
     pub shutdown_notify: Arc<Notify>,
 }
@@ -213,7 +215,7 @@ impl DaemonState {
             unsealer,
             bound_reverse_addr: RwLock::new(None),
             bound_forward_addr: RwLock::new(None),
-            last_auto_sync_unix: AtomicI64::new(0),
+            last_auto_sync: Mutex::new(None),
             auto_sync_lock: tokio::sync::Mutex::new(()),
             shutdown_notify: Arc::new(Notify::new()),
         });
@@ -247,6 +249,7 @@ impl DaemonState {
                 .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
             *guard = Some(store);
         }
+        self.inspect_legacy_bw_sync_creds_on_unlock()?;
         self.rebuild_runtime_bindings()?;
         Ok(())
     }
@@ -294,7 +297,69 @@ impl DaemonState {
                 .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
             *guard = Some(store);
         }
+        self.inspect_legacy_bw_sync_creds_on_unlock()?;
         self.rebuild_runtime_bindings()?;
+        Ok(())
+    }
+
+    /// Inspects legacy `bitwarden_sync_creds_v1` upon vault unlock:
+    /// - If `bitwarden_auto_sync_v2` already exists, deletes `v1` immediately.
+    /// - If `v1` cannot be migrated to passwordless `v2` (missing API credentials, local backend,
+    ///   missing `[bitwarden]` section, or malformed JSON), deletes `v1` immediately so no master
+    ///   password remains sealed in `vault.sqlite`.
+    /// - If `v1` is migratable (API key + master password on Bitwarden backend), logs a warning
+    ///   and lets the next sync derive `UserKey`, seal `v2`, and delete `v1`.
+    fn inspect_legacy_bw_sync_creds_on_unlock(&self) -> Result<(), DaemonError> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?
+            .clone();
+        let guard = self
+            .vault_store
+            .lock()
+            .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
+        let Some(store) = guard.as_ref() else {
+            return Ok(());
+        };
+        let Some(v1_sealed) = store.get_sealed_meta(SEALED_BW_CREDS_META_KEY)? else {
+            return Ok(());
+        };
+        if store.get_sealed_meta(SEALED_BW_AUTO_SYNC_KEY)?.is_some() {
+            let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
+            tracing::warn!(
+                "removed superseded legacy `{SEALED_BW_CREDS_META_KEY}` because `{SEALED_BW_AUTO_SYNC_KEY}` is already present"
+            );
+            return Ok(());
+        }
+        let parsed = serde_json::from_slice::<BitwardenSyncCredentials>(v1_sealed.as_slice()).ok();
+        let can_migrate = parsed.as_ref().is_some_and(|v1| {
+            cfg.effective_vault_backend() == VaultBackend::Bitwarden
+                && cfg.bitwarden.as_ref().is_some_and(|bw| {
+                    let has_email = bw.email.as_deref().is_some_and(|s| !s.is_empty());
+                    let has_pw = v1.master_password.as_deref().is_some_and(|s| !s.is_empty());
+                    let has_cid = v1
+                        .api_client_id
+                        .as_deref()
+                        .or(bw.api_client_id.as_deref())
+                        .is_some_and(|s| !s.is_empty());
+                    let has_csec = v1
+                        .api_client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty());
+                    has_email && has_pw && has_cid && has_csec
+                })
+        });
+        if !can_migrate {
+            let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
+            tracing::warn!(
+                "deleted non-migratable legacy `{SEALED_BW_CREDS_META_KEY}` on unlock so no master password stays sealed; run `latch vault sync` with API credentials to enable auto-sync"
+            );
+        } else {
+            tracing::warn!(
+                "legacy `{SEALED_BW_CREDS_META_KEY}` present; will migrate to passwordless UserKey `{SEALED_BW_AUTO_SYNC_KEY}` and delete master password on next sync"
+            );
+        }
         Ok(())
     }
 
@@ -368,22 +433,58 @@ impl DaemonState {
         supplied_creds: Option<BitwardenSyncCredentials>,
         save_credentials: bool,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
-        let bw_cfg = self
-            .config
-            .read()
-            .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?
-            .bitwarden
-            .clone()
-            .ok_or_else(|| DaemonError::Config("bitwarden section not configured".to_owned()))?;
+        let bw_cfg = {
+            let cfg = self
+                .config
+                .read()
+                .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?;
+            if cfg.effective_vault_backend() == VaultBackend::Local {
+                return Err(DaemonError::Config(
+                    "bitwarden sync disabled on local vault backend".to_owned(),
+                ));
+            }
+            cfg.bitwarden
+                .clone()
+                .ok_or_else(|| DaemonError::Config("bitwarden section not configured".to_owned()))?
+        };
 
-        let Some(creds) = supplied_creds else {
-            let cached = self.load_cached_auto_sync_creds()?.ok_or_else(|| {
-                DaemonError::Config(
-                    "no stored bitwarden sync credentials; pass credentials to `latch vault sync`"
-                        .to_owned(),
-                )
-            })?;
-            return self.run_user_key_sync(&cached).await;
+        let (creds, effective_save_creds) = match supplied_creds {
+            Some(c) => (c, save_credentials),
+            None => {
+                if let Some(cached) = self.load_cached_auto_sync_creds()? {
+                    self.delete_legacy_v1_sync_creds();
+                    return self.run_user_key_sync(&cached).await;
+                }
+                if let Some(v1_creds) = self.load_legacy_v1_sync_creds()? {
+                    let has_cid = v1_creds
+                        .api_client_id
+                        .as_deref()
+                        .or(bw_cfg.api_client_id.as_deref())
+                        .is_some_and(|s| !s.is_empty());
+                    let has_csec = v1_creds
+                        .api_client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty());
+                    let has_pw = v1_creds
+                        .master_password
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty());
+                    if has_cid && has_csec && has_pw {
+                        (v1_creds, true)
+                    } else {
+                        self.delete_legacy_v1_sync_creds();
+                        return Err(DaemonError::Config(
+                            "legacy bitwarden_sync_creds_v1 lacked API credentials and was removed; pass credentials to `latch vault sync`"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    return Err(DaemonError::Config(
+                        "no stored bitwarden sync credentials; pass credentials to `latch vault sync`"
+                            .to_owned(),
+                    ));
+                }
+            }
         };
 
         let mut client_cfg = ClientConfig::new(&bw_cfg.base_url, &bw_cfg.device_identifier);
@@ -429,7 +530,6 @@ impl DaemonState {
 
         let sync_opts = SyncOptions {
             allowed_collection_ids: bw_cfg.collection_set(),
-            collection_name: None,
         };
 
         let sync = client.fetch_sync().await?;
@@ -447,7 +547,7 @@ impl DaemonState {
                 store,
                 &sync_opts,
             )?;
-            if save_credentials && let Some((cid, csec)) = used_api_key {
+            if effective_save_creds && let Some((cid, csec)) = used_api_key {
                 let mut uk_bytes = res.user_key.to_secret_bytes();
                 let cached = CachedBitwardenAutoSyncCreds {
                     server_url: bw_cfg.base_url.clone(),
@@ -461,8 +561,9 @@ impl DaemonState {
                     let _ = store.set_sealed_meta(SEALED_BW_AUTO_SYNC_KEY, &json);
                     json.zeroize();
                 }
-                let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
             }
+            // Always retire legacy v1 credentials so no master password remains sealed in SQLite.
+            let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
             res
         };
 
@@ -481,6 +582,34 @@ impl DaemonState {
         let removed_v2 = store.delete_sealed_meta(SEALED_BW_AUTO_SYNC_KEY)?;
         let removed_v1 = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY)?;
         Ok(removed_v2 || removed_v1)
+    }
+
+    fn delete_legacy_v1_sync_creds(&self) {
+        if let Ok(guard) = self.vault_store.lock()
+            && let Some(store) = guard.as_ref()
+        {
+            let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
+        }
+    }
+
+    fn load_legacy_v1_sync_creds(&self) -> Result<Option<BitwardenSyncCredentials>, DaemonError> {
+        let guard = self
+            .vault_store
+            .lock()
+            .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
+        let Some(store) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let Some(sealed) = store.get_sealed_meta(SEALED_BW_CREDS_META_KEY)? else {
+            return Ok(None);
+        };
+        match serde_json::from_slice::<BitwardenSyncCredentials>(sealed.as_slice()) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(_) => {
+                let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
+                Ok(None)
+            }
+        }
     }
 
     fn load_cached_auto_sync_creds(
@@ -505,35 +634,46 @@ impl DaemonState {
         Ok(Some(parsed))
     }
 
+    fn is_bitwarden_auto_sync_enabled_in_config(&self) -> bool {
+        self.config
+            .read()
+            .map(|cfg| {
+                cfg.effective_vault_backend() != VaultBackend::Local && cfg.bitwarden.is_some()
+            })
+            .unwrap_or(false)
+    }
+
     pub fn has_stored_auto_sync_creds(&self) -> bool {
+        if !self.is_bitwarden_auto_sync_enabled_in_config() {
+            return false;
+        }
         self.load_cached_auto_sync_creds().ok().flatten().is_some()
+            || self.load_legacy_v1_sync_creds().ok().flatten().is_some()
     }
 
     async fn run_user_key_sync(
         &self,
         cached: &CachedBitwardenAutoSyncCreds,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
-        let (device_id, kdf_policy, allowed_cols) = {
+        let (base_url, device_id, kdf_policy, allowed_cols) = {
             let cfg = self
                 .config
                 .read()
                 .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?;
-            match &cfg.bitwarden {
-                Some(bw) => (
-                    bw.device_identifier.clone(),
-                    bw.kdf_policy(),
-                    if bw.allowed_collection_ids.is_empty() {
-                        cached.allowed_collection_ids.iter().cloned().collect()
-                    } else {
-                        bw.collection_set()
-                    },
-                ),
-                None => (
-                    "latchd-autosync".to_owned(),
-                    latch_crypto::kdf::KdfPolicy::live(),
-                    cached.allowed_collection_ids.iter().cloned().collect(),
-                ),
+            if cfg.effective_vault_backend() == VaultBackend::Local {
+                return Err(DaemonError::Config(
+                    "bitwarden auto-sync disabled on local vault backend".to_owned(),
+                ));
             }
+            let bw = cfg.bitwarden.as_ref().ok_or_else(|| {
+                DaemonError::Config("bitwarden section not configured".to_owned())
+            })?;
+            (
+                bw.base_url.clone(),
+                bw.device_identifier.clone(),
+                bw.kdf_policy(),
+                bw.collection_set(),
+            )
         };
 
         let mut uk_raw = STANDARD
@@ -542,7 +682,7 @@ impl DaemonState {
         let user_key = UserKey::from_bytes(&uk_raw)?;
         uk_raw.zeroize();
 
-        let mut client_cfg = ClientConfig::new(&cached.server_url, device_id);
+        let mut client_cfg = ClientConfig::new(base_url, device_id);
         client_cfg.kdf_policy = kdf_policy;
         let client = BitwardenClient::new(client_cfg)?;
 
@@ -551,7 +691,6 @@ impl DaemonState {
             .await?;
         let sync_opts = SyncOptions {
             allowed_collection_ids: allowed_cols,
-            collection_name: None,
         };
         let report = {
             let guard = self
@@ -571,32 +710,63 @@ impl DaemonState {
     /// Returns `Ok(true)` if a sync ran, `Ok(false)` if locked, unconfigured, or rate-limited.
     pub async fn try_auto_sync_if_configured(
         &self,
-        min_interval_secs: i64,
+        min_interval: Duration,
     ) -> Result<bool, DaemonError> {
-        if self.is_locked() {
+        if self.is_locked() || !self.is_bitwarden_auto_sync_enabled_in_config() {
             return Ok(false);
         }
-        if self.load_cached_auto_sync_creds()?.is_none() {
+        if self.load_cached_auto_sync_creds()?.is_none()
+            && self.load_legacy_v1_sync_creds()?.is_none()
+        {
             return Ok(false);
         }
-        let now = Utc::now().timestamp();
-        let last = self.last_auto_sync_unix.load(Ordering::SeqCst);
-        if last > 0 && now.saturating_sub(last) < min_interval_secs {
+        if let Ok(last_guard) = self.last_auto_sync.lock()
+            && let Some(last) = *last_guard
+            && last.elapsed() < min_interval
+        {
             return Ok(false);
         }
 
         let _guard = self.auto_sync_lock.lock().await;
-        let now_locked = Utc::now().timestamp();
-        let last_locked = self.last_auto_sync_unix.load(Ordering::SeqCst);
-        if last_locked > 0 && now_locked.saturating_sub(last_locked) < min_interval_secs {
+        if self.is_locked() || !self.is_bitwarden_auto_sync_enabled_in_config() {
             return Ok(false);
         }
-        let Some(cached) = self.load_cached_auto_sync_creds()? else {
-            return Ok(false);
+        enum AutoSyncPlan {
+            Skip,
+            UserKey(CachedBitwardenAutoSyncCreds),
+            MigrateV1,
+        }
+        let plan = {
+            let mut last_guard = self
+                .last_auto_sync
+                .lock()
+                .map_err(|_| DaemonError::Config("auto-sync timer lock poisoned".to_owned()))?;
+            if let Some(last) = *last_guard
+                && last.elapsed() < min_interval
+            {
+                AutoSyncPlan::Skip
+            } else if let Some(cached) = self.load_cached_auto_sync_creds()? {
+                *last_guard = Some(tokio::time::Instant::now());
+                AutoSyncPlan::UserKey(cached)
+            } else if self.load_legacy_v1_sync_creds()?.is_some() {
+                *last_guard = Some(tokio::time::Instant::now());
+                AutoSyncPlan::MigrateV1
+            } else {
+                AutoSyncPlan::Skip
+            }
         };
-        self.last_auto_sync_unix.store(now_locked, Ordering::SeqCst);
-        let _report = self.run_user_key_sync(&cached).await?;
-        Ok(true)
+        match plan {
+            AutoSyncPlan::Skip => Ok(false),
+            AutoSyncPlan::UserKey(cached) => {
+                self.delete_legacy_v1_sync_creds();
+                let _report = self.run_user_key_sync(&cached).await?;
+                Ok(true)
+            }
+            AutoSyncPlan::MigrateV1 => {
+                let _report = self.sync_bitwarden(None, false).await?;
+                Ok(true)
+            }
+        }
     }
 
     /// Exports an encrypted offline backup using `BackupKey::live_passphrase` (Argon2id >= 32 MiB,
@@ -1926,6 +2096,14 @@ impl DaemonState {
     ) -> Result<Option<AuthorizedLease>, PolicyError> {
         let mut table = self.cap_table.lock().map_err(|_| PolicyError::Rng)?;
         let rule = table.check_rule(cap_id, CapVerb::BrowserFill)?.clone();
+        if let Some(rule_target) = &rule.target
+            && !is_scope_attenuation(rule_target, &binding.origin)
+        {
+            return Err(PolicyError::ScopeMismatch {
+                expected: rule_target.clone(),
+                actual: binding.origin.clone(),
+            });
+        }
         match rule.approval_tier {
             ApprovalTier::Auto => Ok(None),
             ApprovalTier::SignedApproval => {
@@ -2020,6 +2198,10 @@ impl DaemonState {
                     if !c.browser_fillable {
                         continue;
                     }
+                    if !static_target_allows_origin(c.target.as_deref(), &origin_match.page_origin)
+                    {
+                        continue;
+                    }
                     c.approval_tier == ApprovalTier::SignedApproval
                 }
                 None => {
@@ -2071,6 +2253,15 @@ impl DaemonState {
         &self,
         req: &ListForOriginRequest,
     ) -> Result<ListForOriginResponse, FillFailureResponse> {
+        self.betake_list_for_origin_with_sync_timeout(req, Duration::from_secs(8))
+            .await
+    }
+
+    pub async fn betake_list_for_origin_with_sync_timeout(
+        &self,
+        req: &ListForOriginRequest,
+        sync_timeout: Duration,
+    ) -> Result<ListForOriginResponse, FillFailureResponse> {
         let cfg = self
             .config
             .read()
@@ -2102,16 +2293,27 @@ impl DaemonState {
         let mut summaries =
             self.list_origin_summaries_sync(&req.id, &cfg, &matcher, &req.origin)?;
 
-        // On-demand Bitwarden sync when local cache misses and sealed UserKey creds exist (rate-limited >= 30s).
+        // On-demand Bitwarden sync when local cache misses and sealed UserKey creds exist (rate-limited >= 30s, bounded timeout).
         if summaries.is_empty() && self.has_stored_auto_sync_creds() {
-            match self.try_auto_sync_if_configured(30).await {
-                Ok(true) => {
+            match tokio::time::timeout(
+                sync_timeout,
+                self.try_auto_sync_if_configured(Duration::from_secs(30)),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {
                     summaries =
                         self.list_origin_summaries_sync(&req.id, &cfg, &matcher, &req.origin)?;
                 }
-                Ok(false) => {}
-                Err(e) => {
+                Ok(Ok(false)) => {}
+                Ok(Err(e)) => {
                     tracing::warn!("on-demand bitwarden auto-sync failed: {e}");
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "on-demand bitwarden auto-sync timed out after {}ms",
+                        sync_timeout.as_millis()
+                    );
                 }
             }
         }
@@ -2276,6 +2478,32 @@ impl DaemonState {
                 FillFailureCode::OriginMismatch,
                 None,
                 "frame_origin and form_action_origin must exactly match page origin",
+            ));
+        }
+
+        if let Some(cap_cfg) = &cap_cfg_opt
+            && !static_target_allows_origin(cap_cfg.target.as_deref(), &origin_match.page_origin)
+        {
+            self.append_audit(AuditEvent {
+                seq: 0,
+                timestamp_unix: Utc::now().timestamp(),
+                thread_id: req.session_id.clone(),
+                caller_uid,
+                session_id: req.session_id.clone(),
+                cap_id: cap_cfg.id.clone(),
+                dest_host: Some(req.origin.clone()),
+                method: Some("resolve_fill".to_owned()),
+                path_template: cap_cfg.target.clone(),
+                header_slot: None,
+                decision: DecisionCode::OriginMismatch,
+                lease_id: None,
+                approving_key_id: None,
+            });
+            return ResolveFillResponse::Err(fill_err(
+                &req.id,
+                FillFailureCode::OriginMismatch,
+                None,
+                "requested origin is outside static browser_fill capability target",
             ));
         }
 
@@ -2540,6 +2768,32 @@ impl DaemonState {
             ));
         };
 
+        if let Some(cap_cfg) = &cap_cfg_opt
+            && !static_target_allows_origin(cap_cfg.target.as_deref(), &origin_match.page_origin)
+        {
+            self.append_audit(AuditEvent {
+                seq: 0,
+                timestamp_unix: Utc::now().timestamp(),
+                thread_id: req.session_id.clone(),
+                caller_uid,
+                session_id: req.session_id.clone(),
+                cap_id: cap_cfg.id.clone(),
+                dest_host: Some(req.origin.clone()),
+                method: Some("resolve_passkey".to_owned()),
+                path_template: cap_cfg.target.clone(),
+                header_slot: None,
+                decision: DecisionCode::OriginMismatch,
+                lease_id: None,
+                approving_key_id: None,
+            });
+            return ResolvePasskeyResponse::Err(fill_err(
+                &req.id,
+                FillFailureCode::OriginMismatch,
+                None,
+                "requested origin is outside static browser_fill capability target",
+            ));
+        }
+
         let cid = match self.resolve_browser_fill_cap_id(&cfg, cap_cfg_opt.as_ref(), &item) {
             Ok(cid) => cid,
             Err(code) => {
@@ -2642,13 +2896,13 @@ impl DaemonState {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "secret_set carries explicit vault item metadata and secret fields"
+        reason = "secret_set carries explicit vault item metadata, secret fields, and replace flag"
     )]
     pub fn secret_set(
         &self,
         caller_uid: u32,
         name: String,
-        kind: VaultItemKind,
+        kind: Option<VaultItemKind>,
         uris: Vec<String>,
         username: Option<String>,
         password: Option<String>,
@@ -2656,6 +2910,7 @@ impl DaemonState {
         secret_value: Option<String>,
         fields: BTreeMap<String, String>,
         browser_fillable: Option<bool>,
+        replace: bool,
     ) -> Result<VaultItemSummary, (DecisionCode, String)> {
         let cfg = self
             .config
@@ -2676,8 +2931,8 @@ impl DaemonState {
             ));
         }
 
-        // Preserve existing item ID if an item with this exact name or id already exists.
-        let existing_id = {
+        // Preserve existing item ID (and omitted fields unless `replace == true`) when updating by ID or exact name.
+        let existing_item = {
             let guard = self
                 .vault_store
                 .lock()
@@ -2694,21 +2949,24 @@ impl DaemonState {
                 .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?
             {
                 if meta.item_id == trimmed_name {
-                    found = Some(meta.item_id);
-                    break;
+                    found = load_cached_item(store, &meta.item_id)
+                        .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+                    if found.is_some() {
+                        break;
+                    }
                 }
                 if let Ok(Some(existing)) = load_cached_item(store, &meta.item_id)
                     && existing.name == trimmed_name
                 {
-                    found = Some(existing.id.clone());
+                    found = Some(existing);
                     break;
                 }
             }
             found
         };
 
-        let item_id = match existing_id {
-            Some(id) => id,
+        let item_id = match &existing_item {
+            Some(prev) => prev.id.clone(),
             None => {
                 let rand_id =
                     random_bytes::<16>().map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
@@ -2716,47 +2974,103 @@ impl DaemonState {
             }
         };
 
-        let decrypted_fields: Vec<DecryptedField> = fields
-            .into_iter()
-            .map(|(k, v)| DecryptedField {
-                name: k,
-                value: v,
-                field_type: 1,
-            })
-            .collect();
+        let prev_for_merge = if replace {
+            None
+        } else {
+            existing_item.as_ref()
+        };
 
-        let has_login_material = kind == VaultItemKind::Login
+        let effective_kind = match kind {
+            Some(k) => k,
+            None => {
+                if username.is_some() || password.is_some() || totp.is_some() || !uris.is_empty() {
+                    VaultItemKind::Login
+                } else if let Some(prev) = prev_for_merge {
+                    VaultItemKind::from_cipher_type(prev.cipher_type, prev.login.is_some())
+                } else {
+                    VaultItemKind::Secret
+                }
+            }
+        };
+
+        let decrypted_fields: Vec<DecryptedField> = match prev_for_merge {
+            Some(prev) => {
+                let mut merged = prev.fields.clone();
+                for (k, v) in fields {
+                    if let Some(existing_field) = merged.iter_mut().find(|f| f.name == k) {
+                        existing_field.value = v;
+                    } else {
+                        merged.push(DecryptedField {
+                            name: k,
+                            value: v,
+                            field_type: 1,
+                        });
+                    }
+                }
+                merged
+            }
+            None => fields
+                .into_iter()
+                .map(|(k, v)| DecryptedField {
+                    name: k,
+                    value: v,
+                    field_type: 1,
+                })
+                .collect(),
+        };
+
+        let prev_login = prev_for_merge.and_then(|p| p.login.as_ref());
+        let has_login_material = effective_kind == VaultItemKind::Login
             || username.is_some()
             || password.is_some()
             || totp.is_some()
-            || !uris.is_empty();
+            || !uris.is_empty()
+            || prev_login.is_some();
+
         let login = if has_login_material {
-            Some(DecryptedLogin {
-                username,
-                password: password.or_else(|| {
-                    if kind == VaultItemKind::Login {
+            let merged_username = username.or_else(|| prev_login.and_then(|l| l.username.clone()));
+            let merged_password = password
+                .or_else(|| {
+                    if effective_kind == VaultItemKind::Login {
                         secret_value.clone()
                     } else {
                         None
                     }
-                }),
-                totp,
-                uris,
-                passkeys: Vec::new(),
+                })
+                .or_else(|| prev_login.and_then(|l| l.password.clone()));
+            let merged_totp = totp.or_else(|| prev_login.and_then(|l| l.totp.clone()));
+            let merged_uris = if uris.is_empty() {
+                prev_login.map(|l| l.uris.clone()).unwrap_or_default()
+            } else {
+                uris.into_iter().map(DecryptedUri::domain_default).collect()
+            };
+            let merged_passkeys = prev_login.map(|l| l.passkeys.clone()).unwrap_or_default();
+            Some(DecryptedLogin {
+                username: merged_username,
+                password: merged_password,
+                totp: merged_totp,
+                uris: merged_uris,
+                passkeys: merged_passkeys,
             })
         } else {
             None
         };
-        let notes = if kind == VaultItemKind::Login {
-            None
+
+        let notes = if effective_kind == VaultItemKind::Login {
+            prev_for_merge.and_then(|p| p.notes.clone())
         } else {
-            secret_value
+            secret_value.or_else(|| prev_for_merge.and_then(|p| p.notes.clone()))
         };
-        let fillable = browser_fillable.unwrap_or(kind == VaultItemKind::Login);
+
+        let fillable = browser_fillable.unwrap_or_else(|| {
+            prev_for_merge.map_or(effective_kind == VaultItemKind::Login, |p| {
+                p.browser_fillable
+            })
+        });
 
         let item = VaultItem {
             id: item_id,
-            cipher_type: kind.to_cipher_type(),
+            cipher_type: effective_kind.to_cipher_type(),
             revision_date: Utc::now().to_rfc3339(),
             organization_id: None,
             folder_id: None,
@@ -3203,23 +3517,44 @@ impl DaemonState {
     }
 
     /// Exports all vault items as JSON encrypted directly to `recipient_age_pubkey` via
-    /// `age -e -r <pubkey>` written `0600` to `output_path` after verifying & consuming a
-    /// Tier 3 `HandoverExport` approval token. Zero plaintext written to disk or returned!
-    pub fn handover_export(
+    /// `age -e -r <pubkey> -o <tmp_path>` (atomic rename to `output_path`, mode `0600`) after
+    /// verifying vault unlock state and consuming a Tier 3 `HandoverExport` approval token bound
+    /// to both recipient and canonical output path. Enforces PQ-only recipients and headers by
+    /// default unless `allow_classical_recipient` is explicitly enabled.
+    pub async fn handover_export(
         &self,
         caller_uid: u32,
         approval_token: &str,
         recipient_age_pubkey: &str,
         output_path: &Path,
+        allow_classical_recipient: bool,
     ) -> Result<(usize, usize), (DecisionCode, String)> {
-        validate_age_recipient(recipient_age_pubkey)
-            .map_err(|e| (DecisionCode::Denied, e.to_string()))?;
+        if allow_classical_recipient {
+            validate_age_recipient(recipient_age_pubkey)
+                .map_err(|e| (DecisionCode::Denied, e.to_string()))?;
+        } else {
+            validate_pq_age_recipient(recipient_age_pubkey)
+                .map_err(|e| (DecisionCode::Denied, e.to_string()))?;
+        }
 
+        let canonical_output = canonicalize_handover_output_path(output_path)
+            .map_err(|e| (DecisionCode::Denied, e))?;
+
+        // Check unlock state BEFORE consuming the single-use approval token.
+        if self.is_locked() {
+            return Err((
+                DecisionCode::BrokerDown,
+                "vault is locked; unlock latchd first".to_owned(),
+            ));
+        }
+
+        let expected_target =
+            format_handover_export_target(recipient_age_pubkey, &canonical_output);
         let approving_key_id = self.consume_admin_approval(
             caller_uid,
             approval_token,
             DestructiveAction::HandoverExport,
-            recipient_age_pubkey,
+            &expected_target,
         )?;
 
         let (profile, age_bin) = {
@@ -3268,77 +3603,142 @@ impl DaemonState {
         let mut plaintext = serde_json::to_vec(&bundle)
             .map_err(|e| (DecisionCode::BrokerDown, format!("serialize failed: {e}")))?;
 
-        let mut child = Command::new(&age_bin)
-            .arg("-e")
-            .arg("-r")
-            .arg(recipient_age_pubkey)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                plaintext.zeroize();
-                (
-                    DecisionCode::BrokerDown,
-                    format!("failed spawning `age`: {e}"),
+        let recipient_owned = recipient_age_pubkey.to_owned();
+        let out_path_owned = canonical_output.clone();
+        let bytes_written = tokio::task::spawn_blocking(move || {
+            let result = (|| -> Result<usize, (DecisionCode, String)> {
+                if let Some(parent) = out_path_owned.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+                }
+                let rand_suffix = hex::encode(
+                    random_bytes::<8>().map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?,
+                );
+                let mut tmp_os = out_path_owned.as_os_str().to_os_string();
+                tmp_os.push(format!(".tmp.{rand_suffix}"));
+                let tmp_path = PathBuf::from(tmp_os);
+
+                // Pre-create 0600 temp file so `age -o <tmp_path>` writes ciphertext directly to disk
+                // (never deadlocking on stdout pipe buffers for large vaults).
+                let _precreated = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp_path)
+                    .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+                drop(_precreated);
+
+                let mut child = Command::new(&age_bin)
+                    .arg("-e")
+                    .arg("-r")
+                    .arg(&recipient_owned)
+                    .arg("-o")
+                    .arg(&tmp_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        (
+                            DecisionCode::BrokerDown,
+                            format!("failed spawning `age`: {e}"),
+                        )
+                    })?;
+
+                if let Some(mut stdin) = child.stdin.take() {
+                    let write_res = stdin.write_all(&plaintext);
+                    drop(stdin);
+                    plaintext.zeroize();
+                    if let Err(e) = write_res {
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err((
+                            DecisionCode::BrokerDown,
+                            format!("failed piping handover JSON to `age`: {e}"),
+                        ));
+                    }
+                } else {
+                    plaintext.zeroize();
+                }
+
+                let output = child.wait_with_output().map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    (
+                        DecisionCode::BrokerDown,
+                        format!("failed waiting for `age`: {e}"),
+                    )
+                })?;
+                if !output.status.success() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err((
+                        DecisionCode::BrokerDown,
+                        format!("`age` encryption failed: {}", stderr.trim()),
+                    ));
+                }
+
+                if !allow_classical_recipient {
+                    let mut header_buf = Vec::new();
+                    let file = std::fs::File::open(&tmp_path).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        (DecisionCode::BrokerDown, e.to_string())
+                    })?;
+                    file.take(65_536)
+                        .read_to_end(&mut header_buf)
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            (DecisionCode::BrokerDown, e.to_string())
+                        })?;
+                    if let Err(e) = verify_age_pq_only_header(&header_buf) {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err((DecisionCode::Denied, e));
+                    }
+                }
+
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        (DecisionCode::BrokerDown, e.to_string())
+                    })?;
+                let tmp_file = std::fs::File::open(&tmp_path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    (DecisionCode::BrokerDown, e.to_string())
+                })?;
+                tmp_file.sync_all().map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    (DecisionCode::BrokerDown, e.to_string())
+                })?;
+                let written = usize::try_from(
+                    tmp_file
+                        .metadata()
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            (DecisionCode::BrokerDown, e.to_string())
+                        })?
+                        .len(),
                 )
-            })?;
+                .unwrap_or(usize::MAX);
+                drop(tmp_file);
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let write_res = stdin.write_all(&plaintext);
-            drop(stdin);
+                std::fs::rename(&tmp_path, &out_path_owned).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    (DecisionCode::BrokerDown, e.to_string())
+                })?;
+                Ok(written)
+            })();
             plaintext.zeroize();
-            if let Err(e) = write_res {
-                let _ = child.wait();
-                return Err((
-                    DecisionCode::BrokerDown,
-                    format!("failed piping handover JSON to `age`: {e}"),
-                ));
-            }
-        } else {
-            plaintext.zeroize();
-        }
-
-        let output = child.wait_with_output().map_err(|e| {
+            result
+        })
+        .await
+        .map_err(|e| {
             (
                 DecisionCode::BrokerDown,
-                format!("failed waiting for `age`: {e}"),
+                format!("handover export task failed: {e}"),
             )
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err((
-                DecisionCode::BrokerDown,
-                format!("`age` encryption failed: {}", stderr.trim()),
-            ));
-        }
-
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
-        }
-        let rand_suffix = hex::encode(
-            random_bytes::<8>().map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?,
-        );
-        let mut tmp_os = output_path.as_os_str().to_os_string();
-        tmp_os.push(format!(".tmp.{rand_suffix}"));
-        let tmp_path = PathBuf::from(tmp_os);
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
-            file.write_all(&output.stdout)
-                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
-            file.sync_all()
-                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
-        }
-        std::fs::rename(&tmp_path, output_path)
-            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+        })??;
 
         self.append_audit(AuditEvent {
             seq: 0,
@@ -3349,13 +3749,13 @@ impl DaemonState {
             cap_id: DestructiveAction::HandoverExport.cap_id_str().to_owned(),
             dest_host: Some(recipient_age_pubkey.to_owned()),
             method: Some("handover_export".to_owned()),
-            path_template: Some(output_path.display().to_string()),
+            path_template: Some(canonical_output.display().to_string()),
             header_slot: None,
             decision: DecisionCode::Ok,
             lease_id: None,
             approving_key_id: Some(approving_key_id),
         });
-        Ok((item_count, output.stdout.len()))
+        Ok((item_count, bytes_written))
     }
 
     pub fn trigger_shutdown(&self) {
@@ -3742,6 +4142,13 @@ fn build_injection_for_cap(
     }
 }
 
+fn static_target_allows_origin(target: Option<&str>, page_origin: &str) -> bool {
+    match target {
+        Some(configured_target) => is_scope_attenuation(configured_target, page_origin),
+        None => true,
+    }
+}
+
 fn item_matching_origin(
     item: &VaultItem,
     requested_origin: &str,
@@ -3749,14 +4156,30 @@ fn item_matching_origin(
 ) -> Option<OriginMatch> {
     let login = item.login.as_ref()?;
     let mut base_domain_match: Option<OriginMatch> = None;
-    for uri in &login.uris {
-        if let Ok(m) = matcher.match_credential_uri(uri, requested_origin) {
-            match m.match_kind {
-                OriginMatchKind::Exact => return Some(m),
-                OriginMatchKind::BaseDomain { .. } => {
-                    if base_domain_match.is_none() {
-                        base_domain_match = Some(m);
+    for entry in &login.uris {
+        match entry.match_type {
+            // Bitwarden Match=5 (Never): skip completely, never fill.
+            Some(5) => continue,
+            // Bitwarden Match=0 or None (Domain / default): allow PSL base-domain relaxation.
+            None | Some(0) => {
+                if let Ok(m) = matcher.match_credential_uri(&entry.uri, requested_origin) {
+                    match m.match_kind {
+                        OriginMatchKind::Exact => return Some(m),
+                        OriginMatchKind::BaseDomain { .. } => {
+                            if base_domain_match.is_none() {
+                                base_domain_match = Some(m);
+                            }
+                        }
                     }
+                }
+            }
+            // Bitwarden Match=1 (Host), 2 (StartsWith), 3 (Exact), 4 (Regex), or unknown:
+            // require exact origin match only (never base-domain relax).
+            Some(_) => {
+                if let Ok(m) = matcher.match_credential_uri(&entry.uri, requested_origin)
+                    && m.match_kind == OriginMatchKind::Exact
+                {
+                    return Some(m);
                 }
             }
         }
@@ -3764,11 +4187,38 @@ fn item_matching_origin(
     base_domain_match
 }
 
+fn is_forbidden_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn sanitize_display_item_name(raw: &str) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|&c| !is_forbidden_display_char(c))
+        .collect();
+    let capped: String = filtered.trim().chars().take(64).collect();
+    let trimmed = capped.trim_end();
+    if trimmed.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn format_browser_fill_target(origin_match: &OriginMatch, item_name: &str) -> String {
+    let safe_name = sanitize_display_item_name(item_name);
     match &origin_match.match_kind {
-        OriginMatchKind::Exact => format!("{} (item: {item_name})", origin_match.page_origin),
+        OriginMatchKind::Exact => format!("{} (item: {safe_name})", origin_match.page_origin),
         OriginMatchKind::BaseDomain { registrable_domain } => format!(
-            "{} (item: {item_name}, via {registrable_domain})",
+            "{} (item: {safe_name}, via {registrable_domain})",
             origin_match.page_origin
         ),
     }
@@ -3818,7 +4268,7 @@ fn vault_item_summary(item: &VaultItem) -> VaultItemSummary {
     let uris = item
         .login
         .as_ref()
-        .map(|l| l.uris.clone())
+        .map(|l| l.uris.iter().map(|u| u.uri.clone()).collect())
         .unwrap_or_default();
     let field_names = item.fields.iter().map(|f| f.name.clone()).collect();
     VaultItemSummary {

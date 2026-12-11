@@ -186,6 +186,145 @@ pub fn validate_age_recipient(recipient: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Verifies an `age` file header contains ONLY post-quantum recipient stanzas
+/// (rejecting `X25519`, `piv-p256`, `scrypt`, `ssh-rsa`, `ssh-ed25519`, or empty stanzas).
+pub fn verify_age_pq_only_header(age_bytes: &[u8]) -> Result<(), String> {
+    let mut header_end = None;
+    let mut offset = 0usize;
+    let mut lines: Vec<&str> = Vec::new();
+    while offset < age_bytes.len() {
+        let slice = age_bytes.get(offset..).unwrap_or(&[]);
+        let nl_pos = slice.iter().position(|b| *b == b'\n');
+        let line_bytes = match nl_pos {
+            Some(pos) => slice.get(..pos).unwrap_or(&[]),
+            None => slice,
+        };
+        let line = std::str::from_utf8(line_bytes)
+            .map_err(|_| "age header contains non-UTF-8 bytes".to_owned())?;
+        lines.push(line);
+        if line.starts_with("--- ") {
+            header_end = Some(offset + line_bytes.len());
+            break;
+        }
+        match nl_pos {
+            Some(pos) => offset += pos + 1,
+            None => break,
+        }
+    }
+
+    if header_end.is_none() {
+        return Err("age header missing `--- ` MAC delimiter".to_owned());
+    }
+    if lines.first().copied() != Some("age-encryption.org/v1") {
+        return Err("age file missing `age-encryption.org/v1` magic header".to_owned());
+    }
+
+    let mut stanza_count = 0usize;
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("-> ") {
+            stanza_count += 1;
+            let stanza_type = rest.split_whitespace().next().unwrap_or("");
+            let lower = stanza_type.to_ascii_lowercase();
+            let forbidden = matches!(
+                lower.as_str(),
+                "x25519" | "piv-p256" | "scrypt" | "ssh-rsa" | "ssh-ed25519"
+            ) || lower.starts_with("ssh-");
+            let is_pq = lower.starts_with("mlkem") || lower.contains("pq");
+            if forbidden || !is_pq {
+                return Err(format!(
+                    "age header contains non-post-quantum stanza `{stanza_type}`"
+                ));
+            }
+        }
+    }
+
+    if stanza_count == 0 {
+        return Err("age header contains no recipient stanzas".to_owned());
+    }
+    Ok(())
+}
+
+/// Canonicalizes a handover export output path (resolving relative paths and symlinked existing
+/// ancestor directories even when the output file does not exist yet).
+pub fn canonicalize_handover_output_path(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("handover output path must not be empty".to_owned());
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("handover output path must not contain control characters".to_owned());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed resolving current directory: {e}"))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(format!("invalid handover output path `{}`", path.display()));
+                }
+            }
+            std::path::Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    if normalized.file_name().is_none() {
+        return Err(format!(
+            "handover output path `{}` must include a filename",
+            path.display()
+        ));
+    }
+    if normalized.is_dir() {
+        return Err(format!(
+            "handover output path `{}` is a directory",
+            normalized.display()
+        ));
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    let canonical_base = loop {
+        if cursor.exists() {
+            break std::fs::canonicalize(cursor)
+                .map_err(|e| format!("failed canonicalizing `{}`: {e}", cursor.display()))?;
+        }
+        let Some(name) = cursor.file_name() else {
+            return Err(format!(
+                "handover output path `{}` has no existing ancestor directory",
+                path.display()
+            ));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return Err(format!(
+                "handover output path `{}` has no existing ancestor directory",
+                path.display()
+            ));
+        };
+        cursor = parent;
+    };
+    let mut out = canonical_base;
+    for seg in tail.into_iter().rev() {
+        out.push(seg);
+    }
+    Ok(out)
+}
+
+/// Formats the canonical T3 approval target binding both recipient public key and canonical output path.
+pub fn format_handover_export_target(recipient: &str, canonical_output_path: &Path) -> String {
+    format!(
+        "recipient={recipient} output={}",
+        canonical_output_path.display()
+    )
+}
+
 fn validate_no_control_chars(label: &str, value: &str) -> Result<(), DaemonError> {
     if value.is_empty() {
         return Err(DaemonError::Config(format!("{label} must not be empty")));
@@ -308,7 +447,29 @@ pub struct DaemonSection {
 }
 
 fn default_user() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "kgriset".to_owned())
+    for key in ["USER", "LOGNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("id")
+        .arg("-un")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        && out.status.success()
+        && let Ok(text) = String::from_utf8(out.stdout)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    format!("uid-{}", latch_platform::current_uid())
 }
 
 fn default_hostname() -> String {
@@ -504,6 +665,9 @@ impl CapabilityConfig {
         let cap_id = CapId::new(self.id.clone())
             .map_err(|e| DaemonError::Config(format!("invalid cap_id `{}`: {e}", self.id)))?;
         let target = self.target.clone().or_else(|| {
+            if self.verb == CapVerb::BrowserFill {
+                return None;
+            }
             self.to_http_policy_rule().map(|r| {
                 let default_port = if r.scheme.eq_ignore_ascii_case("https") {
                     443
