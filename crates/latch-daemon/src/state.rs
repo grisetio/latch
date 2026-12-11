@@ -322,10 +322,18 @@ impl DaemonState {
         let Some(store) = guard.as_ref() else {
             return Ok(());
         };
-        let Some(v1_sealed) = store.get_sealed_meta(SEALED_BW_CREDS_META_KEY)? else {
-            return Ok(());
+        let v1_sealed = match store.get_sealed_meta(SEALED_BW_CREDS_META_KEY) {
+            Ok(Some(v1)) => v1,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
+                tracing::warn!(
+                    "deleted unreadable legacy `{SEALED_BW_CREDS_META_KEY}` on unlock ({e}); run `latch vault sync` with API credentials to enable auto-sync"
+                );
+                return Ok(());
+            }
         };
-        if store.get_sealed_meta(SEALED_BW_AUTO_SYNC_KEY)?.is_some() {
+        if matches!(store.get_sealed_meta(SEALED_BW_AUTO_SYNC_KEY), Ok(Some(_))) {
             let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
             tracing::warn!(
                 "removed superseded legacy `{SEALED_BW_CREDS_META_KEY}` because `{SEALED_BW_AUTO_SYNC_KEY}` is already present"
@@ -668,6 +676,13 @@ impl DaemonState {
             let bw = cfg.bitwarden.as_ref().ok_or_else(|| {
                 DaemonError::Config("bitwarden section not configured".to_owned())
             })?;
+            let cached_url = normalize_bitwarden_base_url(&cached.server_url);
+            let live_url = normalize_bitwarden_base_url(&bw.base_url);
+            if !cached_url.is_empty() && cached_url != live_url {
+                return Err(DaemonError::Config(format!(
+                    "stored bitwarden auto-sync credentials belong to `{cached_url}` but bitwarden.base_url is now `{live_url}`; refusing auto-sync, run a fresh credentialed `latch vault sync`"
+                )));
+            }
             (
                 bw.base_url.clone(),
                 bw.device_identifier.clone(),
@@ -2950,7 +2965,8 @@ impl DaemonState {
             {
                 if meta.item_id == trimmed_name {
                     found = load_cached_item(store, &meta.item_id)
-                        .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+                        .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?
+                        .map(|item| (item, true));
                     if found.is_some() {
                         break;
                     }
@@ -2958,11 +2974,19 @@ impl DaemonState {
                 if let Ok(Some(existing)) = load_cached_item(store, &meta.item_id)
                     && existing.name == trimmed_name
                 {
-                    found = Some(existing);
+                    found = Some((existing, false));
                     break;
                 }
             }
             found
+        };
+        let (existing_item, matched_by_id) = match existing_item {
+            Some((item, by_id)) => (Some(item), by_id),
+            None => (None, false),
+        };
+        let display_name = match &existing_item {
+            Some(prev) if matched_by_id => prev.name.clone(),
+            Some(_) | None => trimmed_name.to_owned(),
         };
 
         let item_id = match &existing_item {
@@ -3076,7 +3100,7 @@ impl DaemonState {
             folder_id: None,
             collection_ids: Vec::new(),
             browser_fillable: fillable,
-            name: trimmed_name.to_owned(),
+            name: display_name,
             notes,
             login,
             fields: decrypted_fields,
@@ -4261,6 +4285,16 @@ fn is_internal_latch_field(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.eq_ignore_ascii_case("latch.browser_fillable")
         || trimmed.eq_ignore_ascii_case("latch.approval_tier")
+}
+
+/// Canonical form of a Bitwarden server URL for identity comparison: lowercase scheme and host,
+/// default port elided, no trailing slash.
+fn normalize_bitwarden_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let canonical = url::Url::parse(trimmed)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| trimmed.to_owned());
+    canonical.trim_end_matches('/').to_owned()
 }
 
 fn vault_item_summary(item: &VaultItem) -> VaultItemSummary {

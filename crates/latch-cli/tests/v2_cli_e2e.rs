@@ -1105,3 +1105,411 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     let _ = relay_tx.send(());
     Ok(())
 }
+
+/// Installs fake `launchctl`, `systemctl`, and `age-plugin-se` shims. The service managers run
+/// whatever `latchd` command line the rendered plist or unit names, record every invocation in
+/// `$FAKE_SERVICE_DIR`, and stop the daemon by pid, so the real user's LaunchAgents and systemd
+/// user units are never touched.
+fn install_service_shims(bin_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(bin_dir)?;
+    write_executable(
+        &bin_dir.join("launchctl"),
+        r#"#!/bin/sh
+dir="$FAKE_SERVICE_DIR"
+printf '%s\n' "$*" >> "$dir/launchctl.log"
+case "$1" in
+  bootout)
+    if [ -f "$dir/pid" ]; then
+      kill "$(cat "$dir/pid")" 2>/dev/null
+      rm -f "$dir/pid"
+      exit 0
+    fi
+    echo "Boot-out failed: 3: No such process" >&2
+    exit 3
+    ;;
+  bootstrap)
+    plist="$3"
+    [ -f "$plist" ] || exit 5
+    args=$(awk '/<key>ProgramArguments<\/key>/ { f = 1; next } f && /<\/array>/ { exit } f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print }' "$plist")
+    set -f
+    old_ifs=$IFS
+    IFS='
+'
+    set -- $args
+    IFS=$old_ifs
+    "$@" >>"$dir/latchd.log" 2>&1 </dev/null &
+    echo $! > "$dir/pid"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+    )?;
+    write_executable(
+        &bin_dir.join("systemctl"),
+        r#"#!/bin/sh
+dir="$FAKE_SERVICE_DIR"
+printf '%s\n' "$*" >> "$dir/systemctl.log"
+[ "$1" = "--user" ] || exit 1
+shift
+cmd="$1"
+shift
+now=""
+if [ "$1" = "--now" ]; then
+  now=1
+  shift
+fi
+unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$1"
+stop_it() {
+  if [ -f "$dir/pid" ]; then
+    kill "$(cat "$dir/pid")" 2>/dev/null
+    rm -f "$dir/pid"
+    return 0
+  fi
+  return 5
+}
+case "$cmd" in
+  daemon-reload) exit 0 ;;
+  enable)
+    [ -f "$unit_file" ] || exit 1
+    if [ -n "$now" ]; then
+      set -f
+      set -- $(sed -n 's/^ExecStart=//p' "$unit_file")
+      "$@" >>"$dir/latchd.log" 2>&1 </dev/null &
+      echo $! > "$dir/pid"
+    fi
+    exit 0
+    ;;
+  stop) stop_it; exit $? ;;
+  disable)
+    [ -n "$now" ] && stop_it
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+    )?;
+    write_executable(
+        &bin_dir.join("age-plugin-se"),
+        r#"#!/bin/sh
+if [ "$FAKE_SE_FAIL" = "1" ]; then
+  echo "age-plugin-se: error: The operation couldn't be completed. (OSStatus error -25308.)" >&2
+  exit 1
+fi
+if [ "$1" = "keygen" ] && [ "$2" = "--pq" ]; then
+  printf '# created: 2026-12-11T00:00:00Z\n'
+  printf '# access control: none\n'
+  printf '# public key: age1tagpq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n'
+  printf 'AGE-PLUGIN-SE-1FAKESECUREENCLAVEIDENTITY\n'
+  exit 0
+fi
+echo "unexpected age-plugin-se args: $*" >&2
+exit 1
+"#,
+    )?;
+    Ok(())
+}
+
+/// Kills the shim-launched `latchd` if a test step fails before `profile stop`/`destroy`.
+struct ServicePidGuard(PathBuf);
+
+impl Drop for ServicePidGuard {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+fn wait_for(timeout: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    done()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult {
+    let macos = cfg!(target_os = "macos");
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    let svc_dir = tmp.path().join("svc");
+    let keys_dir = tmp.path().join("keys");
+    let t3_sock = tmp.path().join("t3-elevation.sock");
+    for d in [&home, &xdg_runtime, &rclone_root, &svc_dir] {
+        std::fs::create_dir_all(d)?;
+    }
+    install_test_shims(&shim_bin)?;
+    install_service_shims(&shim_bin)?;
+    let _pid_guard = ServicePidGuard(svc_dir.join("pid"));
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let approve_flag = Arc::new(AtomicBool::new(true));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_tx = spawn_toggleable_t3_relay(
+        &t3_sock,
+        sk,
+        kid,
+        Arc::clone(&approve_flag),
+        Arc::clone(&observed),
+    )
+    .await?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let latchd_bin = Path::new(latch_bin).with_file_name("latchd");
+    if !latchd_bin.exists() {
+        return Err(format!(
+            "`{}` is missing; build the workspace (`cargo test --workspace`) so `latchd` sits next to `latch`",
+            latchd_bin.display()
+        )
+        .into());
+    }
+    let run = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root);
+        cmd.env("FAKE_SERVICE_DIR", &svc_dir).args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output()
+    };
+    let uid = latch_platform::current_uid();
+
+    for verb in ["start", "stop"] {
+        let personal = run(&["profile", verb, "personal"], &[])?;
+        assert!(!personal.status.success());
+        assert!(String::from_utf8_lossy(&personal.stderr).contains("Home Manager"));
+    }
+
+    let created = run(
+        &[
+            "profile",
+            "create",
+            "svc",
+            "--backend",
+            "local",
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--t3-elevation-socket",
+            &t3_sock.display().to_string(),
+            "--json",
+        ],
+        &[],
+    )?;
+    assert!(
+        created.status.success(),
+        "profile create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let created_json: serde_json::Value = serde_json::from_slice(&created.stdout)?;
+    let cfg_path = PathBuf::from(
+        created_json["config_path"]
+            .as_str()
+            .ok_or("no config_path")?,
+    );
+    let data_dir = PathBuf::from(created_json["data_dir"].as_str().ok_or("no data_dir")?);
+    let mut cfg = DaemonConfig::load_from_path(&cfg_path)?;
+    cfg.daemon.allow_non_root_keys_dir = true;
+    cfg.daemon.reverse_proxy_addr = "127.0.0.1:0".parse()?;
+    cfg.daemon.forward_proxy_addr = "127.0.0.1:0".parse()?;
+    std::fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
+    let canonical_cfg = std::fs::canonicalize(&cfg_path)?;
+
+    let (service_path, service_label, manager_log) = if macos {
+        (
+            home.join("Library/LaunchAgents/io.griset.latchd.svc.plist"),
+            "io.griset.latchd.svc",
+            svc_dir.join("launchctl.log"),
+        )
+    } else {
+        (
+            home.join(".config/systemd/user/latchd-svc.service"),
+            "latchd-svc.service",
+            svc_dir.join("systemctl.log"),
+        )
+    };
+    let identity_path = data_dir.join("se-identity.txt");
+    let sealed_path = data_dir.join("master-key.age");
+
+    if macos {
+        let locked_screen = run(&["profile", "start", "svc"], &[("FAKE_SE_FAIL", "1")])?;
+        assert!(!locked_screen.status.success());
+        let stderr = String::from_utf8_lossy(&locked_screen.stderr);
+        assert!(stderr.contains("-25308"), "{stderr}");
+        assert!(
+            stderr.contains("unlock the Mac screen once and retry, or pass --no-se"),
+            "{stderr}"
+        );
+        assert!(!identity_path.exists());
+        assert!(!sealed_path.exists());
+        assert!(!service_path.exists());
+        let untouched = DaemonConfig::load_from_path(&cfg_path)?;
+        assert!(untouched.daemon.sealed_master_key_path.is_none());
+        assert!(untouched.daemon.age_se_identity_path.is_none());
+    }
+
+    let started = run(&["profile", "start", "svc", "--json"], &[])?;
+    assert!(
+        started.status.success(),
+        "profile start failed: {}\nlatchd log:\n{}",
+        String::from_utf8_lossy(&started.stderr),
+        std::fs::read_to_string(svc_dir.join("latchd.log")).unwrap_or_default()
+    );
+    let started_json: serde_json::Value = serde_json::from_slice(&started.stdout)?;
+    assert_eq!(started_json["profile"], "svc");
+    assert_eq!(started_json["running"], true);
+    assert_eq!(started_json["locked"], !macos);
+    assert_eq!(started_json["secure_enclave"], macos);
+    assert_eq!(started_json["secure_enclave_provisioned"], macos);
+    assert_eq!(started_json["service_label"], service_label);
+    assert_eq!(
+        started_json["service_path"],
+        service_path.display().to_string()
+    );
+    assert_eq!(
+        started_json["config_path"],
+        canonical_cfg.display().to_string()
+    );
+    assert_eq!(
+        started_json["agent_socket"],
+        cfg.daemon.agent_socket.display().to_string()
+    );
+    for key in ["reverse_proxy_addr", "forward_proxy_addr"] {
+        let addr = started_json[key].as_str().ok_or("missing proxy addr")?;
+        assert!(
+            addr.starts_with("127.0.0.1:") && !addr.ends_with(":0"),
+            "{addr}"
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&service_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let definition = std::fs::read_to_string(&service_path)?;
+    let canonical_latchd = std::fs::canonicalize(&latchd_bin)?;
+    if macos {
+        assert!(definition.contains(&format!(
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>--config</string>\n\t\t<string>{}</string>\n\t</array>",
+            canonical_latchd.display(),
+            canonical_cfg.display()
+        )));
+        assert!(definition.contains(&format!("<key>{}</key>", sealed_path.display())));
+        assert!(definition.contains(&format!(
+            "<key>PATH</key>\n\t\t<string>{}:/usr/bin:/bin</string>",
+            shim_bin.display()
+        )));
+        for p in [&identity_path, &sealed_path] {
+            assert_eq!(std::fs::metadata(p)?.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            std::fs::metadata(&cfg_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let sealed_cfg = DaemonConfig::load_from_path(&cfg_path)?;
+        assert_eq!(
+            sealed_cfg.daemon.sealed_master_key_path.as_deref(),
+            Some(sealed_path.as_path())
+        );
+        assert_eq!(
+            sealed_cfg.daemon.age_se_identity_path.as_deref(),
+            Some(identity_path.as_path())
+        );
+        assert!(sealed_cfg.daemon.allow_non_root_keys_dir);
+        assert!(
+            std::fs::read_to_string(&manager_log)?
+                .contains(&format!("bootstrap gui/{uid} {}", service_path.display()))
+        );
+    } else {
+        assert!(definition.contains(&format!(
+            "ExecStart={} --config {}\n",
+            canonical_latchd.display(),
+            canonical_cfg.display()
+        )));
+        let log = std::fs::read_to_string(&manager_log)?;
+        assert!(log.contains("--user daemon-reload"));
+        assert!(log.contains("--user enable --now latchd-svc.service"));
+    }
+
+    let listed = run(&["profile", "list", "--json"], &[])?;
+    assert!(listed.status.success());
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
+    let entries = listed_json.as_array().ok_or("profile list not an array")?;
+    let svc_entry = entries
+        .iter()
+        .find(|e| e["profile"] == "svc")
+        .ok_or("svc missing from profile list")?;
+    assert_eq!(svc_entry["running"], true);
+    assert_eq!(svc_entry["locked"], !macos);
+    let personal_entry = entries
+        .iter()
+        .find(|e| e["profile"] == "personal")
+        .ok_or("personal missing from profile list")?;
+    assert!(personal_entry["config_path"].is_null());
+
+    let stopped = run(&["profile", "stop", "svc", "--json"], &[])?;
+    assert!(
+        stopped.status.success(),
+        "profile stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let stopped_json: serde_json::Value = serde_json::from_slice(&stopped.stdout)?;
+    assert_eq!(stopped_json["stopped"], true);
+    assert_eq!(stopped_json["shutdown_sent"], true);
+    assert_eq!(stopped_json["service_label"], service_label);
+    assert!(std::os::unix::net::UnixStream::connect(&cfg.daemon.agent_socket).is_err());
+    assert!(service_path.exists());
+    let stop_line = if macos {
+        format!("bootout gui/{uid} {}", service_path.display())
+    } else {
+        "--user stop latchd-svc.service".to_owned()
+    };
+    assert!(std::fs::read_to_string(&manager_log)?.contains(&stop_line));
+
+    let stopped_again = run(&["profile", "stop", "svc"], &[])?;
+    assert!(stopped_again.status.success());
+    assert!(String::from_utf8_lossy(&stopped_again.stdout).contains("was not running"));
+
+    let restarted = run(&["profile", "start", "svc", "--json"], &[])?;
+    assert!(
+        restarted.status.success(),
+        "profile restart failed: {}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let restarted_json: serde_json::Value = serde_json::from_slice(&restarted.stdout)?;
+    assert_eq!(restarted_json["secure_enclave_provisioned"], false);
+    assert_eq!(restarted_json["locked"], !macos);
+
+    let destroyed = run(&["profile", "destroy", "svc", "--json"], &[])?;
+    assert!(
+        destroyed.status.success(),
+        "profile destroy failed: {}",
+        String::from_utf8_lossy(&destroyed.stderr)
+    );
+    assert!(!service_path.exists());
+    assert!(!cfg_path.exists());
+    assert!(!data_dir.exists());
+    let uninstall_line = if macos {
+        format!("bootout gui/{uid} {}", service_path.display())
+    } else {
+        "--user disable --now latchd-svc.service".to_owned()
+    };
+    let manager_calls = std::fs::read_to_string(&manager_log)?;
+    assert!(
+        manager_calls
+            .lines()
+            .last()
+            .is_some_and(|l| { l == uninstall_line || (!macos && l == "--user daemon-reload") })
+    );
+    assert!(manager_calls.contains(&uninstall_line));
+    assert!(wait_for(std::time::Duration::from_secs(5), || {
+        std::os::unix::net::UnixStream::connect(&cfg.daemon.agent_socket).is_err()
+    }));
+
+    let _ = relay_tx.send(());
+    Ok(())
+}

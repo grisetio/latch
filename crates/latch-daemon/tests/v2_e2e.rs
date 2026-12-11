@@ -1583,7 +1583,8 @@ exit 1
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout() -> TestResult {
+async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_timeout() -> TestResult
+{
     struct BwMock {
         sync_response: SyncResponse,
         hits: usize,
@@ -1810,25 +1811,57 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
         assert!(load_cached_item(store, "item-from-a")?.is_some());
     }
 
-    // S8 & S9: Update DaemonConfig to point to server B + col-b; auto-sync MUST use current config (NOT cached server A)!
+    // S19: Pointing bitwarden.base_url at server B MUST refuse auto-sync with the UserKey sealed
+    // for server A, both on the timer path and on a credential-less `latch vault sync`.
     {
         let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
         if let Some(bw) = cfg_w.bitwarden.as_mut() {
             bw.base_url = format!("http://{addr_b}");
+        }
+    }
+    let refused = daemon
+        .state()
+        .try_auto_sync_if_configured(std::time::Duration::ZERO)
+        .await;
+    let refused_msg = match refused {
+        Err(e) => e.to_string(),
+        Ok(ran) => return Err(format!("auto-sync against a new server ran: {ran}").into()),
+    };
+    assert!(refused_msg.contains("refusing auto-sync"), "{refused_msg}");
+    assert!(refused_msg.contains("latch vault sync"), "{refused_msg}");
+    let refused_rpc = rpc_admin(
+        daemon.admin_socket_path(),
+        AdminRequest::Sync {
+            credentials: None,
+            save_credentials: false,
+        },
+    )
+    .await?;
+    assert_ne!(refused_rpc.code, DecisionCode::Ok);
+    assert_eq!(st_a.lock().await.hits, 1);
+    assert_eq!(st_b.lock().await.hits, 0);
+
+    // S8 & S9 & S19: The same server spelled with a trailing slash and uppercase scheme is still
+    // server A, and auto-sync MUST use the current config's collections (col-b, not cached col-a).
+    {
+        let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
+        if let Some(bw) = cfg_w.bitwarden.as_mut() {
+            bw.base_url = format!("HTTP://{addr_a}/");
             bw.allowed_collection_ids = vec!["col-b".to_owned()];
         }
     }
+    st_a.lock().await.sync_response = make_sync("item-from-a-col-b", "col-b")?;
     let ran = daemon
         .state()
         .try_auto_sync_if_configured(std::time::Duration::ZERO)
         .await?;
     assert!(ran);
-    assert_eq!(st_a.lock().await.hits, 1);
-    assert_eq!(st_b.lock().await.hits, 1);
+    assert_eq!(st_a.lock().await.hits, 2);
+    assert_eq!(st_b.lock().await.hits, 0);
     {
         let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
         let store = guard.as_ref().ok_or("locked")?;
-        assert!(load_cached_item(store, "item-from-b")?.is_some());
+        assert!(load_cached_item(store, "item-from-a-col-b")?.is_some());
         assert!(load_cached_item(store, "item-from-a")?.is_none());
     }
 
@@ -1838,7 +1871,7 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
         .try_auto_sync_if_configured(std::time::Duration::from_secs(60))
         .await?;
     assert!(!skipped);
-    assert_eq!(st_b.lock().await.hits, 1);
+    assert_eq!(st_a.lock().await.hits, 2);
 
     // S7: Bounded inline on-demand sync timeout prevents slow Bitwarden server from stalling betake!
     let tmp_slow = tempfile::tempdir()?;
@@ -1850,7 +1883,7 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
         daemon: slow_sec,
         vault: None,
         bitwarden: Some(BitwardenConfig {
-            base_url: format!("http://{addr_b}"),
+            base_url: format!("http://{addr_a}"),
             device_identifier: "dev-slow".to_owned(),
             allowed_collection_ids: vec!["col-b".to_owned()],
             email: Some(email.to_owned()),
@@ -1867,7 +1900,7 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
         Vec::new(),
     )
     .await?;
-    // Seed v2 creds in slow_daemon and make server B stall for 5 seconds
+    // Seed v2 creds (bound to server A) in slow_daemon and make server A stall for 5 seconds
     {
         let v2_bytes = {
             let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
@@ -1886,7 +1919,7 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
         let store = guard.as_ref().ok_or("locked")?;
         store.set_sealed_meta("bitwarden_auto_sync_v2", &v2_bytes)?;
     }
-    st_b.lock().await.delay_ms = 5_000;
+    st_a.lock().await.delay_ms = 5_000;
     let t0 = tokio::time::Instant::now();
     let slow_res = slow_daemon
         .state()
@@ -1905,11 +1938,11 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
     assert!(slow_res.ok);
     assert!(slow_res.items.is_empty());
     assert!(t0.elapsed() < std::time::Duration::from_secs(2));
-    st_b.lock().await.delay_ms = 0;
+    st_a.lock().await.delay_ms = 0;
     slow_daemon.shutdown().await;
 
     // S9: When `vault.backend == Local`, auto-sync MUST refuse and NOT hit the server!
-    let hits_before_local = st_b.lock().await.hits;
+    let hits_before_local = st_a.lock().await.hits;
     {
         let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
         cfg_w.vault = Some(VaultConfig {
@@ -1922,7 +1955,7 @@ async fn s5_s7_s8_s9_legacy_v1_migration_current_config_and_bounded_sync_timeout
         .try_auto_sync_if_configured(std::time::Duration::ZERO)
         .await?;
     assert!(!local_ran);
-    assert_eq!(st_b.lock().await.hits, hits_before_local);
+    assert_eq!(st_a.lock().await.hits, hits_before_local);
 
     // S5 Case B: Password-only `bitwarden_sync_creds_v1` (no API key) is deleted immediately on unlock!
     {
@@ -2067,6 +2100,120 @@ async fn s15_secret_set_merges_omitted_fields_and_supports_replace() -> TestResu
         assert!(login.password.is_none());
         assert!(login.totp.is_none());
         assert!(login.uris.is_empty());
+    }
+
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s17_s18_secret_set_by_id_keeps_name_and_corrupt_v1_does_not_block_unlock() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let keys_dir = tmp.path().join("keys");
+    let _ = setup_enrolled_key(&keys_dir)?;
+    let mk = VaultMasterKey::generate()?;
+    let cfg = DaemonConfig {
+        daemon: base_daemon_section(tmp.path(), &keys_dir, Some("rename-test")),
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: Vec::new(),
+    };
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(mk.clone()))),
+        Vec::new(),
+    )
+    .await?;
+
+    let secret_set = |name: &str, value: &str, replace: bool| AdminRequest::SecretSet {
+        name: name.to_owned(),
+        kind: None,
+        uris: Vec::new(),
+        username: None,
+        password: None,
+        totp: None,
+        secret_value: Some(value.to_owned()),
+        fields: BTreeMap::new(),
+        browser_fillable: None,
+        replace,
+    };
+
+    let created = rpc_admin(
+        daemon.admin_socket_path(),
+        secret_set("stripe-live", "sk_live_one", false),
+    )
+    .await?;
+    let item_id = match created.payload {
+        Some(AdminResponsePayload::SecretSaved { item }) => item.id,
+        other => return Err(format!("unexpected: {other:?}").into()),
+    };
+
+    // S17: Updating by item ID MUST keep the display name, with and without `replace`.
+    for (value, replace) in [("sk_live_two", false), ("sk_live_three", true)] {
+        let updated = rpc_admin(
+            daemon.admin_socket_path(),
+            secret_set(&item_id, value, replace),
+        )
+        .await?;
+        assert_eq!(updated.code, DecisionCode::Ok);
+        match updated.payload {
+            Some(AdminResponsePayload::SecretSaved { item }) => {
+                assert_eq!(item.id, item_id);
+                assert_eq!(item.name, "stripe-live");
+            }
+            other => return Err(format!("unexpected: {other:?}").into()),
+        }
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        let stored = load_cached_item(store, &item_id)?.ok_or("missing item")?;
+        assert_eq!(stored.name, "stripe-live");
+        assert_eq!(stored.notes.as_deref(), Some(value));
+        assert_eq!(store.list_metadata()?.len(), 1);
+    }
+
+    // Updating by name still works and keeps the same ID.
+    let by_name = rpc_admin(
+        daemon.admin_socket_path(),
+        secret_set("stripe-live", "sk_live_four", false),
+    )
+    .await?;
+    match by_name.payload {
+        Some(AdminResponsePayload::SecretSaved { item }) => {
+            assert_eq!(item.id, item_id);
+            assert_eq!(item.name, "stripe-live");
+        }
+        other => return Err(format!("unexpected: {other:?}").into()),
+    }
+
+    // S18: A corrupted legacy `bitwarden_sync_creds_v1` row (undecryptable, or sealed under
+    // another key) MUST NOT fail unlock; it is deleted instead.
+    let foreign_mk = VaultMasterKey::generate()?;
+    let foreign_db = tmp.path().join("foreign.sqlite");
+    let foreign_row = {
+        let foreign = latch_crypto::store::VaultStore::open_file(&foreign_db, foreign_mk)?;
+        foreign.set_sealed_meta("bitwarden_sync_creds_v1", b"{\"master_password\":\"x\"}")?;
+        foreign
+            .get_sync_meta("bitwarden_sync_creds_v1")?
+            .ok_or("missing foreign row")?
+    };
+    for corrupt in ["not-base64-and-no-colon", "AAAA:BBBB", foreign_row.as_str()] {
+        {
+            let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+            let store = guard.as_ref().ok_or("locked")?;
+            store.set_sync_meta("bitwarden_sync_creds_v1", corrupt)?;
+            assert!(store.get_sealed_meta("bitwarden_sync_creds_v1").is_err());
+        }
+        let _ = daemon.state().lock_vault();
+        daemon.state().unlock_with_master_key(mk.clone())?;
+        assert!(!daemon.state().is_locked());
+        let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
+        let store = guard.as_ref().ok_or("locked")?;
+        assert!(store.get_sync_meta("bitwarden_sync_creds_v1")?.is_none());
+        assert!(load_cached_item(store, &item_id)?.is_some());
     }
 
     daemon.shutdown().await;

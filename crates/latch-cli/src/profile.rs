@@ -1,8 +1,11 @@
 //! First-class profile directory resolution and lifecycle operations
 //! (`latch profile create|list|handover|destroy`) with hardware-signed T3 approvals.
+//! `latch profile start|stop` live in `service.rs` and share its service identity helpers.
 
 use crate::backup::{list_profile_backups_on_targets, purge_profile_backups_on_targets};
 use crate::client::{default_runtime_dir, send_admin_request, send_agent_request};
+use crate::plist::extract_config_from_plist;
+use crate::service::{is_profile_launchd_plist_name, uninstall_profile_service};
 use latch_daemon::{
     BackupConfig, BackupKeyMode, BackupTargetConfig, DaemonConfig, DaemonSection, VaultBackend,
     VaultConfig, canonicalize_handover_output_path, format_handover_export_target,
@@ -36,7 +39,7 @@ pub struct ProfilePaths {
     pub ssh_agent_socket: PathBuf,
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -136,42 +139,18 @@ fn find_macos_launchd_config_path() -> Option<PathBuf> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !(name_str.contains("latchd") && name_str.ends_with(".plist")) {
+        if !(name_str.contains("latchd") && name_str.ends_with(".plist"))
+            || is_profile_launchd_plist_name(name_str)
+        {
             continue;
         }
         if let Ok(raw) = std::fs::read_to_string(entry.path())
             && let Some(cfg_path) = extract_config_from_plist(&raw)
             && cfg_path.exists()
+            && DaemonConfig::load_from_path(&cfg_path)
+                .is_ok_and(|c| c.effective_profile() == DEFAULT_PROFILE)
         {
             return Some(cfg_path);
-        }
-    }
-    None
-}
-
-fn extract_config_from_plist(xml: &str) -> Option<PathBuf> {
-    let mut lines = xml.lines().peekable();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if (trimmed == "<string>--config</string>"
-            || trimmed == "<string>-c</string>"
-            || trimmed == "<key>LATCH_CONFIG</key>")
-            && let Some(next_line) = lines.peek()
-        {
-            let next_trimmed = next_line.trim();
-            if let Some(inner) = next_trimmed
-                .strip_prefix("<string>")
-                .and_then(|s| s.strip_suffix("</string>"))
-                && !inner.is_empty()
-            {
-                return Some(PathBuf::from(inner));
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix("<string>--config=")
-            && let Some(val) = rest.strip_suffix("</string>")
-            && !val.is_empty()
-        {
-            return Some(PathBuf::from(val));
         }
     }
     None
@@ -916,12 +895,12 @@ pub fn profile_destroy(
         120,
     )?;
 
-    // 1. Stop profile daemon gracefully if running (and unload macOS launchd plist if present)
+    // 1. Stop profile daemon gracefully if running, then unload and remove its service definition
     if profile_admin_sock.exists() {
         let _ = send_admin_request(&profile_admin_sock, AdminRequest::Shutdown);
         std::thread::sleep(Duration::from_millis(150));
     }
-    unload_profile_launchd_plist(name);
+    uninstall_profile_service(name);
 
     // 2. Purge every configured remote backup target for this profile
     let purged_remote_files = if !remote_targets.is_empty() {
@@ -996,33 +975,6 @@ fn overwrite_and_unlink(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path)
         .map_err(|e| format!("failed unlinking `{}`: {e}", path.display()))?;
     Ok(())
-}
-
-fn unload_profile_launchd_plist(name: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let plist = home_dir().join(format!(
-            "Library/LaunchAgents/io.griset.latchd.{name}.plist"
-        ));
-        if plist.exists() {
-            let uid = latch_platform::current_uid();
-            let _ = Command::new("launchctl")
-                .args([
-                    "bootout",
-                    &format!("gui/{uid}"),
-                    &plist.display().to_string(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = std::fs::remove_file(&plist);
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = name;
-    }
 }
 
 fn allocate_profile_ports(name: &str) -> (u16, u16) {
@@ -1173,7 +1125,7 @@ fn parse_local_target(spec: &str) -> Result<BackupTargetConfig, String> {
     })
 }
 
-fn create_dir_0700(dir: &Path) -> Result<(), String> {
+pub(crate) fn create_dir_0700(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed creating directory `{}`: {e}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
@@ -1185,7 +1137,7 @@ fn create_dir_0700(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_file_0600_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_0600_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

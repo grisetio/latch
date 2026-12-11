@@ -3,8 +3,10 @@
 mod backup;
 mod client;
 mod mcp;
+mod plist;
 mod profile;
 mod run;
+mod service;
 mod sops;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -112,7 +114,7 @@ enum Commands {
         #[command(subcommand)]
         action: BackupCommands,
     },
-    /// Create, list, inspect handover, or destroy isolated Latch profiles.
+    /// Create, list, start, stop, inspect handover, or destroy isolated Latch profiles.
     Profile {
         #[command(subcommand)]
         action: ProfileCommands,
@@ -248,6 +250,21 @@ enum ProfileCommands {
     },
     /// List `personal` and all named profiles with live running/locked status.
     List,
+    /// Install and start a named profile's `latchd` service (launchd on macOS, systemd user unit on Linux).
+    Start {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Skip first-start Secure Enclave sealing of the vault master key on macOS.
+        #[arg(long)]
+        no_se: bool,
+    },
+    /// Stop a named profile's `latchd` service.
+    Stop {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Print value-free handover manifest and backup inventory, optionally exporting an age-encrypted bundle.
     Handover {
         name: String,
@@ -999,6 +1016,14 @@ fn dispatch(
                     json_mode,
                 ),
                 ProfileCommands::List => profile::profile_list(json_mode),
+                ProfileCommands::Start {
+                    name,
+                    config,
+                    no_se,
+                } => service::profile_start(&name, config.as_deref(), no_se, json_mode),
+                ProfileCommands::Stop { name, config } => {
+                    service::profile_stop(&name, config.as_deref(), json_mode)
+                }
                 ProfileCommands::Handover {
                     name,
                     export_to,
