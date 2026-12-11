@@ -40,7 +40,11 @@ fn main() -> ExitCode {
         &cfg.daemon.sealed_master_key_path,
     ) {
         (Some(id_path), Some(sealed_path)) => {
-            Some(Arc::new(AgeSeUnsealer::new(id_path, sealed_path)))
+            let mut u = AgeSeUnsealer::new(id_path, sealed_path);
+            if let Some(age_bin) = &cfg.daemon.age_bin {
+                u.age_bin = age_bin.clone();
+            }
+            Some(Arc::new(u))
         }
         _ => None,
     };
@@ -72,7 +76,11 @@ fn main() -> ExitCode {
             handle.agent_socket_path().display()
         );
 
-        let _ = tokio::signal::ctrl_c().await;
+        let shutdown_notify = Arc::clone(&handle.state().shutdown_notify);
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown_notify.notified() => {}
+        }
         handle.shutdown().await;
         ExitCode::SUCCESS
     })

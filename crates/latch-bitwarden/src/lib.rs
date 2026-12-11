@@ -4,7 +4,10 @@ pub mod client;
 pub mod error;
 pub mod models;
 
-pub use client::{BitwardenClient, ClientConfig, SyncOptions, load_cached_item};
+pub use client::{
+    BitwardenClient, ClientConfig, SyncOptions, SyncResult, UserKey, is_browser_fillable,
+    load_cached_item,
+};
 pub use error::BitwardenError;
 pub use models::{
     CipherFido2Credential, CipherField, CipherLogin, CipherLoginUri, CreateCipherRequest,

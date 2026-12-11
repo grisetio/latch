@@ -431,14 +431,28 @@ pub struct OriginPolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ParsedOrigin {
-    scheme: String,
-    host: String,
-    port: u16,
+pub enum OriginMatchKind {
+    Exact,
+    BaseDomain { registrable_domain: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginMatch {
+    pub page_origin: String,
+    pub saved_origin: String,
+    pub match_kind: OriginMatchKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedOrigin {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub is_ip: bool,
 }
 
 impl ParsedOrigin {
-    fn parse(raw: &str, policy: OriginPolicy) -> Result<Self, MatchError> {
+    fn parse_strict(raw: &str, policy: OriginPolicy) -> Result<Self, MatchError> {
         if raw.contains('#') || raw.contains('?') {
             return Err(MatchError::InvalidOrigin(
                 raw.to_owned(),
@@ -459,7 +473,24 @@ impl ParsedOrigin {
                 "origin must not contain a path",
             ));
         }
+        Self::from_url(raw, &parsed, policy)
+    }
+
+    fn parse_saved_uri(raw: &str, policy: OriginPolicy) -> Result<Self, MatchError> {
+        let parsed = Url::parse(raw)
+            .map_err(|_| MatchError::InvalidOrigin(raw.to_owned(), "malformed URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(MatchError::InvalidOrigin(
+                raw.to_owned(),
+                "origin must not contain userinfo",
+            ));
+        }
+        Self::from_url(raw, &parsed, policy)
+    }
+
+    fn from_url(raw: &str, parsed: &Url, policy: OriginPolicy) -> Result<Self, MatchError> {
         let scheme = parsed.scheme().to_ascii_lowercase();
+        let is_ip = matches!(parsed.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)));
         let host = parsed
             .host_str()
             .ok_or_else(|| MatchError::InvalidOrigin(raw.to_owned(), "missing host"))?
@@ -470,7 +501,10 @@ impl ParsedOrigin {
 
         let scheme_ok = match scheme.as_str() {
             "https" => true,
-            "http" => policy.allow_loopback_http && (host == "127.0.0.1" || host == "localhost"),
+            "http" => {
+                policy.allow_loopback_http
+                    && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
+            }
             _ => false,
         };
         if !scheme_ok {
@@ -480,11 +514,27 @@ impl ParsedOrigin {
             ));
         }
 
-        Ok(Self { scheme, host, port })
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            is_ip,
+        })
+    }
+
+    pub fn canonical(&self) -> String {
+        let is_default_port = (self.scheme == "https" && self.port == 443)
+            || (self.scheme == "http" && self.port == 80);
+        if is_default_port {
+            format!("{}://{}", self.scheme, self.host)
+        } else {
+            format!("{}://{}:{}", self.scheme, self.host, self.port)
+        }
     }
 }
 
-/// Exact `(scheme, host, port)` origin matcher for `betake` blind-fill (never loose base-domain matching).
+/// Origin matcher for `betake` blind-fill supporting strict exact matching for page/frame/form
+/// origins and Public Suffix List (eTLD+1) base-domain matching for HTTPS port-443 credential URIs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OriginMatcher {
     policy: OriginPolicy,
@@ -495,14 +545,18 @@ impl OriginMatcher {
         Self { policy }
     }
 
+    pub fn parse_origin(&self, raw: &str) -> Result<ParsedOrigin, MatchError> {
+        ParsedOrigin::parse_strict(raw, self.policy)
+    }
+
     pub fn verify_exact_origin(
         &self,
         expected_origin: &str,
         actual_origin: &str,
     ) -> Result<(), MatchError> {
-        let exp = ParsedOrigin::parse(expected_origin, self.policy)?;
-        let act = ParsedOrigin::parse(actual_origin, self.policy)?;
-        if exp != act {
+        let exp = ParsedOrigin::parse_strict(expected_origin, self.policy)?;
+        let act = ParsedOrigin::parse_strict(actual_origin, self.policy)?;
+        if exp.scheme != act.scheme || exp.host != act.host || exp.port != act.port {
             return Err(MatchError::OriginMismatch {
                 left: expected_origin.to_owned(),
                 right: actual_origin.to_owned(),
@@ -511,19 +565,91 @@ impl OriginMatcher {
         Ok(())
     }
 
+    /// Matches a saved vault credential URI against a browser `page_origin`.
+    ///
+    /// - Exact `(scheme, host, port)` match returns `OriginMatchKind::Exact`.
+    /// - Otherwise, ONLY for `https` on default port `443` with non-IP domain hosts, computes
+    ///   eTLD+1 via the Public Suffix List (`psl`) and accepts `OriginMatchKind::BaseDomain`
+    ///   when both hosts share an identical known registrable domain strictly longer than its suffix.
+    /// - Never allows base-domain relaxation for loopback, HTTP, IP addresses, or non-443 ports.
+    pub fn match_credential_uri(
+        &self,
+        saved_uri: &str,
+        page_origin: &str,
+    ) -> Result<OriginMatch, MatchError> {
+        let saved = ParsedOrigin::parse_saved_uri(saved_uri, self.policy)?;
+        let page = self.parse_origin(page_origin)?;
+
+        if saved.scheme == page.scheme && saved.host == page.host && saved.port == page.port {
+            return Ok(OriginMatch {
+                page_origin: page.canonical(),
+                saved_origin: saved.canonical(),
+                match_kind: OriginMatchKind::Exact,
+            });
+        }
+
+        let eligible_for_psl = saved.scheme == "https"
+            && page.scheme == "https"
+            && saved.port == 443
+            && page.port == 443
+            && !saved.is_ip
+            && !page.is_ip
+            && is_psl_eligible_host(&saved.host)
+            && is_psl_eligible_host(&page.host);
+
+        if eligible_for_psl
+            && let (Some(saved_dom), Some(page_dom)) = (
+                psl::domain(saved.host.as_bytes()),
+                psl::domain(page.host.as_bytes()),
+            )
+            && saved_dom.suffix().is_known()
+            && page_dom.suffix().is_known()
+            && saved_dom.as_bytes().len() > saved_dom.suffix().as_bytes().len()
+            && page_dom.as_bytes().len() > page_dom.suffix().as_bytes().len()
+            && saved_dom
+                .as_bytes()
+                .eq_ignore_ascii_case(page_dom.as_bytes())
+            && let Ok(reg) = std::str::from_utf8(page_dom.as_bytes())
+        {
+            return Ok(OriginMatch {
+                page_origin: page.canonical(),
+                saved_origin: saved.canonical(),
+                match_kind: OriginMatchKind::BaseDomain {
+                    registrable_domain: reg.to_ascii_lowercase(),
+                },
+            });
+        }
+
+        Err(MatchError::OriginMismatch {
+            left: saved_uri.to_owned(),
+            right: page_origin.to_owned(),
+        })
+    }
+
     /// Validates all four origins involved in a `betake` `resolve_fill` request.
+    ///
+    /// `frame_origin` and `form_action_origin` MUST exactly match `page_origin`;
+    /// `credential_origin` is matched against `page_origin` via `match_credential_uri`.
     pub fn verify_blind_fill_origins(
         &self,
         credential_origin: &str,
         page_origin: &str,
         frame_origin: &str,
         form_action_origin: &str,
-    ) -> Result<(), MatchError> {
-        self.verify_exact_origin(credential_origin, page_origin)?;
-        self.verify_exact_origin(credential_origin, frame_origin)?;
-        self.verify_exact_origin(credential_origin, form_action_origin)?;
-        Ok(())
+    ) -> Result<OriginMatch, MatchError> {
+        let matched = self.match_credential_uri(credential_origin, page_origin)?;
+        self.verify_exact_origin(page_origin, frame_origin)?;
+        self.verify_exact_origin(page_origin, form_action_origin)?;
+        Ok(matched)
     }
+}
+
+fn is_psl_eligible_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host != "localhost"
+        && !host.ends_with(".localhost")
 }
 
 #[cfg(test)]
@@ -745,5 +871,126 @@ mod tests {
                 .verify_exact_origin("http://example.com", "http://example.com")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn psl_base_domain_matching_allows_same_registrable_domain_and_rejects_public_suffixes() {
+        let strict = OriginMatcher::new(OriginPolicy {
+            allow_loopback_http: false,
+        });
+
+        // Exact match returns Exact and canonical page_origin
+        let exact = strict
+            .match_credential_uri("https://my.samsonite.com/login", "https://my.samsonite.com");
+        assert_eq!(
+            exact,
+            Ok(OriginMatch {
+                page_origin: "https://my.samsonite.com".to_owned(),
+                saved_origin: "https://my.samsonite.com".to_owned(),
+                match_kind: OriginMatchKind::Exact,
+            })
+        );
+
+        // Same registrable domain matches via PSL BaseDomain
+        for (saved, page) in [
+            ("https://samsonite.com", "https://my.samsonite.com"),
+            ("https://www.samsonite.com", "https://my.samsonite.com"),
+            (
+                "https://www.samsonite.com/account",
+                "https://auth.samsonite.com",
+            ),
+            ("https://samsonite.com:443", "https://auth.samsonite.com"),
+        ] {
+            let res = strict.match_credential_uri(saved, page);
+            assert_eq!(
+                res,
+                Ok(OriginMatch {
+                    page_origin: page.to_owned(),
+                    saved_origin: if saved.contains("www.") {
+                        "https://www.samsonite.com".to_owned()
+                    } else {
+                        "https://samsonite.com".to_owned()
+                    },
+                    match_kind: OriginMatchKind::BaseDomain {
+                        registrable_domain: "samsonite.com".to_owned(),
+                    },
+                }),
+                "expected PSL BaseDomain match for {saved} -> {page}"
+            );
+        }
+
+        // Shared hosting public suffixes, lookalike domains, and evil subdomains MUST FAIL
+        for (saved, page) in [
+            ("https://a.github.io", "https://b.github.io"),
+            ("https://a.vercel.app", "https://b.vercel.app"),
+            ("https://a.pages.dev", "https://b.pages.dev"),
+            ("https://samsonite.evil.com", "https://samsonite.com"),
+            ("https://samsonite.com", "https://samsonite.evil.com"),
+            ("https://my-samsonite.com", "https://samsonite.com"),
+            ("https://samsonite.com", "https://my-samsonite.com"),
+            ("https://github.io", "https://a.github.io"),
+            // Non-default port MUST NOT relax via PSL
+            (
+                "https://samsonite.com:8443",
+                "https://my.samsonite.com:8443",
+            ),
+            ("https://samsonite.com", "https://my.samsonite.com:8443"),
+            // IP addresses MUST NOT relax
+            ("https://1.2.3.4", "https://1.2.3.5"),
+        ] {
+            let res = strict.match_credential_uri(saved, page);
+            assert!(
+                matches!(res, Err(MatchError::OriginMismatch { .. })),
+                "expected OriginMismatch for {saved} -> {page}, got {res:?}"
+            );
+        }
+
+        // Loopback HTTP in test mode: exact only, never base-domain relaxed
+        let test_mode = OriginMatcher::new(OriginPolicy {
+            allow_loopback_http: true,
+        });
+        assert!(matches!(
+            test_mode.match_credential_uri("http://127.0.0.1:8080/login", "http://127.0.0.1:8080"),
+            Ok(OriginMatch {
+                match_kind: OriginMatchKind::Exact,
+                ..
+            })
+        ));
+        assert!(matches!(
+            test_mode.match_credential_uri("http://localhost:8080", "http://localhost:8081"),
+            Err(MatchError::OriginMismatch { .. })
+        ));
+
+        // verify_blind_fill_origins allows PSL for credential->page while keeping frame & form_action STRICT exact
+        assert!(matches!(
+            strict.verify_blind_fill_origins(
+                "https://samsonite.com",
+                "https://my.samsonite.com",
+                "https://my.samsonite.com",
+                "https://my.samsonite.com",
+            ),
+            Ok(OriginMatch {
+                match_kind: OriginMatchKind::BaseDomain { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            strict.verify_blind_fill_origins(
+                "https://samsonite.com",
+                "https://my.samsonite.com",
+                "https://samsonite.com",
+                "https://my.samsonite.com",
+            ),
+            Err(MatchError::OriginMismatch { .. })
+        ));
+        assert!(matches!(
+            strict.verify_blind_fill_origins(
+                "https://samsonite.com",
+                "https://my.samsonite.com",
+                "https://my.samsonite.com",
+                "https://evil.samsonite.com",
+            ),
+            Err(MatchError::OriginMismatch { .. })
+        ));
     }
 }

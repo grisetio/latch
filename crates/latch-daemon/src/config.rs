@@ -31,11 +31,195 @@ pub fn default_runtime_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/latch-{}", latch_platform::current_uid()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultBackend {
+    Bitwarden,
+    Local,
+}
+
+impl VaultBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bitwarden => "bitwarden",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    pub backend: VaultBackend,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupKeyMode {
+    #[default]
+    Personal,
+    CryptoShred,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BackupTargetConfig {
+    Ssh {
+        name: String,
+        host: String,
+        remote_dir: String,
+    },
+    Rclone {
+        name: String,
+        remote: String,
+    },
+    Local {
+        name: String,
+        path: PathBuf,
+    },
+}
+
+impl BackupTargetConfig {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Ssh { name, .. } | Self::Rclone { name, .. } | Self::Local { name, .. } => name,
+        }
+    }
+
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Ssh { .. } => "ssh",
+            Self::Rclone { .. } => "rclone",
+            Self::Local { .. } => "local",
+        }
+    }
+
+    pub fn destination_display(&self) -> String {
+        match self {
+            Self::Ssh {
+                host, remote_dir, ..
+            } => format!("{host}:{remote_dir}"),
+            Self::Rclone { remote, .. } => remote.clone(),
+            Self::Local { path, .. } => path.display().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    pub recipient: String,
+    #[serde(default)]
+    pub min_items: Option<usize>,
+    #[serde(default)]
+    pub key_mode: BackupKeyMode,
+    #[serde(default)]
+    pub local_key_path: Option<PathBuf>,
+    #[serde(default)]
+    pub betake_profile_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub targets: Vec<BackupTargetConfig>,
+}
+
+pub fn validate_profile_name(name: &str) -> Result<(), DaemonError> {
+    let bytes = name.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err(DaemonError::Config(
+            "profile name must not be empty".to_owned(),
+        ));
+    };
+    if bytes.len() > 32 {
+        return Err(DaemonError::Config(format!(
+            "profile name `{name}` exceeds maximum length of 32 characters"
+        )));
+    }
+    let first_ok = first.is_ascii_lowercase() || first.is_ascii_digit();
+    let rest_ok = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !first_ok || !rest_ok {
+        return Err(DaemonError::Config(format!(
+            "profile name `{name}` must match ^[a-z0-9][a-z0-9_-]{{0,31}}$"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that an age recipient is strictly post-quantum (`age1pq1...` or `age1tagpq1...`).
+pub fn validate_pq_age_recipient(recipient: &str) -> Result<(), DaemonError> {
+    let trimmed = recipient.trim();
+    if trimmed != recipient || trimmed.is_empty() {
+        return Err(DaemonError::Config(
+            "backup.recipient must not be empty or contain surrounding whitespace".to_owned(),
+        ));
+    }
+    if !(recipient.starts_with("age1pq1") || recipient.starts_with("age1tagpq1")) {
+        return Err(DaemonError::Config(format!(
+            "backup.recipient `{recipient}` must be a post-quantum age recipient (`age1pq1...` or `age1tagpq1...`); classical recipients are rejected"
+        )));
+    }
+    if recipient.len() < 20
+        || !recipient
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(DaemonError::Config(format!(
+            "backup.recipient `{recipient}` contains invalid bech32 characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates any well-formed age public recipient (`age1...`) without control chars or leading dashes.
+pub fn validate_age_recipient(recipient: &str) -> Result<(), DaemonError> {
+    if recipient.is_empty()
+        || !recipient.starts_with("age1")
+        || recipient.len() < 20
+        || !recipient
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(DaemonError::Config(format!(
+            "invalid age recipient `{recipient}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> Result<(), DaemonError> {
+    if value.is_empty() {
+        return Err(DaemonError::Config(format!("{label} must not be empty")));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(DaemonError::Config(format!(
+            "{label} must not contain control characters or newlines"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_target_name(name: &str) -> Result<(), DaemonError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err(DaemonError::Config(format!(
+            "backup target name `{name}` must be non-empty and match [a-z0-9_-]+"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub daemon: DaemonSection,
     #[serde(default)]
+    pub vault: Option<VaultConfig>,
+    #[serde(default)]
     pub bitwarden: Option<BitwardenConfig>,
+    #[serde(default)]
+    pub backup: Option<BackupConfig>,
     #[serde(default)]
     pub capabilities: Vec<CapabilityConfig>,
 }
@@ -108,6 +292,19 @@ pub struct DaemonSection {
     /// Optional `age`-sealed vault master key path.
     #[serde(default)]
     pub sealed_master_key_path: Option<PathBuf>,
+    /// Optional explicit path to the `age` binary (defaults to `"age"` on `PATH`).
+    #[serde(default)]
+    pub age_bin: Option<PathBuf>,
+    /// Named profile label (defaults to `"personal"`).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Enables dynamic browser-fill for any vault item marked `browser_fillable` without
+    /// requiring a static `[[capabilities]]` entry (defaults to `false`).
+    #[serde(default)]
+    pub allow_vault_browser_fill: bool,
+    /// Optional background Bitwarden auto-sync interval in seconds (must be `>= 30`).
+    #[serde(default)]
+    pub auto_sync_interval_secs: Option<u64>,
 }
 
 fn default_user() -> String {
@@ -371,7 +568,86 @@ impl DaemonConfig {
         Ok(cfg)
     }
 
+    pub fn effective_profile(&self) -> &str {
+        self.daemon.profile.as_deref().unwrap_or("personal")
+    }
+
+    pub fn effective_vault_backend(&self) -> VaultBackend {
+        if let Some(vault) = &self.vault {
+            return vault.backend;
+        }
+        if self.bitwarden.is_some() {
+            VaultBackend::Bitwarden
+        } else {
+            VaultBackend::Local
+        }
+    }
+
     pub fn validate(&self) -> Result<(), DaemonError> {
+        if let Some(profile) = &self.daemon.profile {
+            validate_profile_name(profile)?;
+        }
+        if let Some(interval) = self.daemon.auto_sync_interval_secs
+            && interval < 30
+        {
+            return Err(DaemonError::Config(format!(
+                "daemon.auto_sync_interval_secs must be >= 30, got {interval}"
+            )));
+        }
+        if let Some(backup) = &self.backup {
+            validate_pq_age_recipient(&backup.recipient)?;
+            if let Some(p) = &backup.local_key_path {
+                validate_no_control_chars("backup.local_key_path", &p.to_string_lossy())?;
+            }
+            if let Some(p) = &backup.betake_profile_dir {
+                validate_no_control_chars("backup.betake_profile_dir", &p.to_string_lossy())?;
+            }
+            let mut seen_names = HashSet::new();
+            for target in &backup.targets {
+                validate_target_name(target.name())?;
+                if !seen_names.insert(target.name().to_owned()) {
+                    return Err(DaemonError::Config(format!(
+                        "duplicate backup target name `{}`",
+                        target.name()
+                    )));
+                }
+                match target {
+                    BackupTargetConfig::Ssh {
+                        name,
+                        host,
+                        remote_dir,
+                    } => {
+                        validate_no_control_chars(&format!("backup.targets.{name}.host"), host)?;
+                        if host.starts_with('-') {
+                            return Err(DaemonError::Config(format!(
+                                "backup target `{name}` host must not start with `-`"
+                            )));
+                        }
+                        validate_no_control_chars(
+                            &format!("backup.targets.{name}.remote_dir"),
+                            remote_dir,
+                        )?;
+                    }
+                    BackupTargetConfig::Rclone { name, remote } => {
+                        validate_no_control_chars(
+                            &format!("backup.targets.{name}.remote"),
+                            remote,
+                        )?;
+                        if remote.starts_with('-') {
+                            return Err(DaemonError::Config(format!(
+                                "backup target `{name}` remote must not start with `-`"
+                            )));
+                        }
+                    }
+                    BackupTargetConfig::Local { name, path } => {
+                        validate_no_control_chars(
+                            &format!("backup.targets.{name}.path"),
+                            &path.to_string_lossy(),
+                        )?;
+                    }
+                }
+            }
+        }
         self.capabilities
             .iter()
             .try_for_each(CapabilityConfig::validate)
@@ -486,6 +762,71 @@ host = "sparks.example"
                 "{bad}: {err}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_profile_names_auto_sync_and_pq_backup_config() -> TestResult {
+        assert!(validate_profile_name("personal").is_ok());
+        assert!(validate_profile_name("client-acme_01").is_ok());
+        for bad in [
+            "",
+            "Personal",
+            "-leading",
+            "_leading",
+            "has.dot",
+            "a/b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(
+                validate_profile_name(bad).is_err(),
+                "expected invalid profile `{bad}`"
+            );
+        }
+
+        // Classical age1... MUST be rejected; PQ age1pq1... and age1tagpq1... accepted
+        assert!(validate_pq_age_recipient("age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqq").is_ok());
+        assert!(validate_pq_age_recipient("age1tagpq1qqqqqqqqqqqqqqqqqqqqqq").is_ok());
+        assert!(
+            validate_pq_age_recipient(
+                "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+            )
+            .is_err()
+        );
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("v2.toml");
+
+        // Reject auto_sync_interval_secs < 30
+        let bad_sync = DAEMON_TOML.replace(
+            "keys_dir = \"/tmp/latch-test/keys\"",
+            "keys_dir = \"/tmp/latch-test/keys\"\nauto_sync_interval_secs = 15",
+        );
+        std::fs::write(&path, bad_sync)?;
+        assert!(DaemonConfig::load_from_path(&path).is_err());
+
+        // Valid v2 config with profile, vault=local, auto_sync=60, PQ backup + 3 target types
+        let good_v2 = format!(
+            "{}\n[vault]\nbackend = \"local\"\n\n[backup]\nrecipient = \"age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqq\"\nkey_mode = \"crypto_shred\"\n\n[[backup.targets]]\ntype = \"local\"\nname = \"disk1\"\npath = \"/tmp/b1\"\n\n[[backup.targets]]\ntype = \"ssh\"\nname = \"nas\"\nhost = \"backup@nas.lan\"\nremote_dir = \"/srv/backups\"\n\n[[backup.targets]]\ntype = \"rclone\"\nname = \"gdrive\"\nremote = \"gdrive:latch-backups\"\n",
+            DAEMON_TOML.replace(
+                "keys_dir = \"/tmp/latch-test/keys\"",
+                "keys_dir = \"/tmp/latch-test/keys\"\nprofile = \"acme\"\nallow_vault_browser_fill = true\nauto_sync_interval_secs = 60",
+            )
+        );
+        std::fs::write(&path, good_v2)?;
+        let cfg = DaemonConfig::load_from_path(&path)?;
+        assert_eq!(cfg.effective_profile(), "acme");
+        assert_eq!(cfg.effective_vault_backend(), VaultBackend::Local);
+        assert!(cfg.daemon.allow_vault_browser_fill);
+        assert_eq!(cfg.daemon.auto_sync_interval_secs, Some(60));
+        assert_eq!(cfg.backup.as_ref().map(|b| b.targets.len()), Some(3));
+
+        // Classical age1 recipient in [backup] MUST be rejected
+        let bad_recipient = format!(
+            "{DAEMON_TOML}\n[backup]\nrecipient = \"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\"\n"
+        );
+        std::fs::write(&path, bad_recipient)?;
+        assert!(DaemonConfig::load_from_path(&path).is_err());
         Ok(())
     }
 }

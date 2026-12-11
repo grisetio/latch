@@ -12,21 +12,28 @@ name = "latch"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
+hex.workspace = true
+latch-crypto.workspace = true
+latch-daemon.workspace = true
 latch-platform.workspace = true
 latch-policy.workspace = true
 latch-protocol.workspace = true
 latch-proxy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 latch-bitwarden.workspace = true
-latch-crypto.workspace = true
-latch-daemon.workspace = true
-tempfile.workspace = true
+p256.workspace = true
+rand.workspace = true
 tokio.workspace = true
 
 [lints]

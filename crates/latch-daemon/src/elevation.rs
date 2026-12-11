@@ -112,6 +112,12 @@ pub fn build_capability_approval_payload(
     }
 
     let window = approval_window_secs.clamp(10, 300);
+    let profile = cfg.effective_profile();
+    let host_name = if profile == "personal" {
+        cfg.daemon.hostname.clone()
+    } else {
+        format!("{} [{profile}]", cfg.daemon.hostname)
+    };
     let payload = CapabilityApprovalPayload {
         v: 1,
         kind: "capability".to_owned(),
@@ -119,7 +125,7 @@ pub fn build_capability_approval_payload(
         issued_at: now,
         expires_at: now.saturating_add(window),
         host: HostInfo {
-            name: cfg.daemon.hostname.clone(),
+            name: host_name,
             machine_id: cfg.daemon.machine_id.clone(),
         },
         broker_key_id: broker_key_id.to_owned(),

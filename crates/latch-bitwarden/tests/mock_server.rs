@@ -445,15 +445,39 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let options = SyncOptions {
         allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
+        collection_name: None,
     };
-    let report = client
-        .sync_into_store(&derived_mk, &store, &options)
+    let sync_res = client
+        .sync_into_store_returning_user_key(&derived_mk, &store, &options)
         .await?;
+    let report = sync_res.report;
+    let derived_user_key = sync_res.user_key;
     assert_eq!(report.folders_decrypted, 1);
     assert_eq!(report.collections_decrypted, 2);
     assert_eq!(report.org_keys_unwrapped, 2);
     assert_eq!(report.items_synced, 2);
     assert_eq!(report.items_skipped_out_of_scope, 1);
+
+    // 3b. Sync into a fresh store using ONLY client_credentials + derived UserKey (no master password!)
+    let user_key_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+    let uk_client_cfg = ClientConfig::new(format!("http://{addr}"), "device-test-002");
+    let uk_client = BitwardenClient::new(uk_client_cfg)?;
+    let uk_report = uk_client
+        .sync_with_user_key(
+            "user.client-123",
+            "api-secret-xyz",
+            &derived_user_key,
+            &user_key_store,
+            &SyncOptions {
+                allowed_collection_ids: HashSet::new(),
+                collection_name: Some("Agent Secrets".to_owned()),
+            },
+        )
+        .await?;
+    assert_eq!(uk_report.items_synced, 2);
+    assert!(load_cached_item(&user_key_store, "cipher-v1-in-scope")?.is_some());
+    assert!(load_cached_item(&user_key_store, "cipher-v2-in-scope")?.is_some());
+    assert!(load_cached_item(&user_key_store, "cipher-personal-secret")?.is_none());
 
     // 4. Test cipher creation + revisionDate conflict detection
     let new_item = VaultItem {
@@ -581,7 +605,8 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
 
     let cached_v2 = load_cached_item(&store, "cipher-v2-in-scope")?.ok_or("missing v2 item")?;
     assert_eq!(cached_v2.name, "Prod API Token (v2)");
-    assert!(!cached_v2.browser_fillable);
+    // Login items (cipher_type == 1) are browser_fillable by default unless explicitly opted out.
+    assert!(cached_v2.browser_fillable);
     assert_eq!(
         cached_v2.login.as_ref().and_then(|l| l.password.as_deref()),
         Some("v2-cose-secret-value")
@@ -590,4 +615,41 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     // Out-of-scope personal item MUST NOT exist in the agent cache!
     assert!(load_cached_item(&store, "cipher-personal-secret")?.is_none());
     Ok(())
+}
+
+#[test]
+fn browser_fillable_defaults_for_login_and_non_login_items() {
+    use latch_bitwarden::is_browser_fillable;
+
+    // Login (type 1) is fillable by default
+    assert!(is_browser_fillable(1, &[]));
+    // Explicit opt-out (case-insensitive, trimmed) disables Login fillability
+    assert!(!is_browser_fillable(
+        1,
+        &[DecryptedField {
+            name: " latch.browser_fillable ".to_owned(),
+            value: " FALSE ".to_owned(),
+            field_type: 0,
+        }]
+    ));
+    // Explicit true keeps Login fillable
+    assert!(is_browser_fillable(
+        1,
+        &[DecryptedField {
+            name: "latch.browser_fillable".to_owned(),
+            value: "true".to_owned(),
+            field_type: 0,
+        }]
+    ));
+    // Secure Note (type 2) is NOT fillable by default
+    assert!(!is_browser_fillable(2, &[]));
+    // Explicit true enables Secure Note fillability
+    assert!(is_browser_fillable(
+        2,
+        &[DecryptedField {
+            name: "LATCH.BROWSER_FILLABLE".to_owned(),
+            value: " true ".to_owned(),
+            field_type: 0,
+        }]
+    ));
 }

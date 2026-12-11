@@ -1,19 +1,27 @@
 //! `latch` CLI — synchronous agent and admin interface to `latchd`.
 
+mod backup;
 mod client;
 mod mcp;
+mod profile;
 mod run;
+mod sops;
 
-use clap::{Parser, Subcommand};
-use client::{default_runtime_dir, send_admin_request, send_agent_request};
+use clap::{Parser, Subcommand, ValueEnum};
+use client::{send_admin_request, send_agent_request};
+use latch_daemon::{BackupKeyMode, VaultBackend};
 use latch_policy::AuditLedger;
 use latch_protocol::{
-    AdminRequest, AgentRequest, AgentResponse, AgentResponsePayload, BackupMaterial,
-    BitwardenSyncCredentials, CapId, CapVerb, DecisionCode, UnlockMaterial, format_latch_error,
+    AdminRequest, AdminResponsePayload, AgentRequest, AgentResponse, AgentResponsePayload,
+    BackupMaterial, BitwardenSyncCredentials, CapId, CapVerb, DecisionCode, UnlockMaterial,
+    VaultItemKind, format_latch_error,
 };
+use profile::{DEFAULT_PROFILE, ProfileCreateArgs, resolve_profile_paths};
+use std::collections::BTreeMap;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use zeroize::Zeroize as _;
 
 const EXIT_OK: u8 = 0;
 const EXIT_ERROR: u8 = 1;
@@ -23,6 +31,9 @@ const EXIT_DENIED: u8 = 4;
 #[derive(Parser, Debug)]
 #[command(name = "latch", version, about = "Agentic secret broker CLI")]
 struct Cli {
+    /// Named profile (defaults to `personal`).
+    #[arg(long, env = "LATCH_PROFILE", global = true)]
+    profile: Option<String>,
     /// Path to `agent.sock`.
     #[arg(long, env = "LATCH_AGENT_SOCKET", global = true)]
     agent_socket: Option<PathBuf>,
@@ -96,6 +107,193 @@ enum Commands {
     },
     /// Serve the value-free MCP JSON-RPC server over stdio.
     Mcp,
+    /// Run, list, restore, prune, or purge encrypted multi-target vault backups.
+    Backup {
+        #[command(subcommand)]
+        action: BackupCommands,
+    },
+    /// Create, list, inspect handover, or destroy isolated Latch profiles.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommands,
+    },
+    /// Manage local-backend vault secrets (`set`, `list`, `delete`, `import-sops`).
+    Secret {
+        #[command(subcommand)]
+        action: SecretCommands,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Local,
+    Bitwarden,
+}
+
+impl BackendArg {
+    const fn to_vault_backend(self) -> VaultBackend {
+        match self {
+            Self::Local => VaultBackend::Local,
+            Self::Bitwarden => VaultBackend::Bitwarden,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackupModeArg {
+    CryptoShred,
+    Personal,
+}
+
+impl BackupModeArg {
+    const fn to_backup_key_mode(self) -> BackupKeyMode {
+        match self {
+            Self::CryptoShred => BackupKeyMode::CryptoShred,
+            Self::Personal => BackupKeyMode::Personal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SecretKindArg {
+    Login,
+    SecureNote,
+    Secret,
+}
+
+impl SecretKindArg {
+    const fn to_item_kind(self) -> VaultItemKind {
+        match self {
+            Self::Login => VaultItemKind::Login,
+            Self::SecureNote => VaultItemKind::SecureNote,
+            Self::Secret => VaultItemKind::Secret,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum BackupCommands {
+    /// Export, restore-verify, PQ-wrap, and upload encrypted vault backups to all configured targets.
+    Run {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// List backup stamps across configured targets.
+    List {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Download, unwrap, and import a backup snapshot into the active daemon vault.
+    Restore {
+        /// Stamp (`YYYYMMDDTHHMMSSZ`) or `latest`.
+        stamp: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(long)]
+        sealed_key: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Prune old backup stamps keeping the newest N (requires hardware-signed T3 approval unless `--dry-run`).
+    Prune {
+        #[arg(long)]
+        keep: usize,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Purge all backup files for this profile (requires hardware-signed T3 approval unless `--dry-run`).
+    Purge {
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProfileCommands {
+    /// Create a new isolated Latch profile with non-colliding ports and optional PQ backup config.
+    Create {
+        name: String,
+        #[arg(long, value_enum, default_value_t = BackendArg::Local)]
+        backend: BackendArg,
+        #[arg(long, value_enum)]
+        backup_mode: Option<BackupModeArg>,
+        #[arg(long)]
+        backup_recipient: Option<String>,
+        #[arg(long = "ssh-target")]
+        ssh_targets: Vec<String>,
+        #[arg(long = "rclone-target")]
+        rclone_targets: Vec<String>,
+        #[arg(long = "local-target")]
+        local_targets: Vec<String>,
+        #[arg(long)]
+        betake_profile: Option<PathBuf>,
+        #[arg(long)]
+        t3_elevation_socket: Option<PathBuf>,
+        #[arg(long)]
+        keys_dir: Option<PathBuf>,
+    },
+    /// List `personal` and all named profiles with live running/locked status.
+    List,
+    /// Print value-free handover manifest and backup inventory, optionally exporting an age-encrypted bundle.
+    Handover {
+        name: String,
+        #[arg(long, num_args = 2, value_names = ["AGE_PUBKEY", "OUT_AGE"])]
+        export_to: Option<Vec<String>>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Destroy a profile locally and across all remote backup targets (requires hardware-signed T3 approval unless `--dry-run`).
+    Destroy {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretCommands {
+    /// Store or update a secret in a `local` backend vault.
+    Set {
+        name: String,
+        #[arg(long, value_enum)]
+        kind: Option<SecretKindArg>,
+        #[arg(long = "uri")]
+        uris: Vec<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        value_stdin: bool,
+        #[arg(long)]
+        totp_stdin: bool,
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        #[arg(long)]
+        browser_fillable: Option<bool>,
+    },
+    /// List value-free summaries of stored secrets.
+    List,
+    /// Delete a secret from a `local` backend vault by ID or name.
+    Delete { id_or_name: String },
+    /// Decrypt a SOPS file in memory (`sops-pq -d`, fallback `sops -d`) and store each top-level key via `SecretSet`.
+    ImportSops { file: PathBuf },
 }
 
 #[derive(Subcommand, Debug)]
@@ -126,6 +324,12 @@ enum VaultCommands {
         api_secret_stdin: bool,
         #[arg(long)]
         prompt: bool,
+        /// Do not cache API key + derived UserKey in encrypted vault metadata.
+        #[arg(long)]
+        no_save_credentials: bool,
+        /// Forget any previously cached Bitwarden auto-sync credentials and exit.
+        #[arg(long)]
+        forget_credentials: bool,
     },
     /// Export an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
     Backup {
@@ -154,13 +358,24 @@ enum LeaseCommands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let rt_dir = default_runtime_dir();
+    let profile_name = cli
+        .profile
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
+    let profile_paths = match resolve_profile_paths(&profile_name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("latch: {e}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    let explicit_admin_sock = cli.admin_socket.clone();
     let agent_sock = cli
         .agent_socket
-        .unwrap_or_else(|| rt_dir.join("agent.sock"));
+        .unwrap_or_else(|| profile_paths.agent_socket.clone());
     let admin_sock = cli
         .admin_socket
-        .unwrap_or_else(|| rt_dir.join("admin.sock"));
+        .unwrap_or_else(|| profile_paths.admin_socket.clone());
     // S11: Prefer `T3CODE_THREAD_ID`, fall back to `T3_THREAD_ID`, then `"cli-session"`.
     let session_id = cli
         .session_id
@@ -173,14 +388,24 @@ fn main() -> ExitCode {
         .or_else(|| std::env::var("T3_THREAD_ID").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "cli-session".to_owned());
 
-    let code = dispatch(cli.command, &agent_sock, &admin_sock, &session_id, cli.json);
+    let code = dispatch(
+        cli.command,
+        &profile_name,
+        &agent_sock,
+        &admin_sock,
+        explicit_admin_sock.as_deref(),
+        &session_id,
+        cli.json,
+    );
     ExitCode::from(code)
 }
 
 fn dispatch(
     cmd: Commands,
+    profile_name: &str,
     agent_sock: &Path,
     admin_sock: &Path,
+    explicit_admin_sock: Option<&Path>,
     session_id: &str,
     json_mode: bool,
 ) -> u8 {
@@ -508,69 +733,83 @@ fn dispatch(
                     api_client_id,
                     api_secret_stdin,
                     prompt,
+                    no_save_credentials,
+                    forget_credentials,
                 } => {
-                    let credentials = if passphrase_stdin
-                        || api_client_id.is_some()
-                        || api_secret_stdin
-                        || prompt
-                    {
-                        let mut stdin_lines = if passphrase_stdin || api_secret_stdin {
-                            Some(std::io::stdin().lock().lines())
-                        } else {
-                            None
-                        };
-                        let master_password = if passphrase_stdin {
-                            match stdin_lines.as_mut().and_then(Iterator::next) {
-                                Some(Ok(line)) => Some(trim_line_endings(line)),
-                                Some(Err(e)) => {
-                                    eprintln!("latch: failed reading master password: {e}");
-                                    return EXIT_ERROR;
-                                }
-                                None => None,
-                            }
-                        } else if prompt {
-                            match latch_platform::read_secret_line("Bitwarden master password: ") {
-                                Ok(p) if !p.is_empty() => Some(p),
-                                Ok(_) => None,
-                                Err(e) => {
-                                    eprintln!("latch: failed reading master password: {e}");
-                                    return EXIT_ERROR;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let api_client_secret = if api_secret_stdin {
-                            match stdin_lines.as_mut().and_then(Iterator::next) {
-                                Some(Ok(line)) => Some(trim_line_endings(line)),
-                                Some(Err(e)) => {
-                                    eprintln!("latch: failed reading API client secret: {e}");
-                                    return EXIT_ERROR;
-                                }
-                                None => None,
-                            }
-                        } else if prompt && api_client_id.is_some() {
-                            match latch_platform::read_secret_line("Bitwarden API client secret: ")
-                            {
-                                Ok(s) if !s.is_empty() => Some(s),
-                                Ok(_) => None,
-                                Err(e) => {
-                                    eprintln!("latch: failed reading API client secret: {e}");
-                                    return EXIT_ERROR;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        Some(BitwardenSyncCredentials {
-                            master_password,
-                            api_client_id,
-                            api_client_secret,
-                        })
+                    if forget_credentials {
+                        AdminRequest::ForgetSyncCredentials
                     } else {
-                        None
-                    };
-                    AdminRequest::Sync { credentials }
+                        let save_credentials =
+                            (api_client_id.is_some() || api_secret_stdin) && !no_save_credentials;
+                        let credentials = if passphrase_stdin
+                            || api_client_id.is_some()
+                            || api_secret_stdin
+                            || prompt
+                        {
+                            let mut stdin_lines = if passphrase_stdin || api_secret_stdin {
+                                Some(std::io::stdin().lock().lines())
+                            } else {
+                                None
+                            };
+                            let master_password = if passphrase_stdin {
+                                match stdin_lines.as_mut().and_then(Iterator::next) {
+                                    Some(Ok(line)) => Some(trim_line_endings(line)),
+                                    Some(Err(e)) => {
+                                        eprintln!("latch: failed reading master password: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                    None => None,
+                                }
+                            } else if prompt {
+                                match latch_platform::read_secret_line(
+                                    "Bitwarden master password: ",
+                                ) {
+                                    Ok(p) if !p.is_empty() => Some(p),
+                                    Ok(_) => None,
+                                    Err(e) => {
+                                        eprintln!("latch: failed reading master password: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let api_client_secret = if api_secret_stdin {
+                                match stdin_lines.as_mut().and_then(Iterator::next) {
+                                    Some(Ok(line)) => Some(trim_line_endings(line)),
+                                    Some(Err(e)) => {
+                                        eprintln!("latch: failed reading API client secret: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                    None => None,
+                                }
+                            } else if prompt && api_client_id.is_some() {
+                                match latch_platform::read_secret_line(
+                                    "Bitwarden API client secret: ",
+                                ) {
+                                    Ok(s) if !s.is_empty() => Some(s),
+                                    Ok(_) => None,
+                                    Err(e) => {
+                                        eprintln!("latch: failed reading API client secret: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            Some(BitwardenSyncCredentials {
+                                master_password,
+                                api_client_id,
+                                api_client_secret,
+                            })
+                        } else {
+                            None
+                        };
+                        AdminRequest::Sync {
+                            credentials,
+                            save_credentials,
+                        }
+                    }
                 }
                 VaultCommands::Backup {
                     output_path,
@@ -654,6 +893,357 @@ fn dispatch(
             Err(e) => {
                 eprintln!("latch: mcp server error: {e}");
                 EXIT_ERROR
+            }
+        },
+        Commands::Backup { action } => {
+            let res = match action {
+                BackupCommands::Run { config, target } => backup::backup_run(
+                    config.as_deref(),
+                    explicit_admin_sock,
+                    profile_name,
+                    target.as_deref(),
+                    json_mode,
+                ),
+                BackupCommands::List { config, target } => backup::backup_list(
+                    config.as_deref(),
+                    profile_name,
+                    target.as_deref(),
+                    json_mode,
+                ),
+                BackupCommands::Restore {
+                    stamp,
+                    from,
+                    identity,
+                    sealed_key,
+                    config,
+                } => backup::backup_restore(
+                    config.as_deref(),
+                    explicit_admin_sock,
+                    profile_name,
+                    &stamp,
+                    &from,
+                    &identity,
+                    sealed_key.as_deref(),
+                    json_mode,
+                ),
+                BackupCommands::Prune {
+                    keep,
+                    target,
+                    dry_run,
+                    config,
+                } => backup::backup_prune(
+                    config.as_deref(),
+                    explicit_admin_sock,
+                    profile_name,
+                    keep,
+                    target.as_deref(),
+                    dry_run,
+                    json_mode,
+                ),
+                BackupCommands::Purge {
+                    target,
+                    dry_run,
+                    config,
+                } => backup::backup_purge(
+                    config.as_deref(),
+                    explicit_admin_sock,
+                    profile_name,
+                    target.as_deref(),
+                    dry_run,
+                    json_mode,
+                ),
+            };
+            match res {
+                Ok(()) => EXIT_OK,
+                Err(msg) => {
+                    eprintln!("latch: backup error: {msg}");
+                    EXIT_DENIED
+                }
+            }
+        }
+        Commands::Profile { action } => {
+            let res = match action {
+                ProfileCommands::Create {
+                    name,
+                    backend,
+                    backup_mode,
+                    backup_recipient,
+                    ssh_targets,
+                    rclone_targets,
+                    local_targets,
+                    betake_profile,
+                    t3_elevation_socket,
+                    keys_dir,
+                } => profile::profile_create(
+                    ProfileCreateArgs {
+                        name,
+                        backend: backend.to_vault_backend(),
+                        backup_mode: backup_mode.map(BackupModeArg::to_backup_key_mode),
+                        backup_recipient,
+                        ssh_targets,
+                        rclone_targets,
+                        local_targets,
+                        betake_profile,
+                        t3_elevation_socket,
+                        keys_dir,
+                    },
+                    json_mode,
+                ),
+                ProfileCommands::List => profile::profile_list(json_mode),
+                ProfileCommands::Handover {
+                    name,
+                    export_to,
+                    config,
+                } => {
+                    let export_pair = match &export_to {
+                        Some(vals) => match (vals.first(), vals.get(1)) {
+                            (Some(r), Some(p)) => Some((r.as_str(), Path::new(p))),
+                            _ => {
+                                eprintln!("latch: --export-to requires <age-pubkey> and <out.age>");
+                                return EXIT_ERROR;
+                            }
+                        },
+                        None => None,
+                    };
+                    profile::profile_handover(
+                        &name,
+                        explicit_admin_sock,
+                        config.as_deref(),
+                        export_pair,
+                        json_mode,
+                    )
+                }
+                ProfileCommands::Destroy {
+                    name,
+                    dry_run,
+                    config,
+                } => profile::profile_destroy(
+                    &name,
+                    explicit_admin_sock,
+                    config.as_deref(),
+                    dry_run,
+                    json_mode,
+                ),
+            };
+            match res {
+                Ok(()) => EXIT_OK,
+                Err(msg) => {
+                    eprintln!("latch: profile error: {msg}");
+                    EXIT_DENIED
+                }
+            }
+        }
+        Commands::Secret { action } => match action {
+            SecretCommands::Set {
+                name,
+                kind,
+                uris,
+                username,
+                password_stdin,
+                value_stdin,
+                totp_stdin,
+                fields,
+                browser_fillable,
+            } => {
+                let mut stdin_lines = if password_stdin || value_stdin || totp_stdin {
+                    Some(std::io::stdin().lock().lines())
+                } else {
+                    None
+                };
+                let password = if password_stdin {
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => Some(trim_line_endings(l)),
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading password: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let mut secret_value = if value_stdin {
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => Some(trim_line_endings(l)),
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading secret value: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let totp = if totp_stdin {
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => Some(trim_line_endings(l)),
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading totp: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                let mut parsed_fields = BTreeMap::new();
+                for pair in fields {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        eprintln!("latch: invalid `--field`: expected `key=value`");
+                        return EXIT_ERROR;
+                    };
+                    parsed_fields.insert(k.to_owned(), v.to_owned());
+                }
+
+                let resolved_kind = match kind {
+                    Some(k) => k.to_item_kind(),
+                    None => {
+                        if username.is_some()
+                            || password.is_some()
+                            || totp.is_some()
+                            || !uris.is_empty()
+                        {
+                            VaultItemKind::Login
+                        } else {
+                            VaultItemKind::Secret
+                        }
+                    }
+                };
+
+                if password.is_none()
+                    && secret_value.is_none()
+                    && totp.is_none()
+                    && parsed_fields.is_empty()
+                {
+                    match latch_platform::read_secret_line("Secret value: ") {
+                        Ok(v) if !v.is_empty() => secret_value = Some(v),
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("latch: failed reading secret value: {e}");
+                            return EXIT_ERROR;
+                        }
+                    }
+                }
+
+                let resp = match send_admin_request(
+                    admin_sock,
+                    AdminRequest::SecretSet {
+                        name,
+                        kind: resolved_kind,
+                        uris,
+                        username,
+                        password,
+                        totp,
+                        secret_value,
+                        fields: parsed_fields,
+                        browser_fillable,
+                    },
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return fail_broker_down(&e.to_string()),
+                };
+                if json_mode {
+                    print_json(&resp);
+                } else if let Some(AdminResponsePayload::SecretSaved { item }) = &resp.payload {
+                    println!(
+                        "saved secret `{}` (id={}, kind={}, browser_fillable={})",
+                        item.name,
+                        item.id,
+                        item.kind.as_str(),
+                        item.browser_fillable
+                    );
+                } else {
+                    println!("{}", resp.message.as_deref().unwrap_or("ok"));
+                }
+                admin_decision_exit_code(resp.code, resp.message.as_deref())
+            }
+            SecretCommands::List => {
+                let resp = match send_admin_request(admin_sock, AdminRequest::SecretList) {
+                    Ok(r) => r,
+                    Err(e) => return fail_broker_down(&e.to_string()),
+                };
+                if json_mode {
+                    print_json(&resp);
+                } else if let Some(AdminResponsePayload::SecretList { items }) = &resp.payload {
+                    for item in items {
+                        println!(
+                            "{}\t{}\t{}\tfillable={}\turis={}\tfields={}",
+                            item.id,
+                            item.name,
+                            item.kind.as_str(),
+                            item.browser_fillable,
+                            item.uris.join(","),
+                            item.field_names.join(",")
+                        );
+                    }
+                }
+                admin_decision_exit_code(resp.code, resp.message.as_deref())
+            }
+            SecretCommands::Delete { id_or_name } => {
+                let resp =
+                    match send_admin_request(admin_sock, AdminRequest::SecretDelete { id_or_name })
+                    {
+                        Ok(r) => r,
+                        Err(e) => return fail_broker_down(&e.to_string()),
+                    };
+                if json_mode {
+                    print_json(&resp);
+                } else if let Some(AdminResponsePayload::SecretDeleted { item_id }) = &resp.payload
+                {
+                    println!("deleted secret `{item_id}`");
+                }
+                admin_decision_exit_code(resp.code, resp.message.as_deref())
+            }
+            SecretCommands::ImportSops { file } => {
+                let mut pairs = match sops::decrypt_and_parse_sops_file(&file) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("latch: sops import failed: {e}");
+                        return EXIT_ERROR;
+                    }
+                };
+                let mut imported_names = Vec::with_capacity(pairs.len());
+                for (key, mut value) in pairs.drain(..) {
+                    let resp = match send_admin_request(
+                        admin_sock,
+                        AdminRequest::SecretSet {
+                            name: key.clone(),
+                            kind: VaultItemKind::Secret,
+                            uris: Vec::new(),
+                            username: None,
+                            password: None,
+                            totp: None,
+                            secret_value: Some(value.clone()),
+                            fields: BTreeMap::new(),
+                            browser_fillable: Some(false),
+                        },
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            value.zeroize();
+                            return fail_broker_down(&e.to_string());
+                        }
+                    };
+                    value.zeroize();
+                    if resp.code != DecisionCode::Ok {
+                        return admin_decision_exit_code(resp.code, resp.message.as_deref());
+                    }
+                    imported_names.push(key);
+                }
+                if json_mode {
+                    print_json(&serde_json::json!({
+                        "imported_count": imported_names.len(),
+                        "keys": imported_names,
+                    }));
+                } else {
+                    println!(
+                        "imported {} secrets from SOPS: {}",
+                        imported_names.len(),
+                        imported_names.join(", ")
+                    );
+                }
+                EXIT_OK
             }
         },
     }

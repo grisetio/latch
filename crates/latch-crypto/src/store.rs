@@ -337,6 +337,18 @@ impl VaultStore {
             .map_err(|e| CryptoError::Store(e.to_string()))
     }
 
+    pub fn delete_sync_meta(&self, key: &str) -> Result<bool, CryptoError> {
+        let count = self
+            .conn
+            .execute("DELETE FROM vault_meta WHERE key = ?1", params![key])
+            .map_err(|e| CryptoError::Store(e.to_string()))?;
+        Ok(count > 0)
+    }
+
+    pub fn delete_sealed_meta(&self, key: &str) -> Result<bool, CryptoError> {
+        self.delete_sync_meta(key)
+    }
+
     /// Encrypts `plaintext_payload` with XAES-256-GCM (fresh 192-bit nonce, metadata-bound AAD)
     /// and upserts it into SQLite.
     pub fn upsert_item(

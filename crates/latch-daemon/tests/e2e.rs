@@ -1327,7 +1327,12 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
             ssh_socket_mode: Some(0o600),
             age_se_identity_path: None,
             sealed_master_key_path: None,
+            age_bin: None,
+            profile: None,
+            allow_vault_browser_fill: false,
+            auto_sync_interval_secs: None,
         },
+        vault: None,
         bitwarden: Some(BitwardenConfig {
             base_url: bw.base_url.clone(),
             device_identifier: "latch-e2e-dev".to_owned(),
@@ -1336,6 +1341,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
             api_client_id: None,
             test_kdf_policy: true,
         }),
+        backup: None,
         capabilities: vec![
             cap_api,
             cap_mitm,
@@ -1369,6 +1375,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
                 api_client_id: None,
                 api_client_secret: None,
             }),
+            save_credentials: false,
         },
     )
     .await?;
@@ -2356,8 +2363,14 @@ master_password = "leaked-in-nix-store"
             ssh_socket_mode: Some(0o600),
             age_se_identity_path: None,
             sealed_master_key_path: None,
+            age_bin: None,
+            profile: None,
+            allow_vault_browser_fill: false,
+            auto_sync_interval_secs: None,
         },
+        vault: None,
         bitwarden: None,
+        backup: None,
         capabilities: vec![
             cap_t2_methods,
             cap_aws_pinned,
@@ -3417,8 +3430,14 @@ async fn reverse_proxy_slot_header_leases_and_private_ip_routes() -> TestResult 
             ssh_socket_mode: Some(0o600),
             age_se_identity_path: None,
             sealed_master_key_path: None,
+            age_bin: None,
+            profile: None,
+            allow_vault_browser_fill: false,
+            auto_sync_interval_secs: None,
         },
+        vault: None,
         bitwarden: None,
+        backup: None,
         capabilities: vec![
             cap_hf,
             cap_b3d,

@@ -13,6 +13,8 @@ use latch_ssh::{RunningSshAgent, SshAgentServer};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::oneshot;
 
 pub struct DaemonHandle {
     state: Arc<DaemonState>,
@@ -22,6 +24,8 @@ pub struct DaemonHandle {
     ssh_agent: RunningSshAgent,
     reverse_proxy: latch_proxy::server::RunningProxy,
     forward_proxy: latch_proxy::server::RunningProxy,
+    auto_sync_shutdown: Option<oneshot::Sender<()>>,
+    auto_sync_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DaemonHandle {
@@ -57,7 +61,13 @@ impl DaemonHandle {
         self.state.session_ca.ca_cert_pem()
     }
 
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.auto_sync_shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.auto_sync_task.take() {
+            let _ = join.await;
+        }
         self.agent_sock.shutdown().await;
         self.betake_sock.shutdown().await;
         self.admin_sock.shutdown().await;
@@ -98,6 +108,7 @@ impl LatchDaemon {
             .unwrap_or(default_shared_mode);
         let ssh_mode = config.daemon.ssh_socket_mode.unwrap_or(default_shared_mode);
 
+        let auto_sync_interval = config.daemon.auto_sync_interval_secs;
         let state = DaemonState::new(config, config_path, unsealer, extra_upstream_roots_pem)?;
         let upstream_tls = build_upstream_tls_config(&state.extra_upstream_roots_pem)?;
 
@@ -167,6 +178,30 @@ impl LatchDaemon {
         )
         .await?;
 
+        let (auto_sync_shutdown, auto_sync_task) = if let Some(interval_secs) = auto_sync_interval {
+            let (tx, mut rx) = oneshot::channel::<()>();
+            let st = Arc::clone(&state);
+            let join = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+                // Skip the immediate tick so startup stays fast and non-blocking.
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => break,
+                        _ = ticker.tick() => {
+                            let min_interval = i64::try_from(interval_secs).unwrap_or(30).max(30);
+                            if let Err(e) = st.try_auto_sync_if_configured(min_interval).await {
+                                tracing::warn!("background bitwarden auto-sync failed: {e}");
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(tx), Some(join))
+        } else {
+            (None, None)
+        };
+
         Ok(DaemonHandle {
             state,
             agent_sock,
@@ -175,6 +210,8 @@ impl LatchDaemon {
             ssh_agent,
             reverse_proxy,
             forward_proxy,
+            auto_sync_shutdown,
+            auto_sync_task,
         })
     }
 }

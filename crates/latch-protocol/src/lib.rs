@@ -26,7 +26,9 @@ pub use betake::{
 };
 pub use capability::{ApprovalTier, CapId, CapVerb, CatalogEntry, LeaseSummary, PendingState};
 pub use rpc::{
-    AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
-    AgentResponsePayload, BackupMaterial, BitwardenSyncCredentials, DecisionCode, ProtocolError,
-    RedactedExecEnv, UnlockMaterial, decode_ndjson_line, encode_ndjson_line, format_latch_error,
+    AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, AgentEnvelope, AgentRequest,
+    AgentResponse, AgentResponsePayload, BackupMaterial, BitwardenSyncCredentials, DecisionCode,
+    DestructiveAction, HandoverBackupTargetSummary, HandoverManifest, ProtocolError,
+    RedactedExecEnv, UnlockMaterial, VaultItemKind, VaultItemSummary, decode_ndjson_line,
+    encode_ndjson_line, format_latch_error,
 };

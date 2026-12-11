@@ -7,7 +7,9 @@ pub mod sockets;
 pub mod state;
 
 pub use config::{
-    BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection, SignerKind, default_runtime_dir,
+    BackupConfig, BackupKeyMode, BackupTargetConfig, BitwardenConfig, CapabilityConfig,
+    DaemonConfig, DaemonSection, SignerKind, VaultBackend, VaultConfig, default_runtime_dir,
+    validate_age_recipient, validate_pq_age_recipient, validate_profile_name,
 };
 pub use daemon::{DaemonHandle, LatchDaemon};
 pub use elevation::{ElevationSocketMessage, ElevationSocketRequest, ElevationSocketResult};

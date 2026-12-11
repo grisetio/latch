@@ -7,9 +7,10 @@ use chrono::Utc;
 use latch_platform::{PeerIdentity, bind_unix_socket_secure, current_uid, peer_identity};
 use latch_policy::{AuditEvent, PolicyError};
 use latch_protocol::{
-    AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
-    AgentResponsePayload, BetakeRequest, DecisionCode, FillFailureCode, FillFailureResponse,
-    MAX_NDJSON_LINE_BYTES, RedactedExecEnv, decode_ndjson_line, encode_ndjson_line,
+    AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, AgentEnvelope, AgentRequest,
+    AgentResponse, AgentResponsePayload, BetakeRequest, DecisionCode, FillFailureCode,
+    FillFailureResponse, MAX_NDJSON_LINE_BYTES, RedactedExecEnv, decode_ndjson_line,
+    encode_ndjson_line,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -135,7 +136,7 @@ async fn serve_ndjson_connection(
         }
         let reply_line = match kind {
             SocketKind::Agent => handle_agent_line(&line, &peer, &state).await,
-            SocketKind::Betake => handle_betake_line(&line, &peer, &state),
+            SocketKind::Betake => handle_betake_line(&line, &peer, &state).await,
             SocketKind::Admin => handle_admin_line(&line, &peer, &state).await,
         };
         write_half.write_all(reply_line.as_bytes()).await?;
@@ -354,6 +355,14 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                 message: None,
                 payload: Some(AgentResponsePayload::LeaseGranted { lease, lease_token }),
             },
+            PendingResolution::AdminApproved { .. } => AgentResponse {
+                v: 1,
+                id: env.id,
+                code: DecisionCode::Denied,
+                request_id: Some(request_id),
+                message: Some("admin approval must be waited on via admin.sock".to_owned()),
+                payload: None,
+            },
             PendingResolution::Denied(reason) => AgentResponse {
                 v: 1,
                 id: env.id,
@@ -469,7 +478,7 @@ async fn handle_agent_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
     encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
 }
 
-fn handle_betake_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
+async fn handle_betake_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>) -> String {
     let req: BetakeRequest = match decode_ndjson_line(line) {
         Ok(r) => r,
         Err(e) => {
@@ -487,7 +496,7 @@ fn handle_betake_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonState>)
     };
 
     match req {
-        BetakeRequest::ListForOrigin(r) => match state.betake_list_for_origin(&r) {
+        BetakeRequest::ListForOrigin(r) => match state.betake_list_for_origin(&r).await {
             Ok(resp) => encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned()),
             Err(err) => encode_ndjson_line(&err).unwrap_or_else(|_| "{}\n".to_owned()),
         },
@@ -525,6 +534,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                 code: DecisionCode::Denied,
                 message: Some(format!("malformed admin request: {e}")),
                 details: BTreeMap::new(),
+                payload: None,
             };
             return encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned());
         }
@@ -543,7 +553,10 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             details.insert("leases_wiped".to_owned(), serde_json::json!(wiped));
             ok_admin(env.id, "vault locked and leases wiped", details)
         }
-        AdminRequest::Sync { credentials } => match state.sync_bitwarden(credentials).await {
+        AdminRequest::Sync {
+            credentials,
+            save_credentials,
+        } => match state.sync_bitwarden(credentials, save_credentials).await {
             Ok(report) => {
                 let mut details = BTreeMap::new();
                 details.insert("user_id".to_owned(), serde_json::json!(report.user_id));
@@ -562,6 +575,14 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                 ok_admin(env.id, "bitwarden vault synced", details)
             }
             Err(e) => err_admin(env.id, DecisionCode::BrokerDown, e.to_string()),
+        },
+        AdminRequest::ForgetSyncCredentials => match state.forget_sync_credentials() {
+            Ok(removed) => {
+                let mut details = BTreeMap::new();
+                details.insert("removed".to_owned(), serde_json::json!(removed));
+                ok_admin(env.id, "stored bitwarden sync credentials cleared", details)
+            }
+            Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
         },
         AdminRequest::Backup {
             output_path,
@@ -699,6 +720,190 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             }
             Err(e) => err_admin(env.id, DecisionCode::Denied, e.to_string()),
         },
+        AdminRequest::SecretSet {
+            name,
+            kind,
+            uris,
+            username,
+            password,
+            totp,
+            secret_value,
+            fields,
+            browser_fillable,
+        } => match state.secret_set(
+            peer.uid,
+            name,
+            kind,
+            uris,
+            username,
+            password,
+            totp,
+            secret_value,
+            fields,
+            browser_fillable,
+        ) {
+            Ok(item) => {
+                let mut details = BTreeMap::new();
+                details.insert("item_id".to_owned(), serde_json::json!(item.id));
+                ok_admin_payload(
+                    env.id,
+                    "secret saved",
+                    details,
+                    AdminResponsePayload::SecretSaved { item },
+                )
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::SecretList => match state.secret_list() {
+            Ok(items) => {
+                let mut details = BTreeMap::new();
+                details.insert("count".to_owned(), serde_json::json!(items.len()));
+                ok_admin_payload(
+                    env.id,
+                    "vault items",
+                    details,
+                    AdminResponsePayload::SecretList { items },
+                )
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::SecretDelete { id_or_name } => {
+            match state.secret_delete(peer.uid, &id_or_name) {
+                Ok(item_id) => {
+                    let mut details = BTreeMap::new();
+                    details.insert("item_id".to_owned(), serde_json::json!(item_id));
+                    ok_admin_payload(
+                        env.id,
+                        "secret deleted",
+                        details,
+                        AdminResponsePayload::SecretDeleted { item_id },
+                    )
+                }
+                Err((code, msg)) => err_admin(env.id, code, msg),
+            }
+        }
+        AdminRequest::HandoverManifest => match state.handover_manifest() {
+            Ok(manifest) => ok_admin_payload(
+                env.id,
+                "handover manifest",
+                BTreeMap::new(),
+                AdminResponsePayload::HandoverManifest(manifest),
+            ),
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::RequestAdminApproval { action, target } => {
+            match state.request_admin_approval(peer.uid, action, target) {
+                Ok((request_id, expires_at)) => {
+                    let mut details = BTreeMap::new();
+                    details.insert("request_id".to_owned(), serde_json::json!(request_id));
+                    details.insert("expires_at".to_owned(), serde_json::json!(expires_at));
+                    AdminResponse {
+                        v: 1,
+                        id: env.id,
+                        ok: true,
+                        code: DecisionCode::NeedsApproval,
+                        message: Some(format!(
+                            "hardware approval required for `{}`",
+                            action.cap_id_str()
+                        )),
+                        details,
+                        payload: Some(AdminResponsePayload::AdminApprovalPending {
+                            request_id,
+                            expires_at,
+                        }),
+                    }
+                }
+                Err((code, msg)) => err_admin(env.id, code, msg),
+            }
+        }
+        AdminRequest::WaitAdminApproval {
+            request_id,
+            timeout_secs,
+        } => match state
+            .wait_for_admin_approval(&request_id, timeout_secs)
+            .await
+        {
+            Ok((approval_token, approving_key_id)) => {
+                let mut details = BTreeMap::new();
+                details.insert(
+                    "approving_key_id".to_owned(),
+                    serde_json::json!(approving_key_id),
+                );
+                ok_admin_payload(
+                    env.id,
+                    "admin approval granted",
+                    details,
+                    AdminResponsePayload::AdminApprovalGranted {
+                        approval_token,
+                        approving_key_id,
+                    },
+                )
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::ConsumeAdminApproval {
+            approval_token,
+            expected_action,
+            expected_target,
+        } => match state.consume_admin_approval(
+            peer.uid,
+            &approval_token,
+            expected_action,
+            &expected_target,
+        ) {
+            Ok(approving_key_id) => {
+                let mut details = BTreeMap::new();
+                details.insert(
+                    "approving_key_id".to_owned(),
+                    serde_json::json!(approving_key_id),
+                );
+                ok_admin_payload(
+                    env.id,
+                    "admin approval verified and consumed",
+                    details,
+                    AdminResponsePayload::AdminApprovalConsumed {
+                        action: expected_action,
+                        target: expected_target,
+                        approving_key_id,
+                    },
+                )
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::HandoverExport {
+            approval_token,
+            recipient_age_pubkey,
+            output_path,
+        } => match state.handover_export(
+            peer.uid,
+            &approval_token,
+            &recipient_age_pubkey,
+            Path::new(&output_path),
+        ) {
+            Ok((items_exported, bytes_written)) => {
+                let mut details = BTreeMap::new();
+                details.insert(
+                    "items_exported".to_owned(),
+                    serde_json::json!(items_exported),
+                );
+                details.insert("bytes_written".to_owned(), serde_json::json!(bytes_written));
+                ok_admin_payload(
+                    env.id,
+                    "handover bundle exported",
+                    details,
+                    AdminResponsePayload::HandoverExported {
+                        output_path,
+                        items_exported,
+                        bytes_written,
+                    },
+                )
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::Shutdown => {
+            state.trigger_shutdown();
+            ok_admin(env.id, "shutdown initiated", BTreeMap::new())
+        }
     };
 
     encode_ndjson_line(&resp).unwrap_or_else(|_| "{}\n".to_owned())
@@ -712,6 +917,24 @@ fn ok_admin(id: String, msg: &str, details: BTreeMap<String, serde_json::Value>)
         code: DecisionCode::Ok,
         message: Some(msg.to_owned()),
         details,
+        payload: None,
+    }
+}
+
+fn ok_admin_payload(
+    id: String,
+    msg: &str,
+    details: BTreeMap<String, serde_json::Value>,
+    payload: AdminResponsePayload,
+) -> AdminResponse {
+    AdminResponse {
+        v: 1,
+        id,
+        ok: true,
+        code: DecisionCode::Ok,
+        message: Some(msg.to_owned()),
+        details,
+        payload: Some(payload),
     }
 }
 
@@ -723,5 +946,6 @@ fn err_admin(id: String, code: DecisionCode, msg: String) -> AdminResponse {
         code,
         message: Some(msg),
         details: BTreeMap::new(),
+        payload: None,
     }
 }

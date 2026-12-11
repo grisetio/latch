@@ -1,7 +1,9 @@
 //! Shared `latchd` runtime state, vault/capability/proxy/SSH binding, and approval coordinator.
 
 use crate::DaemonError;
-use crate::config::{CapabilityConfig, DaemonConfig, SignerKind};
+use crate::config::{
+    CapabilityConfig, DaemonConfig, SignerKind, VaultBackend, validate_age_recipient,
+};
 use crate::elevation::{
     ElevationRelayOutcome, build_capability_approval_payload, exchange_elevation_relay,
     load_verified_enrolled_keys, verify_capability_approval_locally,
@@ -9,7 +11,10 @@ use crate::elevation::{
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::Utc;
-use latch_bitwarden::{BitwardenClient, ClientConfig, SyncOptions, VaultItem, load_cached_item};
+use latch_bitwarden::{
+    BitwardenClient, ClientConfig, DecryptedField, DecryptedLogin, SyncOptions, UserKey, VaultItem,
+    load_cached_item,
+};
 use latch_crypto::random_bytes;
 use latch_crypto::secret::SecretString;
 use latch_crypto::ssh_keys::SshPrivateKey;
@@ -18,17 +23,20 @@ use latch_crypto::totp::TotpConfig;
 use latch_platform::{KeyUnsealer, PeerIdentity, current_uid};
 use latch_policy::{
     ApprovalPromptCheck, AuditEvent, AuditLedger, AuditVerifySummary, AuthorizedLease,
-    BrowserFillBinding, CapTable, LeaseRequest, LeaseToken, OriginMatcher, OriginPolicy,
-    PolicyError, SystemMonotonicClock, are_methods_attenuation, is_scope_attenuation,
+    BrowserFillBinding, CapTable, CatalogRule, LeaseRequest, LeaseToken, OriginMatch,
+    OriginMatchKind, OriginMatcher, OriginPolicy, PolicyError, SystemMonotonicClock,
+    are_methods_attenuation, is_scope_attenuation,
 };
 use latch_protocol::{
     ApprovalResponse, ApprovalTier, BackupMaterial, BetakeRequest, BitwardenSyncCredentials, CapId,
     CapVerb, CapabilityApprovalSpec, CatalogEntry, CookieReadRequest, CookieReadResponse,
-    DecisionCode, FillFailureCode, FillFailureResponse, ItemCandidate, LeaseSummary,
+    DecisionCode, DestructiveAction, FillFailureCode, FillFailureResponse,
+    HandoverBackupTargetSummary, HandoverManifest, ItemCandidate, LeaseSummary,
     ListForOriginRequest, ListForOriginResponse, MAX_NDJSON_LINE_BYTES, OriginItemSummary,
     PendingState, ResolveFillRequest, ResolveFillResponse, ResolveFillSuccess,
     ResolvePasskeyRequest, ResolvePasskeyResponse, ResolvePasskeySuccess, ResolvedFillValues,
-    VerifyError, b64, decode_ndjson_line, encode_ndjson_line, key_id, webauthn_site,
+    VaultItemKind, VaultItemSummary, VerifyError, b64, decode_ndjson_line, encode_ndjson_line,
+    key_id, webauthn_site,
 };
 use latch_proxy::{
     AuthContext, AuthDecision, AwsSignerConfig, CapturedOAuthEntry, CapturedOAuthTokens,
@@ -40,20 +48,45 @@ use latch_ssh::{ManagedSshKey, SshAgentBackend, SshKeyPolicy, SshSignDecision};
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::EncodePublicKey as _;
 use rand::rngs::OsRng;
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 const SEALED_BW_CREDS_META_KEY: &str = "bitwarden_sync_creds_v1";
+const SEALED_BW_AUTO_SYNC_KEY: &str = "bitwarden_auto_sync_v2";
 const SEALED_OAUTH_META_PREFIX: &str = "oauth_tokens_v1:";
+
+/// Cached Bitwarden auto-sync credentials sealed in `vault_meta` (NEVER stores master password).
+#[derive(Clone, serde::Serialize, serde::Deserialize, zeroize::Zeroize, ZeroizeOnDrop)]
+struct CachedBitwardenAutoSyncCreds {
+    server_url: String,
+    #[serde(default)]
+    allowed_collection_ids: Vec<String>,
+    client_id: String,
+    client_secret: String,
+    user_key_b64: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum PendingApprovalKind {
+    CapabilityLease,
+    AdminAction {
+        action: DestructiveAction,
+        target: String,
+    },
+}
 
 #[derive(Clone, Debug)]
 pub enum PendingResolution {
@@ -63,12 +96,17 @@ pub enum PendingResolution {
         lease: LeaseSummary,
         lease_token: Option<String>,
     },
+    AdminApproved {
+        approval_token: Option<String>,
+        approving_key_id: String,
+    },
     Denied(String),
     Expired,
 }
 
 pub struct PendingApproval {
     pub request_id: String,
+    pub kind: PendingApprovalKind,
     pub cap_id: CapId,
     pub verb: CapVerb,
     pub session_id: String,
@@ -84,6 +122,15 @@ pub struct PendingApproval {
     pub notify: Arc<Notify>,
 }
 
+struct AdminApprovalTokenRow {
+    token_hash: [u8; 32],
+    action: DestructiveAction,
+    target: String,
+    approving_key_id: String,
+    expires_at_unix: i64,
+    consumed: bool,
+}
+
 type BrokeredCookieMap = HashMap<String, Vec<(String, SecretString)>>;
 
 pub struct DaemonState {
@@ -93,6 +140,7 @@ pub struct DaemonState {
     pub cap_table: Mutex<CapTable<SystemMonotonicClock>>,
     pub audit: Mutex<AuditLedger>,
     pub pending_approvals: Mutex<HashMap<String, PendingApproval>>,
+    admin_approval_tokens: Mutex<Vec<AdminApprovalTokenRow>>,
     pub proxy_routing: Arc<RwLock<ProxyRoutingTable>>,
     pub secret_registry: Arc<RwLock<SecretRegistry>>,
     pub oauth_tokens: Arc<RwLock<OAuthTokenMap>>,
@@ -104,6 +152,9 @@ pub struct DaemonState {
     pub unsealer: Option<Arc<dyn KeyUnsealer>>,
     pub bound_reverse_addr: RwLock<Option<SocketAddr>>,
     pub bound_forward_addr: RwLock<Option<SocketAddr>>,
+    pub last_auto_sync_unix: AtomicI64,
+    auto_sync_lock: tokio::sync::Mutex<()>,
+    pub shutdown_notify: Arc<Notify>,
 }
 
 impl DaemonState {
@@ -150,6 +201,7 @@ impl DaemonState {
             cap_table: Mutex::new(cap_table),
             audit: Mutex::new(audit),
             pending_approvals: Mutex::new(HashMap::new()),
+            admin_approval_tokens: Mutex::new(Vec::new()),
             proxy_routing: Arc::new(RwLock::new(ProxyRoutingTable::default())),
             secret_registry: Arc::new(RwLock::new(SecretRegistry::new())),
             oauth_tokens: Arc::new(RwLock::new(HashMap::new())),
@@ -161,6 +213,9 @@ impl DaemonState {
             unsealer,
             bound_reverse_addr: RwLock::new(None),
             bound_forward_addr: RwLock::new(None),
+            last_auto_sync_unix: AtomicI64::new(0),
+            auto_sync_lock: tokio::sync::Mutex::new(()),
+            shutdown_notify: Arc::new(Notify::new()),
         });
 
         // If an unsealer is provided at startup, unlock immediately.
@@ -302,11 +357,16 @@ impl DaemonState {
     }
 
     /// Syncs from configured Bitwarden/Vaultwarden server into the encrypted local SQLite store.
-    /// Credentials arrive via `admin.sock` `Sync { credentials }` or sealed vault metadata — never
-    /// from plaintext `latch.toml` (S16).
+    ///
+    /// - Initial sync with `api_client_id` + `api_client_secret` + `master_password` derives the
+    ///   Bitwarden `UserKey`; when `save_credentials == true`, ONLY `(server_url, collections,
+    ///   client_id, client_secret, user_key)` is sealed in `vault_meta` — NEVER the master password!
+    /// - Subsequent syncs with `credentials: None` (and automatic/on-demand syncs) reuse the sealed
+    ///   `UserKey` + API key (`grant_type=client_credentials`), zero master password required.
     pub async fn sync_bitwarden(
         &self,
         supplied_creds: Option<BitwardenSyncCredentials>,
+        save_credentials: bool,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
         let bw_cfg = self
             .config
@@ -316,36 +376,14 @@ impl DaemonState {
             .clone()
             .ok_or_else(|| DaemonError::Config("bitwarden section not configured".to_owned()))?;
 
-        // Resolve credentials from supplied admin RPC or previously sealed vault metadata.
-        let effective_creds = match supplied_creds {
-            Some(c) => {
-                if let Ok(guard) = self.vault_store.lock()
-                    && let Some(store) = guard.as_ref()
-                    && let Ok(mut json) = serde_json::to_vec(&c)
-                {
-                    let _ = store.set_sealed_meta(SEALED_BW_CREDS_META_KEY, &json);
-                    json.zeroize();
-                }
-                c
-            }
-            None => {
-                let guard = self
-                    .vault_store
-                    .lock()
-                    .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
-                let store = guard
-                    .as_ref()
-                    .ok_or_else(|| DaemonError::Config("vault is locked".to_owned()))?;
-                let sealed = store.get_sealed_meta(SEALED_BW_CREDS_META_KEY)?.ok_or_else(|| {
-                    DaemonError::Config(
-                        "bitwarden credentials required via `admin.sock` sync (not stored in latch.toml)"
-                            .to_owned(),
-                    )
-                })?;
-                serde_json::from_slice::<BitwardenSyncCredentials>(sealed.as_slice()).map_err(
-                    |e| DaemonError::Config(format!("invalid sealed bitwarden credentials: {e}")),
-                )?
-            }
+        let Some(creds) = supplied_creds else {
+            let cached = self.load_cached_auto_sync_creds()?.ok_or_else(|| {
+                DaemonError::Config(
+                    "no stored bitwarden sync credentials; pass credentials to `latch vault sync`"
+                        .to_owned(),
+                )
+            })?;
+            return self.run_user_key_sync(&cached).await;
         };
 
         let mut client_cfg = ClientConfig::new(&bw_cfg.base_url, &bw_cfg.device_identifier);
@@ -356,7 +394,7 @@ impl DaemonState {
             .email
             .as_deref()
             .ok_or_else(|| DaemonError::Config("bitwarden.email required for sync".to_owned()))?;
-        let master_password = effective_creds
+        let master_password = creds
             .master_password
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -366,36 +404,155 @@ impl DaemonState {
                 )
             })?;
 
-        let api_client_id = effective_creds
+        let api_client_id = creds
             .api_client_id
             .as_deref()
             .or(bw_cfg.api_client_id.as_deref())
             .filter(|s| !s.is_empty());
-        let api_client_secret = effective_creds
-            .api_client_secret
-            .as_deref()
-            .filter(|s| !s.is_empty());
+        let api_client_secret = creds.api_client_secret.as_deref().filter(|s| !s.is_empty());
 
-        let master_key = match (api_client_id, api_client_secret) {
+        let (master_key, used_api_key) = match (api_client_id, api_client_secret) {
             (Some(cid), Some(csec)) => {
                 let _ = client.login_api_key(cid, &SecretString::from(csec)).await?;
-                client
+                let mk = client
                     .derive_master_key_for_email(email, &SecretString::from(master_password))
-                    .await?
+                    .await?;
+                (mk, Some((cid.to_owned(), csec.to_owned())))
             }
             _ => {
                 let (_token, mk) = client
                     .login_password(email, &SecretString::from(master_password))
                     .await?;
-                mk
+                (mk, None)
             }
         };
 
         let sync_opts = SyncOptions {
             allowed_collection_ids: bw_cfg.collection_set(),
+            collection_name: None,
         };
 
         let sync = client.fetch_sync().await?;
+        let sync_result = {
+            let guard = self
+                .vault_store
+                .lock()
+                .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
+            let store = guard
+                .as_ref()
+                .ok_or_else(|| DaemonError::Config("vault is locked".to_owned()))?;
+            let res = BitwardenClient::apply_sync_response_returning_user_key(
+                &sync,
+                &master_key,
+                store,
+                &sync_opts,
+            )?;
+            if save_credentials && let Some((cid, csec)) = used_api_key {
+                let mut uk_bytes = res.user_key.to_secret_bytes();
+                let cached = CachedBitwardenAutoSyncCreds {
+                    server_url: bw_cfg.base_url.clone(),
+                    allowed_collection_ids: bw_cfg.allowed_collection_ids.clone(),
+                    client_id: cid,
+                    client_secret: csec,
+                    user_key_b64: STANDARD.encode(uk_bytes.as_slice()),
+                };
+                uk_bytes.zeroize();
+                if let Ok(mut json) = serde_json::to_vec(&cached) {
+                    let _ = store.set_sealed_meta(SEALED_BW_AUTO_SYNC_KEY, &json);
+                    json.zeroize();
+                }
+                let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
+            }
+            res
+        };
+
+        self.rebuild_runtime_bindings()?;
+        Ok(sync_result.report)
+    }
+
+    pub fn forget_sync_credentials(&self) -> Result<bool, DaemonError> {
+        let guard = self
+            .vault_store
+            .lock()
+            .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
+        let store = guard
+            .as_ref()
+            .ok_or_else(|| DaemonError::Config("vault is locked".to_owned()))?;
+        let removed_v2 = store.delete_sealed_meta(SEALED_BW_AUTO_SYNC_KEY)?;
+        let removed_v1 = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY)?;
+        Ok(removed_v2 || removed_v1)
+    }
+
+    fn load_cached_auto_sync_creds(
+        &self,
+    ) -> Result<Option<CachedBitwardenAutoSyncCreds>, DaemonError> {
+        let guard = self
+            .vault_store
+            .lock()
+            .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
+        let Some(store) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let Some(sealed) = store.get_sealed_meta(SEALED_BW_AUTO_SYNC_KEY)? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_slice::<CachedBitwardenAutoSyncCreds>(sealed.as_slice())
+            .map_err(|e| {
+                DaemonError::Config(format!(
+                    "invalid sealed bitwarden auto-sync credentials: {e}"
+                ))
+            })?;
+        Ok(Some(parsed))
+    }
+
+    pub fn has_stored_auto_sync_creds(&self) -> bool {
+        self.load_cached_auto_sync_creds().ok().flatten().is_some()
+    }
+
+    async fn run_user_key_sync(
+        &self,
+        cached: &CachedBitwardenAutoSyncCreds,
+    ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
+        let (device_id, kdf_policy, allowed_cols) = {
+            let cfg = self
+                .config
+                .read()
+                .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?;
+            match &cfg.bitwarden {
+                Some(bw) => (
+                    bw.device_identifier.clone(),
+                    bw.kdf_policy(),
+                    if bw.allowed_collection_ids.is_empty() {
+                        cached.allowed_collection_ids.iter().cloned().collect()
+                    } else {
+                        bw.collection_set()
+                    },
+                ),
+                None => (
+                    "latchd-autosync".to_owned(),
+                    latch_crypto::kdf::KdfPolicy::live(),
+                    cached.allowed_collection_ids.iter().cloned().collect(),
+                ),
+            }
+        };
+
+        let mut uk_raw = STANDARD
+            .decode(&cached.user_key_b64)
+            .map_err(|_| DaemonError::Config("invalid cached user_key encoding".to_owned()))?;
+        let user_key = UserKey::from_bytes(&uk_raw)?;
+        uk_raw.zeroize();
+
+        let mut client_cfg = ClientConfig::new(&cached.server_url, device_id);
+        client_cfg.kdf_policy = kdf_policy;
+        let client = BitwardenClient::new(client_cfg)?;
+
+        let sync = client
+            .fetch_sync_with_client_credentials(&cached.client_id, &cached.client_secret)
+            .await?;
+        let sync_opts = SyncOptions {
+            allowed_collection_ids: allowed_cols,
+            collection_name: None,
+        };
         let report = {
             let guard = self
                 .vault_store
@@ -404,11 +561,42 @@ impl DaemonState {
             let store = guard
                 .as_ref()
                 .ok_or_else(|| DaemonError::Config("vault is locked".to_owned()))?;
-            BitwardenClient::apply_sync_response(&sync, &master_key, store, &sync_opts)?
+            BitwardenClient::apply_sync_response_with_user_key(&sync, &user_key, store, &sync_opts)?
         };
-
         self.rebuild_runtime_bindings()?;
         Ok(report)
+    }
+
+    /// Runs a rate-limited Bitwarden sync using sealed `UserKey` + API key (no master password).
+    /// Returns `Ok(true)` if a sync ran, `Ok(false)` if locked, unconfigured, or rate-limited.
+    pub async fn try_auto_sync_if_configured(
+        &self,
+        min_interval_secs: i64,
+    ) -> Result<bool, DaemonError> {
+        if self.is_locked() {
+            return Ok(false);
+        }
+        if self.load_cached_auto_sync_creds()?.is_none() {
+            return Ok(false);
+        }
+        let now = Utc::now().timestamp();
+        let last = self.last_auto_sync_unix.load(Ordering::SeqCst);
+        if last > 0 && now.saturating_sub(last) < min_interval_secs {
+            return Ok(false);
+        }
+
+        let _guard = self.auto_sync_lock.lock().await;
+        let now_locked = Utc::now().timestamp();
+        let last_locked = self.last_auto_sync_unix.load(Ordering::SeqCst);
+        if last_locked > 0 && now_locked.saturating_sub(last_locked) < min_interval_secs {
+            return Ok(false);
+        }
+        let Some(cached) = self.load_cached_auto_sync_creds()? else {
+            return Ok(false);
+        };
+        self.last_auto_sync_unix.store(now_locked, Ordering::SeqCst);
+        let _report = self.run_user_key_sync(&cached).await?;
+        Ok(true)
     }
 
     /// Exports an encrypted offline backup using `BackupKey::live_passphrase` (Argon2id >= 32 MiB,
@@ -1018,6 +1206,37 @@ impl DaemonState {
         max_uses_override: Option<u32>,
         fill_binding: Option<BrowserFillBinding>,
     ) -> Result<RequestOutcome, PolicyError> {
+        self.request_capability_with_target_display(
+            caller_uid,
+            session_id,
+            cap_id,
+            verb,
+            host_override,
+            methods_override,
+            ttl_override,
+            max_uses_override,
+            fill_binding,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "capability request carries explicit caller, session, scope, fill-binding, and display-target parameters"
+    )]
+    pub fn request_capability_with_target_display(
+        self: &Arc<Self>,
+        caller_uid: u32,
+        session_id: &str,
+        cap_id: CapId,
+        verb: CapVerb,
+        host_override: Option<String>,
+        methods_override: Option<Vec<String>>,
+        ttl_override: Option<u64>,
+        max_uses_override: Option<u32>,
+        fill_binding: Option<BrowserFillBinding>,
+        approval_target_display: Option<String>,
+    ) -> Result<RequestOutcome, PolicyError> {
         let (rule, cooldown) = {
             let table = self.cap_table.lock().map_err(|_| PolicyError::Rng)?;
             let rule = table.check_rule(&cap_id, verb)?.clone();
@@ -1132,8 +1351,8 @@ impl DaemonState {
             .map_err(|_| PolicyError::NeedsApproval(cap_id.clone()))?;
         let enrolled_ids: Vec<String> = enrolled_keys.into_iter().map(|k| k.key_id).collect();
 
-        let target_str = effective_target
-            .clone()
+        let target_str = approval_target_display
+            .or_else(|| effective_target.clone())
             .unwrap_or_else(|| cap_id.as_str().to_owned());
         // S4: Always serialize a positive `maxUses` (>= 1) in `CapabilityApprovalPayload`!
         let positive_max_uses = max_uses.unwrap_or(1).max(1);
@@ -1141,7 +1360,7 @@ impl DaemonState {
         let spec = CapabilityApprovalSpec {
             id: cap_id.clone(),
             verb: verb.as_str().to_owned(),
-            target: target_str.clone(),
+            target: target_str,
             methods: effective_methods.clone(),
             lease_ttl_secs: ttl_secs,
             max_uses: positive_max_uses,
@@ -1173,6 +1392,7 @@ impl DaemonState {
                 request_id.clone(),
                 PendingApproval {
                     request_id: request_id.clone(),
+                    kind: PendingApprovalKind::CapabilityLease,
                     cap_id: cap_id.clone(),
                     verb,
                     session_id: session_id.to_owned(),
@@ -1282,6 +1502,7 @@ impl DaemonState {
         let (
             expected_payload,
             expires_at,
+            approval_kind,
             cap_id,
             verb,
             session_id,
@@ -1306,6 +1527,7 @@ impl DaemonState {
                     return Err(("expired", "approval request has expired".to_owned()));
                 }
                 PendingResolution::Approved { .. }
+                | PendingResolution::AdminApproved { .. }
                 | PendingResolution::Denied(_)
                 | PendingResolution::InFlight => {
                     return Err((
@@ -1328,6 +1550,7 @@ impl DaemonState {
             (
                 pending.canonical_payload.clone(),
                 pending.expires_at,
+                pending.kind.clone(),
                 pending.cap_id.clone(),
                 pending.verb,
                 pending.session_id.clone(),
@@ -1369,6 +1592,64 @@ impl DaemonState {
                     ));
                 }
             };
+
+        if let PendingApprovalKind::AdminAction { action, target } = approval_kind {
+            let raw_tok = random_bytes::<32>()
+                .map_err(|_| ("denied", "failed generating approval token".to_owned()))?;
+            let approval_token = b64::encode(&raw_tok);
+            let token_hash: [u8; 32] = Sha256::digest(approval_token.as_bytes()).into();
+            let now = Utc::now().timestamp();
+            {
+                let mut tokens = self
+                    .admin_approval_tokens
+                    .lock()
+                    .map_err(|_| ("denied", "admin approval token lock poisoned".to_owned()))?;
+                tokens.retain(|t| !t.consumed && t.expires_at_unix > now);
+                tokens.push(AdminApprovalTokenRow {
+                    token_hash,
+                    action,
+                    target: target.clone(),
+                    approving_key_id: approving_key_id.clone(),
+                    expires_at_unix: now.saturating_add(120),
+                    consumed: false,
+                });
+            }
+            if let Ok(mut guard) = self.pending_approvals.lock()
+                && let Some(p) = guard.get_mut(request_id)
+            {
+                p.resolution = PendingResolution::AdminApproved {
+                    approval_token: Some(approval_token),
+                    approving_key_id: approving_key_id.clone(),
+                };
+            }
+            notify.notify_waiters();
+
+            self.append_audit(AuditEvent {
+                seq: 0,
+                timestamp_unix: now,
+                thread_id: session_id.clone(),
+                caller_uid,
+                session_id: session_id.clone(),
+                cap_id: cap_id.as_str().to_owned(),
+                dest_host: Some(target),
+                method: Some(format!("admin_approve:{}", action.as_str())),
+                path_template: None,
+                header_slot: None,
+                decision: DecisionCode::Ok,
+                lease_id: None,
+                approving_key_id: Some(approving_key_id.clone()),
+            });
+
+            return Ok(LeaseSummary {
+                lease_id: format!("admin_{request_id}"),
+                cap_id,
+                verb,
+                thread_id: session_id,
+                remaining_ttl_secs: 120,
+                remaining_uses: Some(1),
+                approved_by_key_id: Some(approving_key_id),
+            });
+        }
 
         let grant = {
             let mut table = self
@@ -1526,6 +1807,16 @@ impl DaemonState {
                             lease_token: token_once,
                         };
                     }
+                    PendingResolution::AdminApproved {
+                        approval_token,
+                        approving_key_id,
+                    } => {
+                        let token_once = approval_token.take();
+                        return PendingResolution::AdminApproved {
+                            approval_token: token_once,
+                            approving_key_id: approving_key_id.clone(),
+                        };
+                    }
                     PendingResolution::Denied(r) => return PendingResolution::Denied(r.clone()),
                     PendingResolution::Expired => return PendingResolution::Expired,
                 }
@@ -1645,11 +1936,138 @@ impl DaemonState {
         }
     }
 
+    /// Resolves the `CapId` for a browser-fill or passkey request, registering a dynamic
+    /// `betake.vault.<prefix>` rule when `allow_vault_browser_fill` is enabled and no static
+    /// capability matches.
+    fn resolve_browser_fill_cap_id(
+        &self,
+        cfg: &DaemonConfig,
+        cap_cfg_opt: Option<&CapabilityConfig>,
+        item: &VaultItem,
+    ) -> Result<CapId, FillFailureCode> {
+        if let Some(cap_cfg) = cap_cfg_opt {
+            if !cap_cfg.browser_fillable {
+                return Err(FillFailureCode::Forbidden);
+            }
+            return CapId::new(cap_cfg.id.clone()).map_err(|_| FillFailureCode::BrokerError);
+        }
+        if !cfg.daemon.allow_vault_browser_fill {
+            return Err(FillFailureCode::Forbidden);
+        }
+        let cid = dynamic_vault_cap_id(&item.id).map_err(|_| FillFailureCode::BrokerError)?;
+        let tier = dynamic_browser_fill_tier(item);
+        let mut table = self
+            .cap_table
+            .lock()
+            .map_err(|_| FillFailureCode::BrokerError)?;
+        table.register_rule(CatalogRule {
+            id: cid.clone(),
+            verb: CapVerb::BrowserFill,
+            description: format!("Dynamic vault browser fill for {}", item.name),
+            target: None,
+            methods: Vec::new(),
+            approval_tier: tier,
+            state: PendingState::Active,
+            default_ttl_secs: 300,
+            default_max_uses: Some(1),
+        });
+        Ok(cid)
+    }
+
+    fn list_origin_summaries_sync(
+        &self,
+        req_id: &str,
+        cfg: &DaemonConfig,
+        matcher: &OriginMatcher,
+        page_origin: &str,
+    ) -> Result<Vec<OriginItemSummary>, FillFailureResponse> {
+        let guard = self.vault_store.lock().map_err(|_| {
+            fill_err(
+                req_id,
+                FillFailureCode::BrokerError,
+                None,
+                "vault lock poisoned",
+            )
+        })?;
+        let Some(store) = guard.as_ref() else {
+            return Err(fill_err(
+                req_id,
+                FillFailureCode::Locked,
+                None,
+                "vault is locked; run `latch vault unlock`",
+            ));
+        };
+
+        let fillable_metas = store
+            .list_browser_fillable()
+            .map_err(|e| fill_err(req_id, FillFailureCode::BrokerError, None, &e.to_string()))?;
+
+        let mut summaries = Vec::new();
+        for meta in fillable_metas {
+            let Ok(Some(item)) = load_cached_item(store, &meta.item_id) else {
+                continue;
+            };
+            let Some(origin_match) = item_matching_origin(&item, page_origin, matcher) else {
+                continue;
+            };
+
+            let static_cap = cfg.capabilities.iter().find(|c| {
+                c.verb == CapVerb::BrowserFill
+                    && c.vault_item_id.as_deref() == Some(item.id.as_str())
+            });
+            let requires_approval = match static_cap {
+                Some(c) => {
+                    if !c.browser_fillable {
+                        continue;
+                    }
+                    c.approval_tier == ApprovalTier::SignedApproval
+                }
+                None => {
+                    if !cfg.daemon.allow_vault_browser_fill {
+                        continue;
+                    }
+                    dynamic_browser_fill_tier(&item) != ApprovalTier::Auto
+                }
+            };
+
+            let mut fields = Vec::new();
+            let mut has_passkey = false;
+            if let Some(login) = &item.login {
+                if login.username.is_some() {
+                    fields.push("username".to_owned());
+                }
+                if login.password.is_some() {
+                    fields.push("password".to_owned());
+                }
+                if login.totp.is_some() {
+                    fields.push("totp".to_owned());
+                }
+                has_passkey = !login.passkeys.is_empty();
+            }
+            for f in &item.fields {
+                if !is_internal_latch_field(&f.name) {
+                    fields.push(format!("field:{}", f.name));
+                }
+            }
+
+            // CRITICAL betake wire compatibility: ALWAYS emit canonical `page_origin`, never saved URI.
+            summaries.push(OriginItemSummary {
+                item_id: item.id.clone(),
+                name: item.name.clone(),
+                origin: origin_match.page_origin,
+                fields,
+                has_passkey,
+                requires_approval,
+            });
+        }
+        Ok(summaries)
+    }
+
     // -----------------------------------------------------------------------
     // `betake.sock` blind-fill & passkey resolution
     // -----------------------------------------------------------------------
 
-    pub fn betake_list_for_origin(
+    pub async fn betake_list_for_origin(
         &self,
         req: &ListForOriginRequest,
     ) -> Result<ListForOriginResponse, FillFailureResponse> {
@@ -1681,71 +2099,21 @@ impl DaemonState {
             ));
         }
 
-        let guard = self.vault_store.lock().map_err(|_| {
-            fill_err(
-                &req.id,
-                FillFailureCode::BrokerError,
-                None,
-                "vault lock poisoned",
-            )
-        })?;
-        let Some(store) = guard.as_ref() else {
-            return Err(fill_err(
-                &req.id,
-                FillFailureCode::Locked,
-                None,
-                "vault is locked; run `latch vault unlock`",
-            ));
-        };
+        let mut summaries =
+            self.list_origin_summaries_sync(&req.id, &cfg, &matcher, &req.origin)?;
 
-        let fillable_metas = store
-            .list_browser_fillable()
-            .map_err(|e| fill_err(&req.id, FillFailureCode::BrokerError, None, &e.to_string()))?;
-
-        let mut summaries = Vec::new();
-        for meta in fillable_metas {
-            let Ok(Some(item)) = load_cached_item(store, &meta.item_id) else {
-                continue;
-            };
-            let Some(matched_origin) = item_matching_origin(&item, &req.origin, &matcher) else {
-                continue;
-            };
-            let mut fields = Vec::new();
-            let mut has_passkey = false;
-            if let Some(login) = &item.login {
-                if login.username.is_some() {
-                    fields.push("username".to_owned());
+        // On-demand Bitwarden sync when local cache misses and sealed UserKey creds exist (rate-limited >= 30s).
+        if summaries.is_empty() && self.has_stored_auto_sync_creds() {
+            match self.try_auto_sync_if_configured(30).await {
+                Ok(true) => {
+                    summaries =
+                        self.list_origin_summaries_sync(&req.id, &cfg, &matcher, &req.origin)?;
                 }
-                if login.password.is_some() {
-                    fields.push("password".to_owned());
-                }
-                if login.totp.is_some() {
-                    fields.push("totp".to_owned());
-                }
-                has_passkey = !login.passkeys.is_empty();
-            }
-            for f in &item.fields {
-                if f.name != "latch.browser_fillable" {
-                    fields.push(format!("field:{}", f.name));
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("on-demand bitwarden auto-sync failed: {e}");
                 }
             }
-            let requires_approval = cfg
-                .capabilities
-                .iter()
-                .find(|c| {
-                    c.verb == CapVerb::BrowserFill
-                        && c.vault_item_id.as_deref() == Some(item.id.as_str())
-                })
-                .is_none_or(|c| c.approval_tier == ApprovalTier::SignedApproval);
-
-            summaries.push(OriginItemSummary {
-                item_id: item.id.clone(),
-                name: item.name.clone(),
-                origin: matched_origin,
-                fields,
-                has_passkey,
-                requires_approval,
-            });
         }
 
         Ok(ListForOriginResponse {
@@ -1851,8 +2219,8 @@ impl DaemonState {
             ));
         }
 
-        // 2. Enforce exact (scheme, host, port) across credential URI, page origin, frame origin, and form action origin!
-        let Some(matched_origin) = item_matching_origin(&item, &req.origin, &matcher) else {
+        // 2. Enforce PSL/exact credential URI match + strict exact frame_origin and form_action_origin!
+        let Some(origin_match) = item_matching_origin(&item, &req.origin, &matcher) else {
             self.append_audit(AuditEvent {
                 seq: 0,
                 timestamp_unix: Utc::now().timestamp(),
@@ -1874,12 +2242,12 @@ impl DaemonState {
                 &req.id,
                 FillFailureCode::OriginMismatch,
                 None,
-                "requested origin does not exactly match credential URI",
+                "requested origin does not match credential URI",
             ));
         };
         if matcher
             .verify_blind_fill_origins(
-                &matched_origin,
+                &origin_match.saved_origin,
                 &req.origin,
                 &req.frame_origin,
                 &req.form_action_origin,
@@ -1907,64 +2275,66 @@ impl DaemonState {
                 &req.id,
                 FillFailureCode::OriginMismatch,
                 None,
-                "origin, frame_origin, and form_action_origin must match credential origin exactly",
+                "frame_origin and form_action_origin must exactly match page origin",
             ));
         }
 
-        // 3. Enforce capability / approval policy (S9: bind `(origin, item_id, nonce)`)
+        // 3. Resolve static or dynamic browser_fill capability and enforce approval policy (S9).
+        let cid = match self.resolve_browser_fill_cap_id(&cfg, cap_cfg_opt.as_ref(), &item) {
+            Ok(cid) => cid,
+            Err(code) => {
+                return ResolveFillResponse::Err(fill_err(
+                    &req.id,
+                    code,
+                    None,
+                    "no browser_fill capability configured for this item",
+                ));
+            }
+        };
+
+        // Always bind to canonical `page_origin`!
         let binding = BrowserFillBinding {
-            origin: matched_origin.clone(),
+            origin: origin_match.page_origin.clone(),
             item_id: item.id.clone(),
             nonce: req.nonce.clone(),
         };
-        let mut lease_id_used = None;
-        let cap_id_label = if let Some(cap_cfg) = &cap_cfg_opt {
-            if let Ok(cid) = CapId::new(cap_cfg.id.clone()) {
-                match self.authorize_browser_fill_or_auto(&req.session_id, &cid, &binding) {
-                    Ok(summary) => {
-                        lease_id_used = summary.map(|s| s.summary.lease_id);
-                    }
-                    Err(PolicyError::NeedsApproval(_)) => {
-                        let req_id_opt = match self.request_capability(
-                            caller_uid,
-                            &req.session_id,
-                            cid.clone(),
-                            CapVerb::BrowserFill,
-                            Some(matched_origin.clone()),
-                            None,
-                            None,
-                            Some(1),
-                            Some(binding),
-                        ) {
-                            Ok(RequestOutcome::Pending { request_id, .. }) => Some(request_id),
-                            _ => None,
-                        };
-                        return ResolveFillResponse::Err(fill_err(
-                            &req.id,
-                            FillFailureCode::NeedsApproval,
-                            req_id_opt,
-                            "signed hardware approval required for blind fill",
-                        ));
-                    }
-                    Err(e) => {
-                        return ResolveFillResponse::Err(fill_err(
-                            &req.id,
-                            FillFailureCode::Denied,
-                            None,
-                            &e.to_string(),
-                        ));
-                    }
+        let lease_id_used =
+            match self.authorize_browser_fill_or_auto(&req.session_id, &cid, &binding) {
+                Ok(summary) => summary.map(|s| s.summary.lease_id),
+                Err(PolicyError::NeedsApproval(_)) => {
+                    let approval_target = format_browser_fill_target(&origin_match, &item.name);
+                    let req_id_opt = match self.request_capability_with_target_display(
+                        caller_uid,
+                        &req.session_id,
+                        cid.clone(),
+                        CapVerb::BrowserFill,
+                        Some(origin_match.page_origin.clone()),
+                        None,
+                        None,
+                        Some(1),
+                        Some(binding),
+                        Some(approval_target),
+                    ) {
+                        Ok(RequestOutcome::Pending { request_id, .. }) => Some(request_id),
+                        _ => None,
+                    };
+                    return ResolveFillResponse::Err(fill_err(
+                        &req.id,
+                        FillFailureCode::NeedsApproval,
+                        req_id_opt,
+                        "signed hardware approval required for blind fill",
+                    ));
                 }
-            }
-            cap_cfg.id.clone()
-        } else {
-            return ResolveFillResponse::Err(fill_err(
-                &req.id,
-                FillFailureCode::Forbidden,
-                None,
-                "no browser_fill capability configured for this item",
-            ));
-        };
+                Err(e) => {
+                    return ResolveFillResponse::Err(fill_err(
+                        &req.id,
+                        FillFailureCode::Denied,
+                        None,
+                        &e.to_string(),
+                    ));
+                }
+            };
+        let cap_id_label = cid.as_str().to_owned();
 
         // 4. Resolve requested fields
         let mut values = ResolvedFillValues {
@@ -2052,7 +2422,7 @@ impl DaemonState {
             id: req.id.clone(),
             ok: true,
             item_id: item.id.clone(),
-            origin: matched_origin,
+            origin: origin_match.page_origin,
             values,
             scrub_values,
         })
@@ -2125,7 +2495,7 @@ impl DaemonState {
             })
             .cloned();
 
-        if !item.browser_fillable || cap_cfg_opt.as_ref().is_none_or(|c| !c.browser_fillable) {
+        if !item.browser_fillable {
             return ResolvePasskeyResponse::Err(fill_err(
                 &req.id,
                 FillFailureCode::Forbidden,
@@ -2161,7 +2531,7 @@ impl DaemonState {
             ));
         }
 
-        let Some(matched_origin) = item_matching_origin(&item, &req.origin, &matcher) else {
+        let Some(origin_match) = item_matching_origin(&item, &req.origin, &matcher) else {
             return ResolvePasskeyResponse::Err(fill_err(
                 &req.id,
                 FillFailureCode::OriginMismatch,
@@ -2170,34 +2540,39 @@ impl DaemonState {
             ));
         };
 
-        let Some(cap_cfg) = cap_cfg_opt else {
-            return ResolvePasskeyResponse::Err(fill_err(
-                &req.id,
-                FillFailureCode::Forbidden,
-                None,
-                "no browser_fill capability configured",
-            ));
+        let cid = match self.resolve_browser_fill_cap_id(&cfg, cap_cfg_opt.as_ref(), &item) {
+            Ok(cid) => cid,
+            Err(code) => {
+                return ResolvePasskeyResponse::Err(fill_err(
+                    &req.id,
+                    code,
+                    None,
+                    "no browser_fill capability configured",
+                ));
+            }
         };
 
         let binding = BrowserFillBinding {
-            origin: matched_origin.clone(),
+            origin: origin_match.page_origin.clone(),
             item_id: item.id.clone(),
             nonce: req.nonce.clone(),
         };
-        let lease_id_used = if let Ok(cid) = CapId::new(cap_cfg.id.clone()) {
+        let lease_id_used =
             match self.authorize_browser_fill_or_auto(&req.session_id, &cid, &binding) {
                 Ok(s) => s.map(|l| l.summary.lease_id),
                 Err(PolicyError::NeedsApproval(_)) => {
-                    let req_id_opt = match self.request_capability(
+                    let approval_target = format_browser_fill_target(&origin_match, &item.name);
+                    let req_id_opt = match self.request_capability_with_target_display(
                         caller_uid,
                         &req.session_id,
-                        cid,
+                        cid.clone(),
                         CapVerb::BrowserFill,
-                        Some(matched_origin),
+                        Some(origin_match.page_origin.clone()),
                         None,
                         None,
                         Some(1),
                         Some(binding),
+                        Some(approval_target),
                     ) {
                         Ok(RequestOutcome::Pending { request_id, .. }) => Some(request_id),
                         _ => None,
@@ -2217,10 +2592,7 @@ impl DaemonState {
                         &e.to_string(),
                     ));
                 }
-            }
-        } else {
-            None
-        };
+            };
 
         let passkey = item
             .login
@@ -2242,7 +2614,7 @@ impl DaemonState {
             thread_id: req.session_id.clone(),
             caller_uid,
             session_id: req.session_id.clone(),
-            cap_id: cap_cfg.id,
+            cap_id: cid.as_str().to_owned(),
             dest_host: Some(req.origin.clone()),
             method: Some("resolve_passkey".to_owned()),
             path_template: None,
@@ -2262,6 +2634,732 @@ impl DaemonState {
             private_key_pkcs8_b64url: pk.private_key_pkcs8.clone(),
             sign_count: pk.sign_count,
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Local vault backend CRUD, handover manifest/export, and Tier 3 admin approvals
+    // -----------------------------------------------------------------------
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "secret_set carries explicit vault item metadata and secret fields"
+    )]
+    pub fn secret_set(
+        &self,
+        caller_uid: u32,
+        name: String,
+        kind: VaultItemKind,
+        uris: Vec<String>,
+        username: Option<String>,
+        password: Option<String>,
+        totp: Option<String>,
+        secret_value: Option<String>,
+        fields: BTreeMap<String, String>,
+        browser_fillable: Option<bool>,
+    ) -> Result<VaultItemSummary, (DecisionCode, String)> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| (DecisionCode::BrokerDown, "config lock poisoned".to_owned()))?
+            .clone();
+        if cfg.effective_vault_backend() == VaultBackend::Bitwarden {
+            return Err((
+                DecisionCode::Denied,
+                "forbidden: local secret mutations are disabled on bitwarden backend".to_owned(),
+            ));
+        }
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err((
+                DecisionCode::Denied,
+                "secret name must not be empty".to_owned(),
+            ));
+        }
+
+        // Preserve existing item ID if an item with this exact name or id already exists.
+        let existing_id = {
+            let guard = self
+                .vault_store
+                .lock()
+                .map_err(|_| (DecisionCode::BrokerDown, "vault lock poisoned".to_owned()))?;
+            let store = guard.as_ref().ok_or_else(|| {
+                (
+                    DecisionCode::BrokerDown,
+                    "vault is locked; unlock latchd first".to_owned(),
+                )
+            })?;
+            let mut found = None;
+            for meta in store
+                .list_metadata()
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?
+            {
+                if meta.item_id == trimmed_name {
+                    found = Some(meta.item_id);
+                    break;
+                }
+                if let Ok(Some(existing)) = load_cached_item(store, &meta.item_id)
+                    && existing.name == trimmed_name
+                {
+                    found = Some(existing.id.clone());
+                    break;
+                }
+            }
+            found
+        };
+
+        let item_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let rand_id =
+                    random_bytes::<16>().map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+                format!("local-{}", hex::encode(rand_id))
+            }
+        };
+
+        let decrypted_fields: Vec<DecryptedField> = fields
+            .into_iter()
+            .map(|(k, v)| DecryptedField {
+                name: k,
+                value: v,
+                field_type: 1,
+            })
+            .collect();
+
+        let has_login_material = kind == VaultItemKind::Login
+            || username.is_some()
+            || password.is_some()
+            || totp.is_some()
+            || !uris.is_empty();
+        let login = if has_login_material {
+            Some(DecryptedLogin {
+                username,
+                password: password.or_else(|| {
+                    if kind == VaultItemKind::Login {
+                        secret_value.clone()
+                    } else {
+                        None
+                    }
+                }),
+                totp,
+                uris,
+                passkeys: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let notes = if kind == VaultItemKind::Login {
+            None
+        } else {
+            secret_value
+        };
+        let fillable = browser_fillable.unwrap_or(kind == VaultItemKind::Login);
+
+        let item = VaultItem {
+            id: item_id,
+            cipher_type: kind.to_cipher_type(),
+            revision_date: Utc::now().to_rfc3339(),
+            organization_id: None,
+            folder_id: None,
+            collection_ids: Vec::new(),
+            browser_fillable: fillable,
+            name: trimmed_name.to_owned(),
+            notes,
+            login,
+            fields: decrypted_fields,
+        };
+        let summary = vault_item_summary(&item);
+        self.store_vault_item(&item)
+            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: "admin".to_owned(),
+            caller_uid,
+            session_id: "admin".to_owned(),
+            cap_id: "admin.secret_set".to_owned(),
+            dest_host: None,
+            method: Some("secret_set".to_owned()),
+            path_template: Some(summary.id.clone()),
+            header_slot: None,
+            decision: DecisionCode::Ok,
+            lease_id: None,
+            approving_key_id: None,
+        });
+        Ok(summary)
+    }
+
+    pub fn secret_list(&self) -> Result<Vec<VaultItemSummary>, (DecisionCode, String)> {
+        let guard = self
+            .vault_store
+            .lock()
+            .map_err(|_| (DecisionCode::BrokerDown, "vault lock poisoned".to_owned()))?;
+        let store = guard.as_ref().ok_or_else(|| {
+            (
+                DecisionCode::BrokerDown,
+                "vault is locked; unlock latchd first".to_owned(),
+            )
+        })?;
+        let metas = store
+            .list_metadata()
+            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+        let mut items = Vec::with_capacity(metas.len());
+        for meta in metas {
+            if let Ok(Some(item)) = load_cached_item(store, &meta.item_id) {
+                items.push(vault_item_summary(&item));
+            }
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(items)
+    }
+
+    pub fn secret_delete(
+        &self,
+        caller_uid: u32,
+        id_or_name: &str,
+    ) -> Result<String, (DecisionCode, String)> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| (DecisionCode::BrokerDown, "config lock poisoned".to_owned()))?
+            .clone();
+        if cfg.effective_vault_backend() == VaultBackend::Bitwarden {
+            return Err((
+                DecisionCode::Denied,
+                "forbidden: local secret mutations are disabled on bitwarden backend".to_owned(),
+            ));
+        }
+
+        let target_id = {
+            let guard = self
+                .vault_store
+                .lock()
+                .map_err(|_| (DecisionCode::BrokerDown, "vault lock poisoned".to_owned()))?;
+            let store = guard.as_ref().ok_or_else(|| {
+                (
+                    DecisionCode::BrokerDown,
+                    "vault is locked; unlock latchd first".to_owned(),
+                )
+            })?;
+            let metas = store
+                .list_metadata()
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+            let mut exact_id = None;
+            let mut name_matches = Vec::new();
+            for meta in metas {
+                if meta.item_id == id_or_name {
+                    exact_id = Some(meta.item_id);
+                    break;
+                }
+                if let Ok(Some(item)) = load_cached_item(store, &meta.item_id)
+                    && item.name == id_or_name
+                {
+                    name_matches.push(item.id.clone());
+                }
+            }
+            let resolved = if let Some(id) = exact_id {
+                id
+            } else if name_matches.len() == 1 {
+                name_matches
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| (DecisionCode::NoCapability, "secret not found".to_owned()))?
+            } else if name_matches.len() > 1 {
+                return Err((
+                    DecisionCode::Denied,
+                    format!("multiple secrets match name `{id_or_name}`; delete by exact item id"),
+                ));
+            } else {
+                return Err((
+                    DecisionCode::NoCapability,
+                    format!("secret `{id_or_name}` not found"),
+                ));
+            };
+            store
+                .delete_item(&resolved)
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+            resolved
+        };
+
+        self.rebuild_runtime_bindings()
+            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: "admin".to_owned(),
+            caller_uid,
+            session_id: "admin".to_owned(),
+            cap_id: "admin.secret_delete".to_owned(),
+            dest_host: None,
+            method: Some("secret_delete".to_owned()),
+            path_template: Some(target_id.clone()),
+            header_slot: None,
+            decision: DecisionCode::Ok,
+            lease_id: None,
+            approving_key_id: None,
+        });
+        Ok(target_id)
+    }
+
+    pub fn handover_manifest(&self) -> Result<HandoverManifest, (DecisionCode, String)> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| (DecisionCode::BrokerDown, "config lock poisoned".to_owned()))?
+            .clone();
+        let items = self.secret_list()?;
+        let audit_summary = self
+            .audit_verify()
+            .map_err(|e| (DecisionCode::Denied, format!("audit verify failed: {e}")))?;
+        let backup_targets = cfg
+            .backup
+            .as_ref()
+            .map(|b| {
+                b.targets
+                    .iter()
+                    .map(|t| HandoverBackupTargetSummary {
+                        name: t.name().to_owned(),
+                        target_type: t.kind_str().to_owned(),
+                        destination: t.destination_display(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(HandoverManifest {
+            profile: cfg.effective_profile().to_owned(),
+            backend: cfg.effective_vault_backend().as_str().to_owned(),
+            capabilities: self.catalog(),
+            items,
+            audit_entries: audit_summary.entries_verified,
+            audit_head_hash: audit_summary.head_hash,
+            backup_targets,
+        })
+    }
+
+    /// Initiates a Tier 3 single-use hardware-signed approval request through T3 `elevation.sock`.
+    pub fn request_admin_approval(
+        self: &Arc<Self>,
+        caller_uid: u32,
+        action: DestructiveAction,
+        target: String,
+    ) -> Result<(String, i64), (DecisionCode, String)> {
+        if target.trim().is_empty() {
+            return Err((
+                DecisionCode::Denied,
+                "admin approval target must not be empty".to_owned(),
+            ));
+        }
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| (DecisionCode::BrokerDown, "config lock poisoned".to_owned()))?
+            .clone();
+        let cap_id = CapId::new(action.cap_id_str())
+            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+
+        let enrolled_keys = load_verified_enrolled_keys(&cfg).map_err(|e| {
+            (
+                DecisionCode::Denied,
+                format!("cannot verify hardware approvals: {e}"),
+            )
+        })?;
+        let enrolled_ids: Vec<String> = enrolled_keys.into_iter().map(|k| k.key_id).collect();
+        if enrolled_ids.is_empty() {
+            return Err((
+                DecisionCode::Denied,
+                "no enrolled hardware keys found in keys_dir".to_owned(),
+            ));
+        }
+
+        let spec = CapabilityApprovalSpec {
+            id: cap_id.clone(),
+            verb: "admin".to_owned(),
+            target: target.clone(),
+            methods: Vec::new(),
+            lease_ttl_secs: 120,
+            max_uses: 1,
+        };
+        let (payload, canonical_bytes) = build_capability_approval_payload(
+            &cfg,
+            &self.broker_key_id,
+            caller_uid,
+            "admin",
+            spec,
+            enrolled_ids,
+            120,
+        )
+        .map_err(|e| (DecisionCode::Denied, e.to_string()))?;
+
+        let rand_id =
+            random_bytes::<16>().map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+        let request_id = format!("r_{}", hex::encode(rand_id));
+        let expires_at = payload.expires_at;
+        let notify = Arc::new(Notify::new());
+
+        {
+            let mut pending = self
+                .pending_approvals
+                .lock()
+                .map_err(|_| (DecisionCode::BrokerDown, "pending lock poisoned".to_owned()))?;
+            prune_expired_pending(&mut pending);
+            pending.insert(
+                request_id.clone(),
+                PendingApproval {
+                    request_id: request_id.clone(),
+                    kind: PendingApprovalKind::AdminAction {
+                        action,
+                        target: target.clone(),
+                    },
+                    cap_id: cap_id.clone(),
+                    verb: CapVerb::Meta,
+                    session_id: "admin".to_owned(),
+                    caller_uid,
+                    canonical_payload: canonical_bytes.clone(),
+                    expires_at,
+                    lease_ttl_secs: 120,
+                    max_uses: Some(1),
+                    target_scope: Some(target.clone()),
+                    methods: Vec::new(),
+                    fill_binding: None,
+                    resolution: PendingResolution::Pending,
+                    notify,
+                },
+            );
+        }
+
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: "admin".to_owned(),
+            caller_uid,
+            session_id: "admin".to_owned(),
+            cap_id: cap_id.as_str().to_owned(),
+            dest_host: Some(target),
+            method: Some(format!("request_admin_approval:{}", action.as_str())),
+            path_template: None,
+            header_slot: None,
+            decision: DecisionCode::NeedsApproval,
+            lease_id: None,
+            approving_key_id: None,
+        });
+
+        if let Some(relay_sock) = cfg.effective_t3_socket() {
+            let state_clone = Arc::clone(self);
+            let req_id_clone = request_id.clone();
+            let payload_b64url = b64::encode(&canonical_bytes);
+            let wait_secs = expires_at
+                .saturating_sub(Utc::now().timestamp())
+                .clamp(1, 125) as u64;
+            tokio::spawn(async move {
+                let st_for_cb = Arc::clone(&state_clone);
+                let rid_for_cb = req_id_clone.clone();
+                let p_for_cb = payload_b64url.clone();
+                let outcome = exchange_elevation_relay(
+                    &relay_sock,
+                    &payload_b64url,
+                    Duration::from_secs(wait_secs),
+                    move |resp| {
+                        st_for_cb
+                            .deliver_signed_approval_with_outcome(&rid_for_cb, &p_for_cb, &resp)
+                            .map(|_| ())
+                    },
+                )
+                .await;
+                match outcome {
+                    ElevationRelayOutcome::Approved => {}
+                    ElevationRelayOutcome::Denied(reason)
+                    | ElevationRelayOutcome::Cancelled(reason)
+                    | ElevationRelayOutcome::BadSignature(reason) => {
+                        state_clone.deny_pending_approval(&req_id_clone, &reason);
+                    }
+                    ElevationRelayOutcome::Expired(reason) => {
+                        state_clone.expire_pending_approval(&req_id_clone, &reason);
+                    }
+                }
+            });
+        }
+
+        Ok((request_id, expires_at))
+    }
+
+    pub async fn wait_for_admin_approval(
+        &self,
+        request_id: &str,
+        timeout_secs: u64,
+    ) -> Result<(String, String), (DecisionCode, String)> {
+        match self.wait_for_approval(request_id, timeout_secs).await {
+            PendingResolution::AdminApproved {
+                approval_token: Some(tok),
+                approving_key_id,
+            } => Ok((tok, approving_key_id)),
+            PendingResolution::AdminApproved {
+                approval_token: None,
+                ..
+            } => Err((
+                DecisionCode::Denied,
+                "admin approval token was already observed".to_owned(),
+            )),
+            PendingResolution::Approved { .. } => Err((
+                DecisionCode::Denied,
+                "approval request is not an admin approval".to_owned(),
+            )),
+            PendingResolution::Denied(reason) => Err((DecisionCode::Denied, reason)),
+            PendingResolution::Expired
+            | PendingResolution::Pending
+            | PendingResolution::InFlight => Err((
+                DecisionCode::Expired,
+                "admin approval request timed out or expired".to_owned(),
+            )),
+        }
+    }
+
+    /// Atomically verifies and consumes a single-use hardware-signed `approval_token`.
+    pub fn consume_admin_approval(
+        &self,
+        caller_uid: u32,
+        approval_token: &str,
+        expected_action: DestructiveAction,
+        expected_target: &str,
+    ) -> Result<String, (DecisionCode, String)> {
+        if approval_token.is_empty() {
+            return Err((
+                DecisionCode::Denied,
+                "approval_token must not be empty".to_owned(),
+            ));
+        }
+        let presented_hash: [u8; 32] = Sha256::digest(approval_token.as_bytes()).into();
+        let now = Utc::now().timestamp();
+
+        let approving_key_id = {
+            let mut tokens = self.admin_approval_tokens.lock().map_err(|_| {
+                (
+                    DecisionCode::BrokerDown,
+                    "admin approval token lock poisoned".to_owned(),
+                )
+            })?;
+            let mut matched_idx = None;
+            for (idx, row) in tokens.iter().enumerate() {
+                let eq: bool = row.token_hash.ct_eq(&presented_hash).into();
+                if eq {
+                    matched_idx = Some(idx);
+                }
+            }
+            let Some(idx) = matched_idx else {
+                return Err((
+                    DecisionCode::Denied,
+                    "invalid or unknown admin approval token".to_owned(),
+                ));
+            };
+            let Some(row) = tokens.get_mut(idx) else {
+                return Err((
+                    DecisionCode::Denied,
+                    "invalid admin approval token".to_owned(),
+                ));
+            };
+            if row.consumed {
+                return Err((
+                    DecisionCode::Denied,
+                    "admin approval token already consumed".to_owned(),
+                ));
+            }
+            if now >= row.expires_at_unix {
+                row.consumed = true;
+                return Err((
+                    DecisionCode::Expired,
+                    "admin approval token has expired".to_owned(),
+                ));
+            }
+            if row.action != expected_action || row.target != expected_target {
+                return Err((
+                    DecisionCode::Denied,
+                    "admin approval token does not match requested action or target".to_owned(),
+                ));
+            }
+            row.consumed = true;
+            row.approving_key_id.clone()
+        };
+
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: now,
+            thread_id: "admin".to_owned(),
+            caller_uid,
+            session_id: "admin".to_owned(),
+            cap_id: expected_action.cap_id_str().to_owned(),
+            dest_host: Some(expected_target.to_owned()),
+            method: Some(format!(
+                "consume_admin_approval:{}",
+                expected_action.as_str()
+            )),
+            path_template: None,
+            header_slot: None,
+            decision: DecisionCode::Ok,
+            lease_id: None,
+            approving_key_id: Some(approving_key_id.clone()),
+        });
+        Ok(approving_key_id)
+    }
+
+    /// Exports all vault items as JSON encrypted directly to `recipient_age_pubkey` via
+    /// `age -e -r <pubkey>` written `0600` to `output_path` after verifying & consuming a
+    /// Tier 3 `HandoverExport` approval token. Zero plaintext written to disk or returned!
+    pub fn handover_export(
+        &self,
+        caller_uid: u32,
+        approval_token: &str,
+        recipient_age_pubkey: &str,
+        output_path: &Path,
+    ) -> Result<(usize, usize), (DecisionCode, String)> {
+        validate_age_recipient(recipient_age_pubkey)
+            .map_err(|e| (DecisionCode::Denied, e.to_string()))?;
+
+        let approving_key_id = self.consume_admin_approval(
+            caller_uid,
+            approval_token,
+            DestructiveAction::HandoverExport,
+            recipient_age_pubkey,
+        )?;
+
+        let (profile, age_bin) = {
+            let cfg = self
+                .config
+                .read()
+                .map_err(|_| (DecisionCode::BrokerDown, "config lock poisoned".to_owned()))?;
+            (
+                cfg.effective_profile().to_owned(),
+                cfg.daemon
+                    .age_bin
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("age")),
+            )
+        };
+
+        let items = {
+            let guard = self
+                .vault_store
+                .lock()
+                .map_err(|_| (DecisionCode::BrokerDown, "vault lock poisoned".to_owned()))?;
+            let store = guard.as_ref().ok_or_else(|| {
+                (
+                    DecisionCode::BrokerDown,
+                    "vault is locked; unlock latchd first".to_owned(),
+                )
+            })?;
+            let metas = store
+                .list_metadata()
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+            let mut out = Vec::with_capacity(metas.len());
+            for meta in metas {
+                if let Ok(Some(item)) = load_cached_item(store, &meta.item_id) {
+                    out.push(item);
+                }
+            }
+            out
+        };
+        let item_count = items.len();
+        let bundle = serde_json::json!({
+            "format_version": 1,
+            "profile": profile,
+            "exported_at": Utc::now().to_rfc3339(),
+            "items": items,
+        });
+        let mut plaintext = serde_json::to_vec(&bundle)
+            .map_err(|e| (DecisionCode::BrokerDown, format!("serialize failed: {e}")))?;
+
+        let mut child = Command::new(&age_bin)
+            .arg("-e")
+            .arg("-r")
+            .arg(recipient_age_pubkey)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                plaintext.zeroize();
+                (
+                    DecisionCode::BrokerDown,
+                    format!("failed spawning `age`: {e}"),
+                )
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let write_res = stdin.write_all(&plaintext);
+            drop(stdin);
+            plaintext.zeroize();
+            if let Err(e) = write_res {
+                let _ = child.wait();
+                return Err((
+                    DecisionCode::BrokerDown,
+                    format!("failed piping handover JSON to `age`: {e}"),
+                ));
+            }
+        } else {
+            plaintext.zeroize();
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            (
+                DecisionCode::BrokerDown,
+                format!("failed waiting for `age`: {e}"),
+            )
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err((
+                DecisionCode::BrokerDown,
+                format!("`age` encryption failed: {}", stderr.trim()),
+            ));
+        }
+
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+        }
+        let rand_suffix = hex::encode(
+            random_bytes::<8>().map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?,
+        );
+        let mut tmp_os = output_path.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{rand_suffix}"));
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+            file.write_all(&output.stdout)
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+        }
+        std::fs::rename(&tmp_path, output_path)
+            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
+
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: "admin".to_owned(),
+            caller_uid,
+            session_id: "admin".to_owned(),
+            cap_id: DestructiveAction::HandoverExport.cap_id_str().to_owned(),
+            dest_host: Some(recipient_age_pubkey.to_owned()),
+            method: Some("handover_export".to_owned()),
+            path_template: Some(output_path.display().to_string()),
+            header_slot: None,
+            decision: DecisionCode::Ok,
+            lease_id: None,
+            approving_key_id: Some(approving_key_id),
+        });
+        Ok((item_count, output.stdout.len()))
+    }
+
+    pub fn trigger_shutdown(&self) {
+        self.shutdown_notify.notify_waiters();
     }
 }
 
@@ -2648,31 +3746,88 @@ fn item_matching_origin(
     item: &VaultItem,
     requested_origin: &str,
     matcher: &OriginMatcher,
-) -> Option<String> {
+) -> Option<OriginMatch> {
     let login = item.login.as_ref()?;
+    let mut base_domain_match: Option<OriginMatch> = None;
     for uri in &login.uris {
-        let origin_only = extract_origin_from_uri(uri);
-        if matcher
-            .verify_exact_origin(&origin_only, requested_origin)
-            .is_ok()
-        {
-            return Some(origin_only);
+        if let Ok(m) = matcher.match_credential_uri(uri, requested_origin) {
+            match m.match_kind {
+                OriginMatchKind::Exact => return Some(m),
+                OriginMatchKind::BaseDomain { .. } => {
+                    if base_domain_match.is_none() {
+                        base_domain_match = Some(m);
+                    }
+                }
+            }
         }
     }
-    None
+    base_domain_match
 }
 
-fn extract_origin_from_uri(raw: &str) -> String {
-    let Ok(parsed) = url::Url::parse(raw) else {
-        return raw.to_owned();
+fn format_browser_fill_target(origin_match: &OriginMatch, item_name: &str) -> String {
+    match &origin_match.match_kind {
+        OriginMatchKind::Exact => format!("{} (item: {item_name})", origin_match.page_origin),
+        OriginMatchKind::BaseDomain { registrable_domain } => format!(
+            "{} (item: {item_name}, via {registrable_domain})",
+            origin_match.page_origin
+        ),
+    }
+}
+
+fn dynamic_vault_cap_id(item_id: &str) -> Result<CapId, PolicyError> {
+    let sanitized: String = item_id
+        .bytes()
+        .take(64)
+        .map(|b| {
+            let low = b.to_ascii_lowercase();
+            if low.is_ascii_lowercase() || low.is_ascii_digit() || low == b'-' || low == b'_' {
+                low as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let suffix = if sanitized.is_empty() {
+        "item"
+    } else {
+        sanitized.as_str()
     };
-    let scheme = parsed.scheme();
-    let Some(host) = parsed.host_str() else {
-        return raw.to_owned();
-    };
-    match parsed.port() {
-        Some(p) => format!("{scheme}://{host}:{p}"),
-        None => format!("{scheme}://{host}"),
+    CapId::new(format!("betake.vault.{suffix}")).map_err(|_| PolicyError::Rng)
+}
+
+fn dynamic_browser_fill_tier(item: &VaultItem) -> ApprovalTier {
+    let auto_opt_in = item.fields.iter().any(|f| {
+        f.name.trim().eq_ignore_ascii_case("latch.approval_tier")
+            && f.value.trim().eq_ignore_ascii_case("auto")
+    });
+    if auto_opt_in {
+        ApprovalTier::Auto
+    } else {
+        ApprovalTier::SignedApproval
+    }
+}
+
+fn is_internal_latch_field(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("latch.browser_fillable")
+        || trimmed.eq_ignore_ascii_case("latch.approval_tier")
+}
+
+fn vault_item_summary(item: &VaultItem) -> VaultItemSummary {
+    let kind = VaultItemKind::from_cipher_type(item.cipher_type, item.login.is_some());
+    let uris = item
+        .login
+        .as_ref()
+        .map(|l| l.uris.clone())
+        .unwrap_or_default();
+    let field_names = item.fields.iter().map(|f| f.name.clone()).collect();
+    VaultItemSummary {
+        id: item.id.clone(),
+        name: item.name.clone(),
+        kind,
+        uris,
+        field_names,
+        browser_fillable: item.browser_fillable,
     }
 }
 

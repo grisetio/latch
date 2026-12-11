@@ -52,11 +52,29 @@ impl ClientConfig {
     }
 }
 
+pub type UserKey = SymmetricKey;
+
+pub struct SyncResult {
+    pub report: SyncReport,
+    pub user_key: UserKey,
+}
+
+impl std::fmt::Debug for SyncResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncResult")
+            .field("report", &self.report)
+            .field("user_key", &self.user_key)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SyncOptions {
     /// Strict collection ID allowlist. Only ciphers belonging to at least one
     /// listed collection are decrypted and persisted into the local `VaultStore`.
     pub allowed_collection_ids: HashSet<String>,
+    /// Optional decrypted collection name filter (matches any org collection whose decrypted name equals this).
+    pub collection_name: Option<String>,
 }
 
 pub struct BitwardenClient {
@@ -221,6 +239,57 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
+    /// Authenticates with `grant_type=client_credentials` using a fresh local bearer token and
+    /// fetches `GET /api/sync` without mutating `self` or requiring a master password.
+    pub async fn fetch_sync_with_client_credentials(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<SyncResponse, BitwardenError> {
+        let token_url = format!("{}/identity/connect/token", self.config.base_url);
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("scope", "api"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("deviceType", self.config.device_type.as_str()),
+            ("deviceIdentifier", self.config.device_identifier.as_str()),
+            ("deviceName", self.config.device_name.as_str()),
+        ];
+        let token_resp = self
+            .http
+            .post(&token_url)
+            .headers(self.standard_headers(None))
+            .form(&form)
+            .send()
+            .await?;
+        let token: TokenResponse = parse_json_response(token_resp).await?;
+
+        let mut headers = self.standard_headers(None);
+        let value = HeaderValue::from_str(&format!("Bearer {}", token.access_token))
+            .map_err(|_| BitwardenError::Unauthenticated)?;
+        headers.insert(AUTHORIZATION, value);
+
+        let sync_url = format!("{}/api/sync", self.config.base_url);
+        let resp = self.http.get(&sync_url).headers(headers).send().await?;
+        parse_json_response(resp).await
+    }
+
+    /// Syncs using `grant_type=client_credentials` + an already-derived `UserKey` (zero master password!).
+    pub async fn sync_with_user_key(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        user_key: &UserKey,
+        store: &VaultStore,
+        options: &SyncOptions,
+    ) -> Result<SyncReport, BitwardenError> {
+        let sync = self
+            .fetch_sync_with_client_credentials(client_id, client_secret)
+            .await?;
+        Self::apply_sync_response_with_user_key(&sync, user_key, store, options)
+    }
+
     /// Fetches `/api/sync`, decrypts user key, org keys, folders, collections, and in-scope
     /// v1/v2 ciphers, and writes them encrypted at rest into `store`.
     pub async fn sync_into_store(
@@ -229,8 +298,22 @@ impl BitwardenClient {
         store: &VaultStore,
         options: &SyncOptions,
     ) -> Result<SyncReport, BitwardenError> {
+        let res = self
+            .sync_into_store_returning_user_key(master_key, store, options)
+            .await?;
+        Ok(res.report)
+    }
+
+    /// Same as `sync_into_store`, also returning the derived `UserKey` so callers can cache
+    /// it for subsequent passwordless `sync_with_user_key` refreshes.
+    pub async fn sync_into_store_returning_user_key(
+        &self,
+        master_key: &SecretBytes,
+        store: &VaultStore,
+        options: &SyncOptions,
+    ) -> Result<SyncResult, BitwardenError> {
         let sync = self.fetch_sync().await?;
-        Self::apply_sync_response(&sync, master_key, store, options)
+        Self::apply_sync_response_returning_user_key(&sync, master_key, store, options)
     }
 
     /// Decrypts a fetched `SyncResponse` and writes all in-scope items into `store` synchronously.
@@ -240,8 +323,30 @@ impl BitwardenClient {
         store: &VaultStore,
         options: &SyncOptions,
     ) -> Result<SyncReport, BitwardenError> {
-        let user_key = unlock_user_key(master_key, &sync.profile.key)?;
+        let res = Self::apply_sync_response_returning_user_key(sync, master_key, store, options)?;
+        Ok(res.report)
+    }
 
+    /// Decrypts a fetched `SyncResponse`, returning both the `SyncReport` and derived `UserKey`.
+    pub fn apply_sync_response_returning_user_key(
+        sync: &SyncResponse,
+        master_key: &SecretBytes,
+        store: &VaultStore,
+        options: &SyncOptions,
+    ) -> Result<SyncResult, BitwardenError> {
+        let user_key = unlock_user_key(master_key, &sync.profile.key)?;
+        let report = Self::apply_sync_response_with_user_key(sync, &user_key, store, options)?;
+        Ok(SyncResult { report, user_key })
+    }
+
+    /// Decrypts a fetched `SyncResponse` using an already-derived `UserKey` (zero master password!)
+    /// and writes all in-scope items into `store` synchronously.
+    pub fn apply_sync_response_with_user_key(
+        sync: &SyncResponse,
+        user_key: &UserKey,
+        store: &VaultStore,
+        options: &SyncOptions,
+    ) -> Result<SyncReport, BitwardenError> {
         let rsa_private_key = match &sync.profile.private_key {
             Some(enc_priv) => {
                 let der = user_key.decrypt(enc_priv)?;
@@ -279,15 +384,21 @@ impl BitwardenClient {
         // Verify folder and collection encryption integrity as part of sync.
         let mut folders_decrypted = 0usize;
         for folder in &sync.folders {
-            let _ = decrypt_utf8(&user_key, &folder.name)?;
+            let _ = decrypt_utf8(user_key, &folder.name)?;
             folders_decrypted += 1;
         }
         let mut collections_decrypted = 0usize;
+        let mut effective_collection_ids = options.allowed_collection_ids.clone();
         for col in &sync.collections {
             let key = org_keys
                 .get(&col.organization_id)
                 .ok_or_else(|| BitwardenError::MissingOrgKey(col.organization_id.clone()))?;
-            let _ = decrypt_utf8(key, &col.name)?;
+            let decrypted_name = decrypt_utf8(key, &col.name)?;
+            if let Some(target_name) = &options.collection_name
+                && decrypted_name == *target_name
+            {
+                effective_collection_ids.insert(col.id.clone());
+            }
             collections_decrypted += 1;
         }
 
@@ -306,7 +417,7 @@ impl BitwardenClient {
             let in_scope = cipher
                 .collection_ids
                 .iter()
-                .any(|cid| options.allowed_collection_ids.contains(cid));
+                .any(|cid| effective_collection_ids.contains(cid));
             if !in_scope {
                 items_skipped_out_of_scope += 1;
                 continue;
@@ -316,7 +427,7 @@ impl BitwardenClient {
                 Some(org_id) => org_keys
                     .get(org_id)
                     .ok_or_else(|| BitwardenError::MissingOrgKey(org_id.clone()))?,
-                None => &user_key,
+                None => user_key,
             };
 
             let item = decrypt_cipher(cipher, base_key)?;
@@ -539,7 +650,7 @@ fn decrypt_cipher(
         })?;
         let pt = decrypt_v2_data_envelope(parent_key, wrapped_key, cipher.id.as_bytes(), data_env)?;
         let mut payload: V2CipherDataPayload = serde_json::from_slice(pt.as_slice())?;
-        let browser_fillable = has_browser_fillable_tag(&payload.fields);
+        let browser_fillable = is_browser_fillable(cipher.cipher_type, &payload.fields);
         return Ok(VaultItem {
             id: cipher.id.clone(),
             cipher_type: cipher.cipher_type,
@@ -581,7 +692,7 @@ fn decrypt_cipher(
     for field in &cipher.fields {
         fields.push(decrypt_field(eff_key, field)?);
     }
-    let browser_fillable = has_browser_fillable_tag(&fields);
+    let browser_fillable = is_browser_fillable(cipher.cipher_type, &fields);
 
     Ok(VaultItem {
         id: cipher.id.clone(),
@@ -668,10 +779,25 @@ fn decrypt_utf8(key: &SymmetricKey, enc: &str) -> Result<String, BitwardenError>
     String::from_utf8(bytes.into_vec()).map_err(|_| BitwardenError::InvalidUtf8)
 }
 
-fn has_browser_fillable_tag(fields: &[DecryptedField]) -> bool {
-    fields.iter().any(|f| {
-        f.name.eq_ignore_ascii_case(BROWSER_FILLABLE_FIELD) && f.value.eq_ignore_ascii_case("true")
-    })
+/// Login items (`cipher_type == 1`) are browser-fillable by default UNLESS custom field
+/// `latch.browser_fillable` is explicitly `"false"` (case-insensitive, trimmed).
+/// Non-Login items (Secure Notes, Cards, Identities) are NOT browser-fillable unless
+/// custom field `latch.browser_fillable` is explicitly `"true"` (case-insensitive, trimmed).
+pub fn is_browser_fillable(cipher_type: u8, fields: &[DecryptedField]) -> bool {
+    if let Some(explicit) = fields
+        .iter()
+        .rev()
+        .find(|f| f.name.trim().eq_ignore_ascii_case(BROWSER_FILLABLE_FIELD))
+    {
+        let val = explicit.value.trim();
+        if val.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if val.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    cipher_type == 1
 }
 
 async fn parse_json_response<T: serde::de::DeserializeOwned>(

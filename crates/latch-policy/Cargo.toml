@@ -14,6 +14,7 @@ getrandom.workspace = true
 hex.workspace = true
 latch-protocol.workspace = true
 percent-encoding.workspace = true
+psl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

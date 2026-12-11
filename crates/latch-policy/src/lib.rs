@@ -14,6 +14,6 @@ pub use cap_table::{
 };
 pub use error::PolicyError;
 pub use matcher::{
-    HttpPolicyRule, HttpRequestTarget, InjectionSlot, MatchError, OriginMatcher, OriginPolicy,
-    match_http_request,
+    HttpPolicyRule, HttpRequestTarget, InjectionSlot, MatchError, OriginMatch, OriginMatchKind,
+    OriginMatcher, OriginPolicy, ParsedOrigin, match_http_request,
 };

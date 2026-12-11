@@ -1,0 +1,1312 @@
+//! Built-in multi-target encrypted backup engine (`ssh`, `rclone`, `local`) with
+//! in-process restore verification, strict PQ-only `age` header checks, hash verification,
+//! and Tier 3 hardware-signed approval for `prune` and `purge`.
+
+use crate::client::send_admin_request;
+use crate::profile::{request_and_consume_hardware_approval, resolve_config_path};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use latch_crypto::random_bytes;
+use latch_crypto::store::{BackupKey, VaultMasterKey, VaultStore};
+use latch_daemon::{BackupTargetConfig, DaemonConfig, validate_pq_age_recipient};
+use latch_protocol::{AdminRequest, BackupMaterial, DecisionCode, DestructiveAction};
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use zeroize::Zeroize as _;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TargetStampInventory {
+    pub target_name: String,
+    pub target_type: String,
+    pub destination: String,
+    pub stamps: Vec<BackupStampEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BackupStampEntry {
+    pub stamp: String,
+    pub has_backup: bool,
+    pub has_key_age: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct UploadedTargetResult {
+    target_name: String,
+    target_type: String,
+    backup_dest: String,
+    key_dest: String,
+    backup_sha256: String,
+    key_sha256: String,
+}
+
+fn backup_prefix(profile: &str) -> String {
+    format!("latch-vault-{profile}-")
+}
+
+fn backup_filenames(profile: &str, stamp: &str) -> (String, String) {
+    let prefix = backup_prefix(profile);
+    (
+        format!("{prefix}{stamp}.backup"),
+        format!("{prefix}{stamp}.key.age"),
+    )
+}
+
+pub fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Pure-Rust RFC 1321 MD5 digest for `rclone hashsum md5` fallback (e.g. Google Drive remotes
+/// that do not expose SHA-256). Used solely for upload integrity checks, never for security.
+pub fn md5_hex(data: &[u8]) -> String {
+    const SHIFTS: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let off = i * 4;
+            let b = chunk.get(off..off + 4).unwrap_or(&[0, 0, 0, 0]);
+            *word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(SHIFTS[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    hex::encode(out)
+}
+
+/// Verifies an `age` file header contains ONLY post-quantum recipient stanzas
+/// (rejecting `X25519`, `piv-p256`, `scrypt`, `ssh-rsa`, `ssh-ed25519`, or empty stanzas).
+pub fn verify_age_pq_only_header(age_bytes: &[u8]) -> Result<(), String> {
+    // Parse ASCII lines up to the `--- ` MAC header delimiter.
+    let mut header_end = None;
+    let mut offset = 0usize;
+    let mut lines: Vec<&str> = Vec::new();
+    while offset < age_bytes.len() {
+        let slice = age_bytes.get(offset..).unwrap_or(&[]);
+        let nl_pos = slice.iter().position(|b| *b == b'\n');
+        let line_bytes = match nl_pos {
+            Some(pos) => slice.get(..pos).unwrap_or(&[]),
+            None => slice,
+        };
+        let line = std::str::from_utf8(line_bytes)
+            .map_err(|_| "age header contains non-UTF-8 bytes".to_owned())?;
+        lines.push(line);
+        if line.starts_with("--- ") {
+            header_end = Some(offset + line_bytes.len());
+            break;
+        }
+        match nl_pos {
+            Some(pos) => offset += pos + 1,
+            None => break,
+        }
+    }
+
+    if header_end.is_none() {
+        return Err("age header missing `--- ` MAC delimiter".to_owned());
+    }
+    if lines.first().copied() != Some("age-encryption.org/v1") {
+        return Err("age file missing `age-encryption.org/v1` magic header".to_owned());
+    }
+
+    let mut stanza_count = 0usize;
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("-> ") {
+            stanza_count += 1;
+            let stanza_type = rest.split_whitespace().next().unwrap_or("");
+            let lower = stanza_type.to_ascii_lowercase();
+            let forbidden = matches!(
+                lower.as_str(),
+                "x25519" | "piv-p256" | "scrypt" | "ssh-rsa" | "ssh-ed25519"
+            ) || lower.starts_with("ssh-");
+            let is_pq = lower.starts_with("mlkem") || lower.contains("pq");
+            if forbidden || !is_pq {
+                return Err(format!(
+                    "age header contains non-post-quantum stanza `{stanza_type}`"
+                ));
+            }
+        }
+    }
+
+    if stanza_count == 0 {
+        return Err("age header contains no recipient stanzas".to_owned());
+    }
+    Ok(())
+}
+
+fn select_targets<'a>(
+    targets: &'a [BackupTargetConfig],
+    filter_name: Option<&str>,
+) -> Result<Vec<&'a BackupTargetConfig>, String> {
+    if targets.is_empty() {
+        return Err("no `[backup].targets` configured".to_owned());
+    }
+    if let Some(name) = filter_name {
+        let found: Vec<&BackupTargetConfig> = targets.iter().filter(|t| t.name() == name).collect();
+        if found.is_empty() {
+            return Err(format!("backup target `{name}` not found in config"));
+        }
+        return Ok(found);
+    }
+    Ok(targets.iter().collect())
+}
+
+fn create_tempdir_0700() -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("failed creating temp dir: {e}"))?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("failed setting 0700 on temp dir: {e}"))?;
+    Ok(dir)
+}
+
+fn write_0600_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("failed creating `{}`: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("failed syncing `{}`: {e}", path.display()))?;
+    Ok(())
+}
+
+fn age_encrypt_to_pq_recipient(recipient: &str, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    validate_pq_age_recipient(recipient).map_err(|e| e.to_string())?;
+    let mut child = Command::new("age")
+        .arg("-e")
+        .arg("-r")
+        .arg(recipient)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed spawning `age -e`: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(plaintext)
+            .map_err(|e| format!("failed writing to `age` stdin: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for `age`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`age -e` failed (status {}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    verify_age_pq_only_header(&output.stdout)?;
+    Ok(output.stdout)
+}
+
+fn age_decrypt_with_identity(
+    identity_path: &Path,
+    ciphertext_path: &Path,
+) -> Result<Vec<u8>, String> {
+    let output = Command::new("age")
+        .arg("-d")
+        .arg("-i")
+        .arg(identity_path)
+        .arg(ciphertext_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed spawning `age -d`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`age -d` failed (status {}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+pub fn backup_run(
+    explicit_config: Option<&Path>,
+    explicit_admin_sock: Option<&Path>,
+    profile: &str,
+    target_filter: Option<&str>,
+    json_mode: bool,
+) -> Result<(), String> {
+    let cfg_path = resolve_config_path(explicit_config, profile)?;
+    let cfg = DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+    let eff_profile = cfg.effective_profile().to_owned();
+    let backup_cfg = cfg.backup.as_ref().ok_or_else(|| {
+        format!(
+            "no `[backup]` section configured in `{}`",
+            cfg_path.display()
+        )
+    })?;
+    validate_pq_age_recipient(&backup_cfg.recipient).map_err(|e| e.to_string())?;
+    let targets = select_targets(&backup_cfg.targets, target_filter)?;
+
+    let admin_sock = explicit_admin_sock
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
+
+    // 1. Generate 32 random bytes in RAM (zeroized on drop)
+    let mut raw_key = random_bytes::<32>().map_err(|e| e.to_string())?;
+    let mut raw_key_b64 = URL_SAFE_NO_PAD.encode(raw_key);
+
+    // 2. Create 0700 tempdir and export encrypted backup via admin.sock
+    let tmp = create_tempdir_0700()?;
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let (backup_name, key_name) = backup_filenames(&eff_profile, &stamp);
+    let local_backup_path = tmp.path().join(&backup_name);
+    let local_key_path = tmp.path().join(&key_name);
+
+    let export_resp = send_admin_request(
+        &admin_sock,
+        AdminRequest::Backup {
+            output_path: local_backup_path.display().to_string(),
+            material: BackupMaterial {
+                passphrase: None,
+                raw_key_b64url: Some(raw_key_b64.clone()),
+            },
+        },
+    )
+    .map_err(|e| {
+        raw_key.zeroize();
+        raw_key_b64.zeroize();
+        format!("admin.sock backup export failed: {e}")
+    })?;
+    if export_resp.code != DecisionCode::Ok {
+        raw_key.zeroize();
+        raw_key_b64.zeroize();
+        return Err(format!(
+            "vault backup export refused ({}): {}",
+            export_resp.code,
+            export_resp.message.as_deref().unwrap_or("unknown error")
+        ));
+    }
+
+    // 3. Restore-verify the .backup file directly in-process against a fresh VaultStore!
+    let backup_bytes = std::fs::read(&local_backup_path).map_err(|e| {
+        raw_key.zeroize();
+        raw_key_b64.zeroize();
+        format!("failed reading exported backup: {e}")
+    })?;
+    let verify_mk = VaultMasterKey::generate().map_err(|e| e.to_string())?;
+    let verify_store = VaultStore::open_in_memory(verify_mk).map_err(|e| e.to_string())?;
+    let restored_count = verify_store
+        .import_encrypted_backup(&backup_bytes, &BackupKey::RawKey(raw_key))
+        .map_err(|e| {
+            raw_key.zeroize();
+            raw_key_b64.zeroize();
+            format!("in-process restore verification FAILED: {e}")
+        })?;
+    let min_items = backup_cfg.min_items.unwrap_or_else(|| {
+        cfg.capabilities
+            .iter()
+            .filter(|c| c.vault_item_id.is_some())
+            .count()
+    });
+    if restored_count < min_items {
+        raw_key.zeroize();
+        raw_key_b64.zeroize();
+        return Err(format!(
+            "restore verification failed: restored {restored_count} items, expected at least {min_items}"
+        ));
+    }
+
+    // 4. Wrap recovery key with PQ-only `age -e -r <recipient>` and verify header!
+    let mut key_payload = format!("{raw_key_b64}\n").into_bytes();
+    let wrapped_key_res = age_encrypt_to_pq_recipient(&backup_cfg.recipient, &key_payload);
+    key_payload.zeroize();
+    raw_key.zeroize();
+    raw_key_b64.zeroize();
+    let wrapped_key_bytes = wrapped_key_res?;
+    write_0600_file(&local_key_path, &wrapped_key_bytes)?;
+
+    let backup_sha256 = sha256_hex(&backup_bytes);
+    let backup_md5 = md5_hex(&backup_bytes);
+    let key_sha256 = sha256_hex(&wrapped_key_bytes);
+    let key_md5 = md5_hex(&wrapped_key_bytes);
+
+    // 5. Upload both files to every selected target and verify integrity!
+    let mut results = Vec::with_capacity(targets.len());
+    let mut failures = Vec::new();
+    for target in targets {
+        match upload_pair_to_target(
+            target,
+            &local_backup_path,
+            &backup_name,
+            &backup_bytes,
+            &backup_sha256,
+            &backup_md5,
+            &local_key_path,
+            &key_name,
+            &wrapped_key_bytes,
+            &key_sha256,
+            &key_md5,
+        ) {
+            Ok((b_dest, k_dest)) => {
+                results.push(UploadedTargetResult {
+                    target_name: target.name().to_owned(),
+                    target_type: target.kind_str().to_owned(),
+                    backup_dest: b_dest,
+                    key_dest: k_dest,
+                    backup_sha256: backup_sha256.clone(),
+                    key_sha256: key_sha256.clone(),
+                });
+            }
+            Err(e) => failures.push(format!("target `{}` failed: {e}", target.name())),
+        }
+    }
+
+    let summary = serde_json::json!({
+        "profile": eff_profile,
+        "stamp": stamp,
+        "items_restored_verified": restored_count,
+        "min_items": min_items,
+        "uploads": results,
+        "failures": failures,
+    });
+    if json_mode {
+        if let Ok(s) = serde_json::to_string_pretty(&summary) {
+            println!("{s}");
+        }
+    } else {
+        println!("backup `{stamp}` restore-verified ({restored_count} items >= {min_items})");
+        for r in &results {
+            println!(
+                "  [ok] {} ({}): {} (sha256={}) & {} (sha256={})",
+                r.target_name,
+                r.target_type,
+                r.backup_dest,
+                r.backup_sha256,
+                r.key_dest,
+                r.key_sha256
+            );
+        }
+        for f in &failures {
+            eprintln!("  [fail] {f}");
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upload helper takes local paths, bytes, and precomputed sha256/md5 digests for both files"
+)]
+fn upload_pair_to_target(
+    target: &BackupTargetConfig,
+    backup_local: &Path,
+    backup_name: &str,
+    backup_bytes: &[u8],
+    backup_sha256: &str,
+    backup_md5: &str,
+    key_local: &Path,
+    key_name: &str,
+    key_bytes: &[u8],
+    key_sha256: &str,
+    key_md5: &str,
+) -> Result<(String, String), String> {
+    match target {
+        BackupTargetConfig::Local { path, .. } => {
+            std::fs::create_dir_all(path).map_err(|e| {
+                format!("failed creating local target dir `{}`: {e}", path.display())
+            })?;
+            let b_dest = upload_local_atomic(path, backup_name, backup_bytes, backup_sha256)?;
+            let k_dest = upload_local_atomic(path, key_name, key_bytes, key_sha256)?;
+            Ok((b_dest.display().to_string(), k_dest.display().to_string()))
+        }
+        BackupTargetConfig::Ssh {
+            host, remote_dir, ..
+        } => {
+            let mkdir_cmd = format!("install -d -m 0700 {}", shell_single_quote(remote_dir));
+            run_ssh_command(host, &mkdir_cmd, None)?;
+            let b_dest =
+                upload_ssh_atomic(host, remote_dir, backup_name, backup_bytes, backup_sha256)?;
+            let k_dest = upload_ssh_atomic(host, remote_dir, key_name, key_bytes, key_sha256)?;
+            Ok((b_dest, k_dest))
+        }
+        BackupTargetConfig::Rclone { remote, .. } => {
+            let b_dest = upload_rclone_verified(
+                remote,
+                backup_local,
+                backup_name,
+                backup_sha256,
+                backup_md5,
+            )?;
+            let k_dest = upload_rclone_verified(remote, key_local, key_name, key_sha256, key_md5)?;
+            Ok((b_dest, k_dest))
+        }
+    }
+}
+
+fn upload_local_atomic(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<PathBuf, String> {
+    let suffix = hex::encode(random_bytes::<8>().map_err(|e| e.to_string())?);
+    let tmp_path = dir.join(format!(".{filename}.tmp.{suffix}"));
+    let final_path = dir.join(filename);
+    write_0600_file(&tmp_path, bytes)?;
+    std::fs::rename(&tmp_path, &final_path)
+        .map_err(|e| format!("failed renaming `{}`: {e}", final_path.display()))?;
+    let readback = std::fs::read(&final_path)
+        .map_err(|e| format!("failed reading back `{}`: {e}", final_path.display()))?;
+    let actual = sha256_hex(&readback);
+    if actual != expected_sha256 {
+        return Err(format!(
+            "local SHA-256 mismatch on `{}`: expected {expected_sha256}, got {actual}",
+            final_path.display()
+        ));
+    }
+    Ok(final_path)
+}
+
+fn run_ssh_command(
+    host: &str,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("--").arg(host).arg(remote_cmd);
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning `ssh` for `{host}`: {e}"))?;
+    if let Some(data) = stdin_bytes
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(data)
+            .map_err(|e| format!("failed writing stdin to `ssh`: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for `ssh`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "ssh command on `{host}` failed (status {}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn upload_ssh_atomic(
+    host: &str,
+    remote_dir: &str,
+    filename: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+) -> Result<String, String> {
+    let dir_clean = remote_dir.trim_end_matches('/');
+    let suffix = hex::encode(random_bytes::<8>().map_err(|e| e.to_string())?);
+    let tmp_remote = format!("{dir_clean}/.{filename}.tmp.{suffix}");
+    let final_remote = format!("{dir_clean}/{filename}");
+    let q_tmp = shell_single_quote(&tmp_remote);
+    let q_final = shell_single_quote(&final_remote);
+    let script = format!(
+        "umask 077 && cat > {q_tmp} && chmod 600 {q_tmp} && mv -f {q_tmp} {q_final} && (sha256sum {q_final} 2>/dev/null || shasum -a 256 {q_final})"
+    );
+    let stdout = run_ssh_command(host, &script, Some(bytes))?;
+    let stdout_str = String::from_utf8_lossy(&stdout);
+    let actual = stdout_str
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if actual != expected_sha256 {
+        return Err(format!(
+            "remote SHA-256 mismatch on `{host}:{final_remote}`: expected {expected_sha256}, got `{actual}`"
+        ));
+    }
+    Ok(format!("{host}:{final_remote}"))
+}
+
+fn upload_rclone_verified(
+    remote: &str,
+    local_path: &Path,
+    filename: &str,
+    expected_sha256: &str,
+    expected_md5: &str,
+) -> Result<String, String> {
+    let base = remote.trim_end_matches('/');
+    let dest = format!("{base}/{filename}");
+
+    let copy_out = Command::new("rclone")
+        .arg("copyto")
+        .arg(local_path)
+        .arg(&dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed spawning `rclone copyto`: {e}"))?;
+    if !copy_out.status.success() {
+        let stderr = String::from_utf8_lossy(&copy_out.stderr);
+        return Err(format!(
+            "`rclone copyto` to `{dest}` failed (status {}): {}",
+            copy_out.status,
+            stderr.trim()
+        ));
+    }
+
+    // Try SHA-256 first, fall back to MD5 when remote (e.g. Google Drive) does not support SHA-256.
+    if let Some(remote_sha) = rclone_hashsum("sha256", &dest) {
+        if remote_sha.eq_ignore_ascii_case(expected_sha256) {
+            return Ok(dest);
+        }
+        return Err(format!(
+            "rclone SHA-256 mismatch on `{dest}`: expected {expected_sha256}, got {remote_sha}"
+        ));
+    }
+    if let Some(remote_md5) = rclone_hashsum("md5", &dest) {
+        if remote_md5.eq_ignore_ascii_case(expected_md5) {
+            return Ok(dest);
+        }
+        return Err(format!(
+            "rclone MD5 mismatch on `{dest}`: expected {expected_md5}, got {remote_md5}"
+        ));
+    }
+    Err(format!(
+        "rclone hash verification failed on `{dest}` (neither sha256 nor md5 supported/returned)"
+    ))
+}
+
+fn rclone_hashsum(alg: &str, dest: &str) -> Option<String> {
+    let out = Command::new("rclone")
+        .args(["hashsum", alg, dest])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let expected_len = if alg == "sha256" { 64 } else { 32 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let token = text.split_whitespace().next()?;
+    if token.len() == expected_len && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn list_target_filenames(target: &BackupTargetConfig) -> Result<Vec<String>, String> {
+    match target {
+        BackupTargetConfig::Local { path, .. } => {
+            if !path.exists() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            let entries = std::fs::read_dir(path)
+                .map_err(|e| format!("failed listing `{}`: {e}", path.display()))?;
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    out.push(name.to_owned());
+                }
+            }
+            Ok(out)
+        }
+        BackupTargetConfig::Ssh {
+            host, remote_dir, ..
+        } => {
+            let cmd = format!(
+                "ls -1 {} 2>/dev/null || true",
+                shell_single_quote(remote_dir)
+            );
+            let out = run_ssh_command(host, &cmd, None)?;
+            Ok(String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect())
+        }
+        BackupTargetConfig::Rclone { remote, .. } => {
+            let out = Command::new("rclone")
+                .args(["lsf", remote.trim_end_matches('/')])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("failed spawning `rclone lsf`: {e}"))?;
+            if !out.status.success() {
+                return Ok(Vec::new());
+            }
+            Ok(String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().trim_end_matches('/'))
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect())
+        }
+    }
+}
+
+pub fn list_profile_backups_on_targets(
+    profile: &str,
+    targets: &[BackupTargetConfig],
+) -> Result<Vec<TargetStampInventory>, String> {
+    let prefix = backup_prefix(profile);
+    let mut inventories = Vec::with_capacity(targets.len());
+
+    for target in targets {
+        let files = list_target_filenames(target)?;
+        let mut by_stamp: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+        for name in files {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if let Some(stamp) = rest.strip_suffix(".backup") {
+                by_stamp.entry(stamp.to_owned()).or_insert((false, false)).0 = true;
+            } else if let Some(stamp) = rest.strip_suffix(".key.age") {
+                by_stamp.entry(stamp.to_owned()).or_insert((false, false)).1 = true;
+            }
+        }
+        let mut stamps: Vec<BackupStampEntry> = by_stamp
+            .into_iter()
+            .map(|(stamp, (has_backup, has_key_age))| BackupStampEntry {
+                stamp,
+                has_backup,
+                has_key_age,
+            })
+            .collect();
+        stamps.sort_by(|a, b| b.stamp.cmp(&a.stamp));
+
+        inventories.push(TargetStampInventory {
+            target_name: target.name().to_owned(),
+            target_type: target.kind_str().to_owned(),
+            destination: target.destination_display(),
+            stamps,
+        });
+    }
+    Ok(inventories)
+}
+
+pub fn backup_list(
+    explicit_config: Option<&Path>,
+    profile: &str,
+    target_filter: Option<&str>,
+    json_mode: bool,
+) -> Result<(), String> {
+    let cfg_path = resolve_config_path(explicit_config, profile)?;
+    let cfg = DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+    let eff_profile = cfg.effective_profile();
+    let backup_cfg = cfg.backup.as_ref().ok_or_else(|| {
+        format!(
+            "no `[backup]` section configured in `{}`",
+            cfg_path.display()
+        )
+    })?;
+    let selected: Vec<BackupTargetConfig> = select_targets(&backup_cfg.targets, target_filter)?
+        .into_iter()
+        .cloned()
+        .collect();
+
+    let inventories = list_profile_backups_on_targets(eff_profile, &selected)?;
+    if json_mode {
+        if let Ok(s) = serde_json::to_string_pretty(&inventories) {
+            println!("{s}");
+        }
+    } else {
+        for inv in &inventories {
+            println!(
+                "Target `{}` ({}): {}",
+                inv.target_name, inv.target_type, inv.destination
+            );
+            if inv.stamps.is_empty() {
+                println!("  (no backups)");
+            }
+            for s in &inv.stamps {
+                println!(
+                    "  {}  backup={}  key_age={}",
+                    s.stamp, s.has_backup, s.has_key_age
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn download_file_from_target(
+    target: &BackupTargetConfig,
+    filename: &str,
+    local_dest: &Path,
+) -> Result<(), String> {
+    match target {
+        BackupTargetConfig::Local { path, .. } => {
+            let src = path.join(filename);
+            let bytes = std::fs::read(&src)
+                .map_err(|e| format!("failed reading `{}`: {e}", src.display()))?;
+            write_0600_file(local_dest, &bytes)
+        }
+        BackupTargetConfig::Ssh {
+            host, remote_dir, ..
+        } => {
+            let remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), filename);
+            let cmd = format!("cat {}", shell_single_quote(&remote_path));
+            let bytes = run_ssh_command(host, &cmd, None)?;
+            write_0600_file(local_dest, &bytes)
+        }
+        BackupTargetConfig::Rclone { remote, .. } => {
+            let src = format!("{}/{}", remote.trim_end_matches('/'), filename);
+            let out = Command::new("rclone")
+                .arg("copyto")
+                .arg(&src)
+                .arg(local_dest)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("failed spawning `rclone copyto`: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "`rclone copyto` from `{src}` failed (status {}): {}",
+                    out.status,
+                    stderr.trim()
+                ));
+            }
+            let _ = std::fs::set_permissions(local_dest, std::fs::Permissions::from_mode(0o600));
+            Ok(())
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "restore accepts config, socket, profile, stamp, target, identity, sealed key, and json mode"
+)]
+pub fn backup_restore(
+    explicit_config: Option<&Path>,
+    explicit_admin_sock: Option<&Path>,
+    profile: &str,
+    stamp_arg: &str,
+    from_target: &str,
+    identity_path: &Path,
+    sealed_key_path: Option<&Path>,
+    json_mode: bool,
+) -> Result<(), String> {
+    let cfg_path = resolve_config_path(explicit_config, profile)?;
+    let cfg = DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+    let eff_profile = cfg.effective_profile().to_owned();
+    let backup_cfg = cfg.backup.as_ref().ok_or_else(|| {
+        format!(
+            "no `[backup]` section configured in `{}`",
+            cfg_path.display()
+        )
+    })?;
+    let target = select_targets(&backup_cfg.targets, Some(from_target))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("backup target `{from_target}` not found"))?;
+
+    let stamp = if stamp_arg == "latest" {
+        let invs = list_profile_backups_on_targets(&eff_profile, std::slice::from_ref(target))?;
+        invs.first()
+            .and_then(|inv| {
+                inv.stamps
+                    .iter()
+                    .find(|s| s.has_backup && s.has_key_age)
+                    .map(|s| s.stamp.clone())
+            })
+            .ok_or_else(|| format!("no complete backup stamps found on target `{from_target}`"))?
+    } else {
+        stamp_arg.to_owned()
+    };
+
+    let tmp = create_tempdir_0700()?;
+    let (backup_name, key_name) = backup_filenames(&eff_profile, &stamp);
+    let local_backup = tmp.path().join(&backup_name);
+    let local_key = tmp.path().join(&key_name);
+
+    download_file_from_target(target, &backup_name, &local_backup)?;
+    download_file_from_target(target, &key_name, &local_key)?;
+
+    // Unwrap recovery key in memory (supporting optional two-stage `--sealed-key`)
+    let mut unwrapped_bytes = if let Some(sealed_path) = sealed_key_path {
+        let mut inner_identity = age_decrypt_with_identity(identity_path, sealed_path)?;
+        let temp_id_path = tmp.path().join("unsealed-identity.txt");
+        write_0600_file(&temp_id_path, &inner_identity)?;
+        inner_identity.zeroize();
+        age_decrypt_with_identity(&temp_id_path, &local_key)?
+    } else {
+        age_decrypt_with_identity(identity_path, &local_key)?
+    };
+    let mut recovery_key_str = String::from_utf8(unwrapped_bytes.clone())
+        .map_err(|_| "decrypted recovery key is not valid UTF-8".to_owned())?;
+    unwrapped_bytes.zeroize();
+    let trimmed_key = recovery_key_str.trim().to_owned();
+    recovery_key_str.zeroize();
+
+    let admin_sock = explicit_admin_sock
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
+
+    let import_resp = send_admin_request(
+        &admin_sock,
+        AdminRequest::ImportBackup {
+            input_path: local_backup.display().to_string(),
+            material: BackupMaterial {
+                passphrase: None,
+                raw_key_b64url: Some(trimmed_key),
+            },
+        },
+    )
+    .map_err(|e| format!("admin.sock backup import failed: {e}"))?;
+
+    if import_resp.code != DecisionCode::Ok {
+        return Err(format!(
+            "vault backup import failed ({}): {}",
+            import_resp.code,
+            import_resp.message.as_deref().unwrap_or("unknown error")
+        ));
+    }
+
+    let items_imported = import_resp
+        .details
+        .get("items_imported")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if json_mode {
+        let out = serde_json::json!({
+            "profile": eff_profile,
+            "stamp": stamp,
+            "from": from_target,
+            "items_imported": items_imported,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&out) {
+            println!("{s}");
+        }
+    } else {
+        println!(
+            "restored backup `{stamp}` from `{from_target}` ({items_imported} items imported)"
+        );
+    }
+    Ok(())
+}
+
+fn delete_files_on_target(target: &BackupTargetConfig, filenames: &[String]) -> Result<(), String> {
+    if filenames.is_empty() {
+        return Ok(());
+    }
+    match target {
+        BackupTargetConfig::Local { path, .. } => {
+            for f in filenames {
+                let p = path.join(f);
+                if p.exists() {
+                    std::fs::remove_file(&p)
+                        .map_err(|e| format!("failed removing `{}`: {e}", p.display()))?;
+                }
+            }
+            Ok(())
+        }
+        BackupTargetConfig::Ssh {
+            host, remote_dir, ..
+        } => {
+            let base = remote_dir.trim_end_matches('/');
+            let quoted: Vec<String> = filenames
+                .iter()
+                .map(|f| shell_single_quote(&format!("{base}/{f}")))
+                .collect();
+            let cmd = format!("rm -f {}", quoted.join(" "));
+            let _ = run_ssh_command(host, &cmd, None)?;
+            Ok(())
+        }
+        BackupTargetConfig::Rclone { remote, .. } => {
+            let base = remote.trim_end_matches('/');
+            for f in filenames {
+                let target_file = format!("{base}/{f}");
+                let out = Command::new("rclone")
+                    .args(["deletefile", &target_file])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .map_err(|e| format!("failed spawning `rclone deletefile`: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "`rclone deletefile {target_file}` failed (status {}): {}",
+                        out.status,
+                        stderr.trim()
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn purge_profile_backups_on_targets(
+    profile: &str,
+    targets: &[BackupTargetConfig],
+) -> Result<Vec<String>, String> {
+    let prefix = backup_prefix(profile);
+    let mut deleted = Vec::new();
+    for target in targets {
+        let files = list_target_filenames(target)?;
+        let matching: Vec<String> = files
+            .into_iter()
+            .filter(|f| {
+                f.starts_with(&prefix) && (f.ends_with(".backup") || f.ends_with(".key.age"))
+            })
+            .collect();
+        delete_files_on_target(target, &matching)?;
+        for f in matching {
+            deleted.push(format!("{}:{f}", target.name()));
+        }
+    }
+    Ok(deleted)
+}
+
+pub fn backup_prune(
+    explicit_config: Option<&Path>,
+    explicit_admin_sock: Option<&Path>,
+    profile: &str,
+    keep: usize,
+    target_filter: Option<&str>,
+    dry_run: bool,
+    json_mode: bool,
+) -> Result<(), String> {
+    let cfg_path = resolve_config_path(explicit_config, profile)?;
+    let cfg = DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+    let eff_profile = cfg.effective_profile().to_owned();
+    let backup_cfg = cfg.backup.as_ref().ok_or_else(|| {
+        format!(
+            "no `[backup]` section configured in `{}`",
+            cfg_path.display()
+        )
+    })?;
+    let selected: Vec<BackupTargetConfig> = select_targets(&backup_cfg.targets, target_filter)?
+        .into_iter()
+        .cloned()
+        .collect();
+
+    let inventories = list_profile_backups_on_targets(&eff_profile, &selected)?;
+    let mut plan: Vec<(BackupTargetConfig, Vec<String>)> = Vec::new();
+    let mut all_planned_files = Vec::new();
+
+    for (target, inv) in selected.into_iter().zip(inventories) {
+        let mut to_delete = Vec::new();
+        for entry in inv.stamps.iter().skip(keep) {
+            let (b, k) = backup_filenames(&eff_profile, &entry.stamp);
+            if entry.has_backup {
+                all_planned_files.push(format!("{}:{b}", target.name()));
+                to_delete.push(b);
+            }
+            if entry.has_key_age {
+                all_planned_files.push(format!("{}:{k}", target.name()));
+                to_delete.push(k);
+            }
+        }
+        plan.push((target, to_delete));
+    }
+
+    if dry_run {
+        if json_mode {
+            let out = serde_json::json!({
+                "profile": eff_profile,
+                "action": "prune",
+                "keep": keep,
+                "dry_run": true,
+                "files": all_planned_files,
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&out) {
+                println!("{s}");
+            }
+        } else {
+            println!(
+                "DRY RUN — `backup prune --keep {keep}` would delete {} files:",
+                all_planned_files.len()
+            );
+            for f in &all_planned_files {
+                println!("  {f}");
+            }
+        }
+        return Ok(());
+    }
+
+    if all_planned_files.is_empty() {
+        if json_mode {
+            println!(r#"{{"pruned":0}}"#);
+        } else {
+            println!("nothing to prune");
+        }
+        return Ok(());
+    }
+
+    let admin_sock = explicit_admin_sock
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
+    let approval_target = format!(
+        "prune:{eff_profile}:keep={keep}:files={}",
+        all_planned_files.len()
+    );
+    let (_sock, approving_key_id) = request_and_consume_hardware_approval(
+        &[admin_sock],
+        DestructiveAction::PruneBackups,
+        &approval_target,
+        120,
+    )?;
+
+    for (target, files) in &plan {
+        delete_files_on_target(target, files)?;
+    }
+
+    if json_mode {
+        let out = serde_json::json!({
+            "profile": eff_profile,
+            "pruned": all_planned_files.len(),
+            "approving_key_id": approving_key_id,
+            "files": all_planned_files,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&out) {
+            println!("{s}");
+        }
+    } else {
+        println!(
+            "pruned {} backup files (approved by key `{approving_key_id}`)",
+            all_planned_files.len()
+        );
+    }
+    Ok(())
+}
+
+pub fn backup_purge(
+    explicit_config: Option<&Path>,
+    explicit_admin_sock: Option<&Path>,
+    profile: &str,
+    target_filter: Option<&str>,
+    dry_run: bool,
+    json_mode: bool,
+) -> Result<(), String> {
+    let cfg_path = resolve_config_path(explicit_config, profile)?;
+    let cfg = DaemonConfig::load_from_path(&cfg_path).map_err(|e| e.to_string())?;
+    let eff_profile = cfg.effective_profile().to_owned();
+    let backup_cfg = cfg.backup.as_ref().ok_or_else(|| {
+        format!(
+            "no `[backup]` section configured in `{}`",
+            cfg_path.display()
+        )
+    })?;
+    let selected: Vec<BackupTargetConfig> = select_targets(&backup_cfg.targets, target_filter)?
+        .into_iter()
+        .cloned()
+        .collect();
+
+    let prefix = backup_prefix(&eff_profile);
+    let mut plan: Vec<(BackupTargetConfig, Vec<String>)> = Vec::new();
+    let mut all_planned_files = Vec::new();
+    let mut target_names = BTreeSet::new();
+
+    for target in selected {
+        target_names.insert(target.name().to_owned());
+        let files = list_target_filenames(&target)?;
+        let matching: Vec<String> = files
+            .into_iter()
+            .filter(|f| {
+                f.starts_with(&prefix) && (f.ends_with(".backup") || f.ends_with(".key.age"))
+            })
+            .collect();
+        for f in &matching {
+            all_planned_files.push(format!("{}:{f}", target.name()));
+        }
+        plan.push((target, matching));
+    }
+
+    if dry_run {
+        if json_mode {
+            let out = serde_json::json!({
+                "profile": eff_profile,
+                "action": "purge",
+                "dry_run": true,
+                "files": all_planned_files,
+            });
+            if let Ok(s) = serde_json::to_string_pretty(&out) {
+                println!("{s}");
+            }
+        } else {
+            println!(
+                "DRY RUN — `backup purge` would delete {} files:",
+                all_planned_files.len()
+            );
+            for f in &all_planned_files {
+                println!("  {f}");
+            }
+        }
+        return Ok(());
+    }
+
+    let admin_sock = explicit_admin_sock
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cfg.daemon.admin_socket.clone());
+    let target_list: Vec<String> = target_names.into_iter().collect();
+    let approval_target = format!("purge:{eff_profile}:targets={}", target_list.join(","));
+
+    // ALWAYS require Tier 3 hardware-signed approval for purge (NO `--yes` bypass!).
+    let (_sock, approving_key_id) = request_and_consume_hardware_approval(
+        &[admin_sock],
+        DestructiveAction::PurgeBackups,
+        &approval_target,
+        120,
+    )?;
+
+    for (target, files) in &plan {
+        delete_files_on_target(target, files)?;
+    }
+
+    if json_mode {
+        let out = serde_json::json!({
+            "profile": eff_profile,
+            "purged": all_planned_files.len(),
+            "approving_key_id": approving_key_id,
+            "files": all_planned_files,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&out) {
+            println!("{s}");
+        }
+    } else {
+        println!(
+            "purged {} backup files (approved by key `{approving_key_id}`)",
+            all_planned_files.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_matches_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn age_pq_only_header_verification_accepts_pq_and_rejects_classical() {
+        let good_pq =
+            b"age-encryption.org/v1\n-> mlkem768x25519 abcdef123456\nAAAA\n--- MACVALUE\npayload";
+        assert!(verify_age_pq_only_header(good_pq).is_ok());
+
+        let good_tagpq =
+            b"age-encryption.org/v1\n-> mlkem768x25519-tag abcdef\nAAAA\n--- MACVALUE\npayload";
+        assert!(verify_age_pq_only_header(good_tagpq).is_ok());
+
+        for bad in [
+            &b"age-encryption.org/v1\n-> X25519 abcdef\nAAAA\n--- MACVALUE\npayload"[..],
+            &b"age-encryption.org/v1\n-> piv-p256 abcdef\nAAAA\n--- MACVALUE\npayload"[..],
+            &b"age-encryption.org/v1\n-> scrypt salt 18\nAAAA\n--- MACVALUE\npayload"[..],
+            &b"age-encryption.org/v1\n-> mlkem768x25519 abc\n-> X25519 def\n--- MAC\npayload"[..],
+            &b"age-encryption.org/v1\n--- MAC\npayload"[..],
+        ] {
+            assert!(
+                verify_age_pq_only_header(bad).is_err(),
+                "expected classical/mixed header rejection"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_single_quote_escapes_embedded_quotes() {
+        assert_eq!(shell_single_quote("/var/backups"), "'/var/backups'");
+        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+}

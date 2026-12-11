@@ -324,7 +324,112 @@ impl fmt::Debug for BitwardenSyncCredentials {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultItemKind {
+    #[default]
+    Login,
+    SecureNote,
+    Secret,
+}
+
+impl VaultItemKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::SecureNote => "secure_note",
+            Self::Secret => "secret",
+        }
+    }
+
+    pub const fn to_cipher_type(self) -> u8 {
+        match self {
+            Self::Login => 1,
+            Self::SecureNote | Self::Secret => 2,
+        }
+    }
+
+    pub const fn from_cipher_type(cipher_type: u8, has_login: bool) -> Self {
+        match cipher_type {
+            1 => Self::Login,
+            _ => {
+                if has_login {
+                    Self::Login
+                } else {
+                    Self::SecureNote
+                }
+            }
+        }
+    }
+}
+
+/// Value-free summary of a stored vault item (NEVER contains any secret value).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultItemSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: VaultItemKind,
+    #[serde(default)]
+    pub uris: Vec<String>,
+    #[serde(default)]
+    pub field_names: Vec<String>,
+    pub browser_fillable: bool,
+}
+
+/// Destructive or high-impact administrative actions gated by Tier 3 hardware-signed approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestructiveAction {
+    DestroyProfile,
+    PurgeBackups,
+    PruneBackups,
+    HandoverExport,
+}
+
+impl DestructiveAction {
+    pub const fn cap_id_str(self) -> &'static str {
+        match self {
+            Self::DestroyProfile => "latch.admin.destroy_profile",
+            Self::PurgeBackups => "latch.admin.purge_backups",
+            Self::PruneBackups => "latch.admin.prune_backups",
+            Self::HandoverExport => "latch.admin.handover_export",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestroyProfile => "destroy_profile",
+            Self::PurgeBackups => "purge_backups",
+            Self::PruneBackups => "prune_backups",
+            Self::HandoverExport => "handover_export",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverBackupTargetSummary {
+    pub name: String,
+    pub target_type: String,
+    pub destination: String,
+}
+
+/// Value-free handover inventory for a profile (zero secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverManifest {
+    pub profile: String,
+    pub backend: String,
+    pub capabilities: Vec<CatalogEntry>,
+    pub items: Vec<VaultItemSummary>,
+    pub audit_entries: u64,
+    pub audit_head_hash: String,
+    pub backup_targets: Vec<HandoverBackupTargetSummary>,
+}
+
+const fn default_admin_wait_timeout() -> u64 {
+    120
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AdminRequest {
     Unlock {
@@ -334,7 +439,10 @@ pub enum AdminRequest {
     Sync {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         credentials: Option<BitwardenSyncCredentials>,
+        #[serde(default)]
+        save_credentials: bool,
     },
+    ForgetSyncCredentials,
     Backup {
         output_path: String,
         material: BackupMaterial,
@@ -361,6 +469,261 @@ pub enum AdminRequest {
         payload_b64url: String,
         response: ApprovalResponse,
     },
+    SecretSet {
+        name: String,
+        #[serde(default)]
+        kind: VaultItemKind,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uris: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_value: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        fields: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser_fillable: Option<bool>,
+    },
+    SecretList,
+    SecretDelete {
+        id_or_name: String,
+    },
+    HandoverManifest,
+    RequestAdminApproval {
+        action: DestructiveAction,
+        target: String,
+    },
+    WaitAdminApproval {
+        request_id: String,
+        #[serde(default = "default_admin_wait_timeout")]
+        timeout_secs: u64,
+    },
+    ConsumeAdminApproval {
+        approval_token: String,
+        expected_action: DestructiveAction,
+        expected_target: String,
+    },
+    HandoverExport {
+        approval_token: String,
+        recipient_age_pubkey: String,
+        output_path: String,
+    },
+    Shutdown,
+}
+
+impl fmt::Debug for AdminRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unlock { material } => f
+                .debug_struct("Unlock")
+                .field("material", material)
+                .finish(),
+            Self::Lock => f.write_str("Lock"),
+            Self::Sync {
+                credentials,
+                save_credentials,
+            } => f
+                .debug_struct("Sync")
+                .field("credentials", credentials)
+                .field("save_credentials", save_credentials)
+                .finish(),
+            Self::ForgetSyncCredentials => f.write_str("ForgetSyncCredentials"),
+            Self::Backup {
+                output_path,
+                material,
+            } => f
+                .debug_struct("Backup")
+                .field("output_path", output_path)
+                .field("material", material)
+                .finish(),
+            Self::ImportBackup {
+                input_path,
+                material,
+            } => f
+                .debug_struct("ImportBackup")
+                .field("input_path", input_path)
+                .field("material", material)
+                .finish(),
+            Self::ListLeases => f.write_str("ListLeases"),
+            Self::RevokeLease { lease_id } => f
+                .debug_struct("RevokeLease")
+                .field("lease_id", lease_id)
+                .finish(),
+            Self::RevokeThread { thread_id } => f
+                .debug_struct("RevokeThread")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::PolicyReload => f.write_str("PolicyReload"),
+            Self::MarkOnboarded { cap_id } => f
+                .debug_struct("MarkOnboarded")
+                .field("cap_id", cap_id)
+                .finish(),
+            Self::AuditVerify => f.write_str("AuditVerify"),
+            Self::Doctor => f.write_str("Doctor"),
+            Self::DeliverApproval {
+                request_id,
+                response,
+                ..
+            } => f
+                .debug_struct("DeliverApproval")
+                .field("request_id", request_id)
+                .field("key_id", &response.key_id)
+                .finish(),
+            Self::SecretSet {
+                name,
+                kind,
+                uris,
+                username,
+                password,
+                totp,
+                secret_value,
+                fields,
+                browser_fillable,
+            } => f
+                .debug_struct("SecretSet")
+                .field("name", name)
+                .field("kind", kind)
+                .field("uri_count", &uris.len())
+                .field("has_username", &username.is_some())
+                .field("has_password", &password.is_some())
+                .field("has_totp", &totp.is_some())
+                .field("has_secret_value", &secret_value.is_some())
+                .field("field_count", &fields.len())
+                .field("browser_fillable", browser_fillable)
+                .finish(),
+            Self::SecretList => f.write_str("SecretList"),
+            Self::SecretDelete { id_or_name } => f
+                .debug_struct("SecretDelete")
+                .field("id_or_name", id_or_name)
+                .finish(),
+            Self::HandoverManifest => f.write_str("HandoverManifest"),
+            Self::RequestAdminApproval { action, target } => f
+                .debug_struct("RequestAdminApproval")
+                .field("action", action)
+                .field("target", target)
+                .finish(),
+            Self::WaitAdminApproval {
+                request_id,
+                timeout_secs,
+            } => f
+                .debug_struct("WaitAdminApproval")
+                .field("request_id", request_id)
+                .field("timeout_secs", timeout_secs)
+                .finish(),
+            Self::ConsumeAdminApproval {
+                expected_action,
+                expected_target,
+                ..
+            } => f
+                .debug_struct("ConsumeAdminApproval")
+                .field("approval_token", &"[REDACTED]")
+                .field("expected_action", expected_action)
+                .field("expected_target", expected_target)
+                .finish(),
+            Self::HandoverExport {
+                recipient_age_pubkey,
+                output_path,
+                ..
+            } => f
+                .debug_struct("HandoverExport")
+                .field("approval_token", &"[REDACTED]")
+                .field("recipient_age_pubkey", recipient_age_pubkey)
+                .field("output_path", output_path)
+                .finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdminResponsePayload {
+    SecretSaved {
+        item: VaultItemSummary,
+    },
+    SecretList {
+        items: Vec<VaultItemSummary>,
+    },
+    SecretDeleted {
+        item_id: String,
+    },
+    HandoverManifest(HandoverManifest),
+    AdminApprovalPending {
+        request_id: String,
+        expires_at: i64,
+    },
+    AdminApprovalGranted {
+        approval_token: String,
+        approving_key_id: String,
+    },
+    AdminApprovalConsumed {
+        action: DestructiveAction,
+        target: String,
+        approving_key_id: String,
+    },
+    HandoverExported {
+        output_path: String,
+        items_exported: usize,
+        bytes_written: usize,
+    },
+}
+
+impl fmt::Debug for AdminResponsePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SecretSaved { item } => {
+                f.debug_struct("SecretSaved").field("item", item).finish()
+            }
+            Self::SecretList { items } => f
+                .debug_struct("SecretList")
+                .field("item_count", &items.len())
+                .finish(),
+            Self::SecretDeleted { item_id } => f
+                .debug_struct("SecretDeleted")
+                .field("item_id", item_id)
+                .finish(),
+            Self::HandoverManifest(m) => f.debug_tuple("HandoverManifest").field(m).finish(),
+            Self::AdminApprovalPending {
+                request_id,
+                expires_at,
+            } => f
+                .debug_struct("AdminApprovalPending")
+                .field("request_id", request_id)
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::AdminApprovalGranted {
+                approving_key_id, ..
+            } => f
+                .debug_struct("AdminApprovalGranted")
+                .field("approval_token", &"[REDACTED]")
+                .field("approving_key_id", approving_key_id)
+                .finish(),
+            Self::AdminApprovalConsumed {
+                action,
+                target,
+                approving_key_id,
+            } => f
+                .debug_struct("AdminApprovalConsumed")
+                .field("action", action)
+                .field("target", target)
+                .field("approving_key_id", approving_key_id)
+                .finish(),
+            Self::HandoverExported {
+                output_path,
+                items_exported,
+                bytes_written,
+            } => f
+                .debug_struct("HandoverExported")
+                .field("output_path", output_path)
+                .field("items_exported", items_exported)
+                .field("bytes_written", bytes_written)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,4 +737,6 @@ pub struct AdminResponse {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<AdminResponsePayload>,
 }
