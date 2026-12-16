@@ -1,0 +1,24 @@
+[package]
+name = "latch-backup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+hex.workspace = true
+latch-crypto.workspace = true
+latch-daemon.workspace = true
+latch-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

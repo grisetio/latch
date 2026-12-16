@@ -1,0 +1,466 @@
+{
+  "$defs": {
+    "ApprovalResponse": {
+      "properties": {
+        "alg": {
+          "enum": [
+            "es256-der",
+            "webauthn-es256"
+          ]
+        },
+        "keyId": {
+          "$ref": "#/$defs/KeyId"
+        },
+        "signature": {
+          "type": "string"
+        },
+        "webauthn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebauthnAssertion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "keyId",
+        "alg",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "ApproverTransportMessage": {
+      "oneOf": [
+        {
+          "properties": {
+            "alg": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "decision": {
+              "enum": [
+                "deny",
+                "approve"
+              ]
+            },
+            "keyId": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "signature": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "response"
+            },
+            "webauthn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebauthnAssertion"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "decision",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "const": "cancel"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ApproverTransportRequest": {
+      "properties": {
+        "payload": {
+          "type": "string"
+        },
+        "type": {
+          "const": "request"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "ApproverTransportResult": {
+      "properties": {
+        "outcome": {
+          "enum": [
+            "approved",
+            "denied",
+            "expired",
+            "bad_signature",
+            "too_large",
+            "invalid_encoding"
+          ]
+        },
+        "type": {
+          "const": "result"
+        }
+      },
+      "required": [
+        "type",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "AttestationSummary": {
+      "properties": {
+        "devAttestation": {
+          "type": "boolean"
+        },
+        "packageName": {
+          "type": "string"
+        },
+        "signingCertDigest": {
+          "type": "string"
+        },
+        "testAttestation": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "packageName",
+        "signingCertDigest",
+        "devAttestation"
+      ],
+      "type": "object"
+    },
+    "CapId": {
+      "maxLength": 128,
+      "pattern": "^[a-z0-9_-]+(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "CapVerb": {
+      "enum": [
+        "discover",
+        "http",
+        "exec",
+        "ssh",
+        "browser_fill",
+        "browser_passkey",
+        "browser_capture",
+        "browser_session",
+        "generate",
+        "reveal"
+      ]
+    },
+    "CapabilityApprovalPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "brokerKeyId": {
+          "$ref": "#/$defs/KeyId"
+        },
+        "callerUid": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capability": {
+          "$ref": "#/$defs/CapabilityApprovalSpec"
+        },
+        "expiresAt": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "host": {
+          "$ref": "#/$defs/HostInfo"
+        },
+        "issuedAt": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "keyIds": {
+          "items": {
+            "$ref": "#/$defs/KeyId"
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "kind": {
+          "const": "capability"
+        },
+        "nonce": {
+          "$ref": "#/$defs/Digest"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "user": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "kind",
+        "nonce",
+        "issuedAt",
+        "expiresAt",
+        "host",
+        "brokerKeyId",
+        "user",
+        "callerUid",
+        "sessionId",
+        "capability",
+        "keyIds"
+      ],
+      "type": "object"
+    },
+    "CapabilityApprovalSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/CapId"
+        },
+        "leaseTtlSecs": {
+          "maximum": 18446744073709551615,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maxUses": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "methods": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "verb": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CapVerb"
+            },
+            {
+              "const": "admin"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "verb",
+        "target",
+        "methods",
+        "leaseTtlSecs",
+        "maxUses"
+      ],
+      "type": "object"
+    },
+    "Digest": {
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "type": "string"
+    },
+    "HostInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "machineId": {
+          "$ref": "#/$defs/Digest"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "machineId"
+      ],
+      "type": "object"
+    },
+    "KeyFile": {
+      "properties": {
+        "aaguid": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "alg": {
+          "enum": [
+            "es256",
+            "webauthn-es256"
+          ]
+        },
+        "attestationSummary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttestationSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enrolledAt": {
+          "type": "string"
+        },
+        "keyId": {
+          "$ref": "#/$defs/KeyId"
+        },
+        "label": {
+          "type": "string"
+        },
+        "publicKey": {
+          "type": "string"
+        },
+        "securityLevel": {
+          "type": "string"
+        },
+        "synced": {
+          "type": "boolean"
+        },
+        "version": {
+          "const": 1
+        },
+        "webauthn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebauthnBinding"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "keyId",
+        "alg",
+        "publicKey",
+        "label",
+        "securityLevel",
+        "enrolledAt"
+      ],
+      "type": "object"
+    },
+    "KeyId": {
+      "pattern": "^[A-Za-z0-9_-]{22}$",
+      "type": "string"
+    },
+    "WebauthnAssertion": {
+      "properties": {
+        "authenticatorData": {
+          "type": "string"
+        },
+        "clientDataJSON": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "authenticatorData",
+        "clientDataJSON"
+      ],
+      "type": "object"
+    },
+    "WebauthnBinding": {
+      "additionalProperties": false,
+      "properties": {
+        "credentialId": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "rpId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rpId",
+        "origin",
+        "credentialId"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://latch.dev/schemas/v1/approval-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/CapabilityApprovalPayload"
+    },
+    {
+      "$ref": "#/$defs/KeyFile"
+    },
+    {
+      "$ref": "#/$defs/ApprovalResponse"
+    },
+    {
+      "$ref": "#/$defs/ApproverTransportRequest"
+    },
+    {
+      "$ref": "#/$defs/ApproverTransportMessage"
+    },
+    {
+      "$ref": "#/$defs/ApproverTransportResult"
+    }
+  ]
+}

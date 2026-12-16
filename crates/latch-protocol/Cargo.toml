@@ -1,0 +1,28 @@
+[package]
+name = "latch-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Wire protocol, capability model, and cryptographic approval verification for the Latch agent authentication standard"
+documentation = "https://docs.rs/latch-protocol"
+readme = "../../README.md"
+keywords = ["secrets", "agents", "capability", "protocol", "webauthn"]
+categories = ["authentication", "cryptography", "network-programming"]
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+p256.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

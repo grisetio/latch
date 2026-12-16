@@ -1,0 +1,182 @@
+{
+  "frames": {
+    "valid": [
+      {
+        "definition": "VaultExecRequest",
+        "frame": {
+          "v": 1,
+          "op": "list"
+        }
+      },
+      {
+        "definition": "VaultExecRequest",
+        "frame": {
+          "v": 1,
+          "op": "resolve",
+          "item": "demo",
+          "field": "password"
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "items": [
+            {
+              "id": "demo",
+              "name": "Demo"
+            }
+          ]
+        },
+        "canonical": {
+          "items": [
+            {
+              "id": "demo",
+              "name": "Demo",
+              "kind": "secret"
+            }
+          ]
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "value": "TEST_ONLY"
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "value": "TEST_ONLY",
+          "value_kind": "secret",
+          "item_id": "demo",
+          "name": "Demo"
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "value": "JBSWY3DPEHPK3PXP",
+          "value_kind": "totp_seed",
+          "item_id": "demo",
+          "name": "Demo"
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "value": "123456",
+          "value_kind": "totp_code",
+          "item_id": "demo",
+          "name": "Demo"
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "error": {
+            "code": "not_found",
+            "message": "fixture"
+          }
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "error": {
+            "code": "locked",
+            "message": "fixture"
+          }
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "error": {
+            "code": "forbidden",
+            "message": "fixture"
+          }
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "error": {
+            "code": "ambiguous",
+            "message": "fixture"
+          }
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "definition": "VaultExecRequest",
+        "frame": {
+          "v": 1,
+          "op": "read"
+        }
+      },
+      {
+        "definition": "VaultExecRequest",
+        "frame": {
+          "v": 1,
+          "op": "resolve",
+          "item": "demo"
+        }
+      },
+      {
+        "definition": "VaultExecRequest",
+        "frame": {
+          "v": 1,
+          "op": "resolve",
+          "item": "demo",
+          "field": null
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "value": "x",
+          "value_kind": "invalid"
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "items": [
+            {
+              "id": "x"
+            }
+          ]
+        }
+      },
+      {
+        "definition": "VaultExecResponse",
+        "frame": {
+          "error": {
+            "message": "missing code"
+          }
+        }
+      }
+    ],
+    "schema_invalid": [
+      {
+        "definition": "VaultExecRequest",
+        "frame": {
+          "v": 2,
+          "op": "list"
+        }
+      },
+      {
+        "definition": "VaultExecAnswer",
+        "frame": {}
+      },
+      {
+        "definition": "VaultExecAnswer",
+        "frame": {
+          "value": "TEST_ONLY",
+          "items": []
+        }
+      }
+    ]
+  }
+}

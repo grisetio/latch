@@ -1,0 +1,57 @@
+# OpenAI and Anthropic HTTP proxy configuration.
+# Supports both base-URL reverse proxy mode (`latch run openai.api -- ...`)
+# and forward HTTPS MITM mode (`latch run --proxy anthropic.api -- ...`).
+
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "/run/user/1000/latch/agent.sock"
+admin_socket = "/run/user/1000/latch/admin.sock"
+reverse_proxy_addr = "127.0.0.1:8788"
+forward_proxy_addr = "127.0.0.1:8789"
+vault_db_path = "/var/lib/latch/vault.db"
+audit_log_path = "/var/lib/latch/audit.jsonl"
+audit_head_path = "/var/lib/latch/audit.head"
+keys_dirs = ["/etc/latch/keys/alice"]
+user = "alice"
+hostname = "workstation"
+
+[[capabilities]]
+id = "openai.api"
+verb = "http"
+auth_scheme = "bearer"
+description = "OpenAI API via loopback reverse proxy or forward HTTPS MITM"
+approval_tier = "auto"
+default_ttl_secs = 900
+vault_item_id = "openai-api-key"
+service_prefix = "openai"
+forward_mitm = true
+scheme = "https"
+host = "api.openai.com"
+path_glob = "/v1/**"
+methods = ["GET", "POST"]
+base_url_env = "OPENAI_BASE_URL"
+env_var = "OPENAI_API_KEY"
+placeholder_prefix = "sk-latch-"
+
+[[capabilities]]
+id = "anthropic.api"
+verb = "http"
+auth_scheme = "header"
+slot_header = "x-api-key"
+description = "Anthropic Messages API via loopback reverse proxy or forward HTTPS MITM"
+approval_tier = "auto"
+default_ttl_secs = 900
+vault_item_id = "anthropic-api-key"
+service_prefix = "anthropic"
+forward_mitm = true
+scheme = "https"
+host = "api.anthropic.com"
+path_glob = "/v1/**"
+methods = ["GET", "POST"]
+base_url_env = "ANTHROPIC_BASE_URL"
+env_var = "ANTHROPIC_API_KEY"
+placeholder_prefix = "sk-ant-latch-"

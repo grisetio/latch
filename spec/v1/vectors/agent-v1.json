@@ -1,0 +1,356 @@
+{
+  "frames": {
+    "valid": [
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "status"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "catalog"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "session_revoke"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "request_approval",
+          "cap_id": "demo.read",
+          "verb": "http",
+          "purpose": "example",
+          "methods": [
+            "GET"
+          ],
+          "max_uses": 1
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": "-"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": "/dev/stdout"
+        },
+        "canonical": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": "-"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": "/tmp/example"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "run_open",
+          "cap_ids": [],
+          "mode": "auto",
+          "command": [
+            "true"
+          ]
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "generate_secret",
+          "spec": {
+            "mode": "bytes",
+            "bytes": 32,
+            "encoding": "hex"
+          }
+        }
+      },
+      {
+        "definition": "AgentResponse",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "code": "ok",
+          "payload": {
+            "kind": "status",
+            "locked": true,
+            "active_leases": 0
+          }
+        }
+      },
+      {
+        "definition": "AgentResponse",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "code": "needs_approval",
+          "request_id": "req-1"
+        }
+      },
+      {
+        "definition": "AgentResponse",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "code": "future_decision"
+        },
+        "canonical": {
+          "v": 1,
+          "id": "a",
+          "code": "unknown"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "revoke_thread"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "exec_env"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "capture_exec_env"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "vault_exec_env"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": "tmp/file"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": ""
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": "/tmp/\nfile"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "inject_prepare",
+          "refs": [
+            "latch://example/password"
+          ],
+          "output_path": null
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "op": "status",
+          "thread_id": "s"
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "generate_secret",
+          "spec": {
+            "mode": "bytes",
+            "bytes": 65536,
+            "encoding": "hex"
+          }
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "generate_secret",
+          "spec": {
+            "mode": "random",
+            "unk": true
+          }
+        }
+      },
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "reauth",
+          "cap_id": "bad..id"
+        }
+      },
+      {
+        "definition": "AgentResponse",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "code": "ok",
+          "payload": {
+            "kind": "exec_env"
+          }
+        }
+      }
+    ],
+    "schema_invalid": [
+      {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 2,
+          "id": "a",
+          "session_id": "demo",
+          "op": "status"
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "code": "no_capability",
+      "detail": "",
+      "request_id": null,
+      "hint": null,
+      "expected": "latch: no_capability: run `latch catalog` to inspect available capabilities"
+    },
+    {
+      "code": "denied",
+      "detail": "policy",
+      "request_id": null,
+      "hint": null,
+      "expected": "latch: denied (policy): request was denied by policy or approver"
+    },
+    {
+      "code": "needs_approval",
+      "detail": "",
+      "request_id": "r",
+      "hint": null,
+      "expected": "latch: needs_approval (request_id=r): hardware approval required; run `latch wait <request_id>`"
+    },
+    {
+      "code": "expired",
+      "detail": "time",
+      "request_id": "r",
+      "hint": "Retry",
+      "expected": "latch: expired (time; request_id=r): Retry"
+    },
+    {
+      "code": "future",
+      "detail": "",
+      "request_id": "",
+      "hint": null,
+      "expected": "latch: unknown (request_id=): latchd sent a decision code this client does not know; upgrade latch"
+    }
+  ]
+}

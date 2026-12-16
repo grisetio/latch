@@ -1,0 +1,53 @@
+{
+  "context": "latch-audit-v1\u0000",
+  "genesis": "0000000000000000000000000000000000000000000000000000000000000000",
+  "records": [
+    "{\"seq\":1,\"timestamp_unix\":1765410000,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"cloudflare.dns.write\",\"dest_host\":\"api.cloudflare.com\",\"method\":\"POST\",\"path_template\":\"/client/v4/zones/*/dns_records\",\"header_slot\":\"Authorization\",\"decision\":\"ok\",\"lease_id\":\"lease_000001\",\"approving_key_id\":\"doBaY6aYDBgHVCShPzJ3LQ\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\"}",
+    "{\"seq\":2,\"timestamp_unix\":1765410060,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"agent.revoke_thread\",\"method\":\"revoke_thread\",\"decision\":\"lease_revoked\",\"prev_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\",\"entry_hash\":\"8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\"}"
+  ],
+  "anchor": "2:8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\n",
+  "crash_anchor": "1:487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\n",
+  "invalid": [
+    {
+      "records": [
+        "{\"seq\":1,\"timestamp_unix\":1765410000,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"cloudflare.dns.write\",\"dest_host\":\"api.cloudflare.com\",\"method\":\"POST\",\"path_template\":\"/client/v4/zones/*/dns_records\",\"header_slot\":\"Authorization\",\"decision\":\"ok\",\"lease_id\":\"lease_000001\",\"approving_key_id\":\"doBaY6aYDBgHVCShPzJ3LQ\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\"}"
+      ],
+      "error": "anchor_mismatch"
+    },
+    {
+      "records": [
+        "{\"seq\":2,\"timestamp_unix\":1765410060,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"agent.revoke_thread\",\"method\":\"revoke_thread\",\"decision\":\"lease_revoked\",\"prev_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\",\"entry_hash\":\"8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\"}"
+      ],
+      "error": "sequence_mismatch"
+    },
+    {
+      "records": [
+        "{\"seq\":1,\"timestamp_unix\":1765410000,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"cloudflare.dns.write\",\"dest_host\":\"api.cloudflare.com\",\"method\":\"POST\",\"path_template\":\"/client/v4/zones/*/dns_records\",\"header_slot\":\"Authorization\",\"decision\":\"ok\",\"lease_id\":\"lease_000001\",\"approving_key_id\":\"doBaY6aYDBgHVCShPzJ3LQ\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\"}",
+        "{\"seq\":2,\"timestamp_unix\":1765410060,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"agent.revoke_thread\",\"method\":\"revoke_thread\",\"decision\":\"denied\",\"prev_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\",\"entry_hash\":\"8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\"}"
+      ],
+      "error": "entry_hash_mismatch"
+    },
+    {
+      "records": [
+        "{\"seq\":1,\"timestamp_unix\":1765410000,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"cloudflare.dns.write\",\"dest_host\":\"api.cloudflare.com\",\"method\":\"POST\",\"path_template\":\"/client/v4/zones/*/dns_records\",\"header_slot\":\"Authorization\",\"decision\":\"ok\",\"lease_id\":\"lease_000001\",\"approving_key_id\":\"doBaY6aYDBgHVCShPzJ3LQ\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\"}",
+        "{\"seq\":2,\"timestamp_unix\":1765410060,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"agent.revoke_thread\",\"method\":\"revoke_thread\",\"decision\":\"unknown\",\"prev_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\",\"entry_hash\":\"8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\"}"
+      ],
+      "error": "malformed_line"
+    },
+    {
+      "records": [
+        "{\"seq\":1,\"timestamp_unix\":1765410000,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"cloudflare.dns.write\",\"dest_host\":\"api.cloudflare.com\",\"method\":\"POST\",\"path_template\":\"/client/v4/zones/*/dns_records\",\"header_slot\":\"Authorization\",\"decision\":\"ok\",\"lease_id\":\"lease_000001\",\"approving_key_id\":\"doBaY6aYDBgHVCShPzJ3LQ\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\"}",
+        "{\"seq\":2,\"timestamp_unix\":1765410060,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"agent.revoke_thread\",\"method\":\"revoke_thread\",\"decision\":\"lease_revoked\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\"}"
+      ],
+      "error": "prev_hash_mismatch"
+    },
+    {
+      "records": [
+        "{\"seq\":1,\"timestamp_unix\":1765410000,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"cloudflare.dns.write\",\"dest_host\":\"api.cloudflare.com\",\"method\":\"POST\",\"path_template\":\"/client/v4/zones/*/dns_records\",\"header_slot\":\"Authorization\",\"decision\":\"ok\",\"lease_id\":\"lease_000001\",\"approving_key_id\":\"doBaY6aYDBgHVCShPzJ3LQ\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"entry_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\"}",
+        "{\"seq\":2,\"timestamp_unix\":1765410060,\"thread_id\":\"thread-1\",\"caller_uid\":502,\"session_id\":\"sess-1\",\"cap_id\":\"agent.revoke_thread\",\"method\":\"revoke_thread\",\"decision\":\"lease_revoked\",\"prev_hash\":\"487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac\",\"entry_hash\":\"8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5\"}"
+      ],
+      "anchor": "0:0000000000000000000000000000000000000000000000000000000000000000\n",
+      "error": "anchor_mismatch"
+    }
+  ]
+}

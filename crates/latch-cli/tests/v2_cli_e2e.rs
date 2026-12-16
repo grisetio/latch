@@ -1,0 +1,2049 @@
+use latch_daemon::{DaemonConfig, LatchDaemon};
+use latch_platform::{AgeSeUnsealer, KeyUnsealer};
+use latch_protocol::{
+    CapabilityApprovalPayload, KeyFile, LATCH_CAPABILITY_CONTEXT, b64, decode_ndjson_line,
+    encode_ndjson_line, key_id, signed_message,
+};
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{DerSignature, SigningKey};
+use p256::pkcs8::EncodePublicKey as _;
+use rand::rngs::OsRng;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+// Only the backup-profile tests use these.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::{Mutex, oneshot};
+#[cfg(feature = "backup")]
+use {
+    latch_crypto::store::VaultMasterKey,
+    latch_daemon::{ApproverConfig, DaemonSection, VaultBackend, VaultConfig},
+    latch_platform::MemoryUnsealer,
+    latch_protocol::ApprovalTier,
+    std::io::Write as _,
+    std::process::Stdio,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn write_executable(path: &Path, content: &str) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::write(path, content)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// Installs deterministic POSIX `/bin/sh` shims for `age-keygen`, `age`, `ssh`, `rclone`, and
+/// `sops-pq` so tests run cleanly inside the hermetic Nix build sandbox without external binaries.
+fn install_test_shims(bin_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(bin_dir)?;
+
+    write_executable(
+        &bin_dir.join("age-keygen"),
+        r#"#!/bin/sh
+if [ "$1" = "-pq" ]; then
+  printf '# created: 2026-12-11T00:00:00Z\n'
+  printf '# public key: age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n'
+  printf 'AGE-SECRET-KEY-PQ-1TESTSECRETKEY0000000000000000000000000000000000000\n'
+  exit 0
+fi
+exit 1
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("age"),
+        r#"#!/bin/sh
+if [ "$1" = "-e" ] && [ "$2" = "-r" ]; then
+  recipient="$3"
+  out=""
+  if [ "$4" = "-o" ] && [ -n "$5" ]; then
+    out="$5"
+  fi
+  emit() {
+    printf 'age-encryption.org/v1\n'
+    if [ "$FAKE_AGE_EMIT_CLASSICAL" = "1" ]; then
+      printf -- '-> X25519 fakeclassicalstanza\n'
+    else
+      case "$recipient" in
+        age1pq1*|age1tagpq1*)
+          printf -- '-> mlkem768x25519 fakepqstanza\n'
+          ;;
+        *)
+          printf -- '-> X25519 fakeclassicalstanza\n'
+          ;;
+      esac
+    fi
+    printf 'AAAA\n'
+    printf -- '--- FAKEMACVALUE\n'
+    cat
+  }
+  if [ -n "$out" ]; then
+    emit > "$out"
+  else
+    emit
+  fi
+  exit 0
+fi
+if [ "$1" = "-d" ] && [ "$2" = "-i" ]; then
+  idfile="$3"
+  infile="$4"
+  if [ ! -f "$idfile" ] || [ ! -f "$infile" ]; then
+    echo "missing identity or input file" >&2
+    exit 1
+  fi
+  awk 'found { print } /^--- / { found = 1 }' "$infile"
+  exit 0
+fi
+echo "unexpected age args: $*" >&2
+exit 1
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("ssh"),
+        r#"#!/bin/sh
+if [ "$1" = "--" ]; then
+  shift
+fi
+host="$1"
+shift
+cmd="$1"
+exec /bin/sh -c "$cmd"
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("rclone"),
+        r#"#!/bin/sh
+sub="$1"
+shift
+root="$FAKE_RCLONE_ROOT"
+map_remote() {
+  # Strip leading `remote:` prefix
+  rel="${1#*:}"
+  printf '%s/%s' "$root" "$rel"
+}
+case "$sub" in
+  copyto)
+    src="$1"
+    dst="$2"
+    case "$src" in
+      *:*) src="$(map_remote "$src")" ;;
+    esac
+    case "$dst" in
+      *:*) dst="$(map_remote "$dst")" ;;
+    esac
+    mkdir -p "$(dirname "$dst")"
+    cp "$src" "$dst"
+    ;;
+  hashsum)
+    alg="$1"
+    target="$(map_remote "$2")"
+    if [ "$alg" = "sha256" ] && [ "$FAKE_RCLONE_MD5_ONLY" = "1" ]; then
+      echo "sha256 not supported on this remote" >&2
+      exit 1
+    fi
+    if [ "$alg" = "sha256" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$target"
+      else
+        shasum -a 256 "$target"
+      fi
+    elif [ "$alg" = "md5" ]; then
+      if command -v md5sum >/dev/null 2>&1; then
+        md5sum "$target"
+      else
+        printf '%s  %s\n' "$(md5 -q "$target")" "$target"
+      fi
+    else
+      exit 1
+    fi
+    ;;
+  lsf)
+    dir="$(map_remote "$1")"
+    if [ -d "$dir" ]; then
+      ls -1 "$dir"
+    fi
+    ;;
+  deletefile)
+    target="$(map_remote "$1")"
+    rm -f "$target"
+    ;;
+  *)
+    echo "unsupported fake rclone subcommand: $sub" >&2
+    exit 1
+    ;;
+esac
+"#,
+    )?;
+
+    write_executable(
+        &bin_dir.join("fake-sops"),
+        r#"#!/bin/sh
+if [ "$1" = "-d" ] && [ "$2" = "--output-type" ] && [ "$3" = "json" ] && [ -f "$4" ]; then
+  printf '{"stripe_sops_key":"sk_live_sops_secret_123","db_sops_pass":"db_sops_password_456"}\n'
+  exit 0
+fi
+echo "unexpected fake-sops args: $*" >&2
+exit 1
+"#,
+    )?;
+
+    Ok(())
+}
+
+fn setup_enrolled_key(keys_dir: &Path) -> Result<(SigningKey, String), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(keys_dir)?;
+    std::fs::set_permissions(keys_dir, std::fs::Permissions::from_mode(0o755))?;
+    let sk = SigningKey::random(&mut OsRng);
+    let spki = sk.verifying_key().to_public_key_der()?;
+    let kid = key_id(spki.as_bytes());
+    let key_file = KeyFile {
+        version: 1,
+        key_id: kid.clone(),
+        alg: "es256".to_owned(),
+        public_key: b64::encode(spki.as_bytes()),
+        label: "CLI E2E Hardware Key".to_owned(),
+        security_level: "strongbox".to_owned(),
+        enrolled_at: "2026-12-11T00:00:00Z".to_owned(),
+        attestation_summary: None,
+        webauthn: None,
+        synced: false,
+        aaguid: None,
+    };
+    std::fs::write(
+        keys_dir.join(format!("{kid}.json")),
+        serde_json::to_vec(&key_file)?,
+    )?;
+    Ok((sk, kid))
+}
+
+async fn spawn_toggleable_relay(
+    sock_path: &Path,
+    signing_key: SigningKey,
+    approver_key_id: String,
+    approve_flag: Arc<AtomicBool>,
+    observed: Arc<Mutex<Vec<CapabilityApprovalPayload>>>,
+) -> Result<oneshot::Sender<()>, Box<dyn std::error::Error>> {
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(sock_path)?;
+    let (tx, mut rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let sk = signing_key.clone();
+                    let kid = approver_key_id.clone();
+                    let flag = Arc::clone(&approve_flag);
+                    let obs = Arc::clone(&observed);
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut reader = BufReader::new(r);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let Ok(req) = decode_ndjson_line::<latch_daemon::ElevationSocketRequest>(&line) else {
+                            return;
+                        };
+                        let Some(payload_bytes) = b64::decode(&req.payload) else {
+                            return;
+                        };
+                        let Ok(parsed) = CapabilityApprovalPayload::from_canonical_bytes(&payload_bytes) else {
+                            return;
+                        };
+                        obs.lock().await.push(parsed);
+
+                        let resp_json = if flag.load(Ordering::SeqCst) {
+                            let sig: DerSignature = sk.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &payload_bytes));
+                            serde_json::json!({
+                                "type": "response",
+                                "decision": "approve",
+                                "keyId": kid,
+                                "alg": "es256-der",
+                                "signature": b64::encode(sig.as_bytes()),
+                            })
+                        } else {
+                            serde_json::json!({
+                                "type": "response",
+                                "decision": "deny",
+                            })
+                        };
+                        if let Ok(resp_line) = encode_ndjson_line(&resp_json) {
+                            let _ = w.write_all(resp_line.as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                        let mut res_line = String::new();
+                        let _ = reader.read_line(&mut res_line).await;
+                    });
+                }
+            }
+        }
+    });
+    Ok(tx)
+}
+
+/// Shuts a daemon down and waits until every task holding its state has finished, so a
+/// restarted daemon is the only writer of the profile's audit ledger.
+#[cfg(feature = "backup")]
+async fn stop_daemon(daemon: latch_daemon::DaemonHandle) {
+    let state = Arc::clone(daemon.state());
+    daemon.shutdown().await;
+    for _ in 0..200 {
+        if Arc::strong_count(&state) == 1 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Starts the in-process `acme` daemon from its on-disk config with test-only overrides. The
+/// same master key reopens the local vault across restarts.
+#[cfg(feature = "backup")]
+async fn start_acme_daemon(
+    cfg_path: &Path,
+    shim_bin: &Path,
+    master_key: &VaultMasterKey,
+) -> Result<latch_daemon::DaemonHandle, Box<dyn std::error::Error>> {
+    let mut cfg = DaemonConfig::load_from_path(cfg_path)?;
+    cfg.daemon.allow_non_root_keys_dir = true;
+    cfg.daemon.age_bin = Some(shim_bin.join("age"));
+    cfg.daemon.reverse_proxy_addr = Some("127.0.0.1:0".parse()?);
+    cfg.daemon.forward_proxy_addr = Some("127.0.0.1:0".parse()?);
+    Ok(LatchDaemon::start(
+        cfg,
+        Some(cfg_path.to_path_buf()),
+        Some(Arc::new(MemoryUnsealer::new(master_key.clone()))),
+        Vec::new(),
+    )
+    .await?)
+}
+
+fn latch_cmd(
+    bin: &str,
+    home: &Path,
+    xdg_runtime: &Path,
+    shim_bin: &Path,
+    rclone_root: &Path,
+) -> Command {
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{orig_path}", shim_bin.display());
+    let mut cmd = Command::new(bin);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_RUNTIME_DIR", xdg_runtime)
+        .env("PATH", new_path)
+        .env("FAKE_RCLONE_ROOT", rclone_root)
+        .env_remove("LATCH_CONFIG")
+        .env_remove("LATCH_PROFILE")
+        .env_remove("LATCH_AGENT_SOCKET")
+        .env_remove("LATCH_ADMIN_SOCKET");
+    cmd
+}
+
+// Built around backup-enabled profiles: `profile create --backup-mode`, `latch backup`,
+// and a `profile destroy` that purges backups all need the `backup` feature.
+#[cfg(feature = "backup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destruction() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    let local1 = tmp.path().join("backup-local-1");
+    let local2 = tmp.path().join("backup-local-2");
+    let ssh_dir = tmp.path().join("backup-ssh-nas");
+    let keys_dir = tmp.path().join("keys");
+    let relay_sock = tmp.path().join("relay-elevation.sock");
+
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&xdg_runtime)?;
+    std::fs::create_dir_all(&rclone_root)?;
+
+    install_test_shims(&shim_bin)?;
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let approve_flag = Arc::new(AtomicBool::new(true));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_tx = spawn_toggleable_relay(
+        &relay_sock,
+        sk,
+        kid,
+        Arc::clone(&approve_flag),
+        Arc::clone(&observed),
+    )
+    .await?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+
+    // 1. `latch profile create acme --backend local --backup-mode crypto-shred ...`
+    let create_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "create",
+            "acme",
+            "--backend",
+            "local",
+            "--backup-mode",
+            "crypto-shred",
+            "--local-target",
+            &format!("disk1={}", local1.display()),
+            "--local-target",
+            &format!("disk2={}", local2.display()),
+            "--ssh-target",
+            &format!("nas=backup@nas.test:{}", ssh_dir.display()),
+            "--rclone-target",
+            "gdrive=mockremote:acme-backups",
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--approver-socket",
+            &relay_sock.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        create_out.status.success(),
+        "profile create failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let create_json: serde_json::Value = serde_json::from_slice(&create_out.stdout)?;
+    assert_eq!(create_json["profile"], "acme");
+    assert_eq!(create_json["backend"], "local");
+    let cfg_path = PathBuf::from(
+        create_json["config_path"]
+            .as_str()
+            .ok_or("no config_path")?,
+    );
+    let k_profile_path = PathBuf::from(
+        create_json["local_key_path"]
+            .as_str()
+            .ok_or("no local_key_path")?,
+    );
+    assert_eq!(
+        std::fs::metadata(&cfg_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&k_profile_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Duplicate `profile create acme` must fail
+    let dup_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "create", "acme", "--backend", "local"])
+        .output()?;
+    assert!(!dup_out.status.success());
+
+    // Load created config (enable allow_non_root_keys_dir + ephemeral proxy ports for test) and start daemon!
+    let master_key = VaultMasterKey::generate()?;
+    let mut daemon = start_acme_daemon(&cfg_path, &shim_bin, &master_key).await?;
+
+    // 2. `latch --profile acme secret set`, `import-sops`, `list` (value-free!), `delete`
+    let mut set_child = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "secret",
+            "set",
+            "prod-api",
+            "--value-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = set_child.stdin.take() {
+        writeln!(stdin, "SUPER_SECRET_PROD_API_KEY_999")?;
+    }
+    assert!(set_child.wait_with_output()?.status.success());
+
+    let sops_file = tmp.path().join("secrets.yaml");
+    std::fs::write(&sops_file, b"encrypted-sops-stub")?;
+    // `--sops-bin` wins over `SOPS_BIN`, which wins over plain `sops` on PATH.
+    let bogus_sops = shim_bin.join("missing-sops");
+    let sops_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("SOPS_BIN", &bogus_sops)
+        .args([
+            "--profile",
+            "acme",
+            "secret",
+            "import-sops",
+            &sops_file.display().to_string(),
+            "--sops-bin",
+            &shim_bin.join("fake-sops").display().to_string(),
+        ])
+        .output()?;
+    assert!(
+        sops_out.status.success(),
+        "import-sops failed: {}",
+        String::from_utf8_lossy(&sops_out.stderr)
+    );
+    let sops_stdout = String::from_utf8(sops_out.stdout)?;
+    assert!(sops_stdout.contains("stripe_sops_key"));
+    assert!(!sops_stdout.contains("sk_live_sops_secret_123"));
+    let import_with_env = |sops_bin: &Path| {
+        latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+            .env("SOPS_BIN", sops_bin)
+            .args([
+                "--profile",
+                "acme",
+                "secret",
+                "import-sops",
+                &sops_file.display().to_string(),
+            ])
+            .output()
+    };
+    let env_out = import_with_env(&shim_bin.join("fake-sops"))?;
+    assert!(env_out.status.success(), "{env_out:?}");
+    let missing_out = import_with_env(&bogus_sops)?;
+    assert!(!missing_out.status.success());
+    assert!(String::from_utf8(missing_out.stderr)?.contains("missing-sops"));
+
+    let list_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "secret", "list"])
+        .output()?;
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8(list_out.stdout)?;
+    assert!(list_stdout.contains("prod-api"));
+    assert!(list_stdout.contains("stripe_sops_key"));
+    assert!(list_stdout.contains("db_sops_pass"));
+    assert!(!list_stdout.contains("SUPER_SECRET_PROD_API_KEY_999"));
+    assert!(!list_stdout.contains("sk_live_sops_secret_123"));
+
+    // 3. `latch profile list` reports `acme` running (unlocked)
+    let plist_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "list", "--json"])
+        .output()?;
+    assert!(plist_out.status.success());
+    let plist_json: serde_json::Value = serde_json::from_slice(&plist_out.stdout)?;
+    let acme_entry = plist_json
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["profile"] == "acme"))
+        .ok_or("acme missing from profile list")?;
+    assert_eq!(acme_entry["running"], true);
+    assert_eq!(acme_entry["locked"], false);
+
+    // 4. `backup run` MUST reject classical age headers!
+    let bad_hdr = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("FAKE_AGE_EMIT_CLASSICAL", "1")
+        .args(["--profile", "acme", "backup", "run"])
+        .output()?;
+    assert!(!bad_hdr.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_hdr.stderr).contains("non-post-quantum"),
+        "expected PQ-only rejection, got: {}",
+        String::from_utf8_lossy(&bad_hdr.stderr)
+    );
+
+    // 5. `backup run` succeeds across local1 + local2 + ssh + rclone (testing MD5 fallback too!)
+    let bkup_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("FAKE_RCLONE_MD5_ONLY", "1")
+        .args(["--profile", "acme", "backup", "run", "--json"])
+        .output()?;
+    assert!(
+        bkup_out.status.success(),
+        "backup run failed: {}",
+        String::from_utf8_lossy(&bkup_out.stderr)
+    );
+    let bkup_json: serde_json::Value = serde_json::from_slice(&bkup_out.stdout)?;
+    assert_eq!(bkup_json["items_restored_verified"], 3);
+    assert_eq!(bkup_json["uploads"].as_array().map(Vec::len), Some(4));
+
+    // 6. `backup list` sees the backup on all 4 targets
+    let blist_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "list", "--json"])
+        .output()?;
+    assert!(blist_out.status.success());
+    let blist_json: serde_json::Value = serde_json::from_slice(&blist_out.stdout)?;
+    assert_eq!(blist_json.as_array().map(Vec::len), Some(4));
+    for target_inv in blist_json.as_array().ok_or("expected array")? {
+        assert_eq!(target_inv["stamps"].as_array().map(Vec::len), Some(1));
+    }
+
+    // 7. Delete all secrets, then `backup restore latest --from nas` recovers all 3 items!
+    for name in ["prod-api", "stripe_sops_key", "db_sops_pass"] {
+        assert!(
+            latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+                .args(["--profile", "acme", "secret", "delete", name])
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let restore_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "backup",
+            "restore",
+            "latest",
+            "--from",
+            "nas",
+            "--identity",
+            &k_profile_path.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        restore_out.status.success(),
+        "backup restore failed: {}",
+        String::from_utf8_lossy(&restore_out.stderr)
+    );
+    let restore_json: serde_json::Value = serde_json::from_slice(&restore_out.stdout)?;
+    assert_eq!(restore_json["items_imported"], 3);
+
+    // 8. `backup purge --dry-run` touches nothing; denied `backup purge` fails closed; approved purges all!
+    let purge_dry = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "purge", "--dry-run"])
+        .output()?;
+    assert!(purge_dry.status.success());
+
+    approve_flag.store(false, Ordering::SeqCst);
+    let purge_denied = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "purge"])
+        .output()?;
+    assert!(!purge_denied.status.success());
+    // Files MUST still exist after denied purge!
+    assert_eq!(std::fs::read_dir(&local1)?.count(), 2);
+
+    // A denial silences the same admin action for the daemon's cooldown: the retry is refused
+    // without prompting the approver again, even once the approver would say yes.
+    approve_flag.store(true, Ordering::SeqCst);
+    let prompts_before = observed.lock().await.len();
+    let purge_cooldown = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "purge"])
+        .output()?;
+    assert!(!purge_cooldown.status.success());
+    assert!(String::from_utf8(purge_cooldown.stderr)?.contains("admin approval cooldown"));
+    assert_eq!(observed.lock().await.len(), prompts_before);
+    assert_eq!(std::fs::read_dir(&local1)?.count(), 2);
+
+    // The cooldown lives in daemon memory; restart rather than wait it out.
+    stop_daemon(daemon).await;
+    daemon = start_acme_daemon(&cfg_path, &shim_bin, &master_key)
+        .await
+        .map_err(|e| format!("restart after purge cooldown: {e}"))?;
+    let purge_ok = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "purge", "--json"])
+        .output()?;
+    assert!(
+        purge_ok.status.success(),
+        "approved backup purge failed: {}",
+        String::from_utf8_lossy(&purge_ok.stderr)
+    );
+    assert_eq!(std::fs::read_dir(&local1)?.count(), 0);
+    assert_eq!(std::fs::read_dir(&local2)?.count(), 0);
+    assert_eq!(std::fs::read_dir(&ssh_dir)?.count(), 0);
+    assert_eq!(
+        std::fs::read_dir(rclone_root.join("acme-backups"))?.count(),
+        0
+    );
+
+    // 9. Re-run backup so `profile destroy` also exercises remote target purge, and test `profile handover --export-to`
+    assert!(
+        latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+            .args(["--profile", "acme", "backup", "run"])
+            .output()?
+            .status
+            .success()
+    );
+    let handover_bundle = tmp.path().join("acme-handover.age");
+    let handover_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "handover",
+            "acme",
+            "--export-to",
+            "age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            &handover_bundle.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        handover_out.status.success(),
+        "profile handover failed: {}",
+        String::from_utf8_lossy(&handover_out.stderr)
+    );
+    let handover_text = String::from_utf8(handover_out.stdout)?;
+    assert!(!handover_text.contains("SUPER_SECRET_PROD_API_KEY_999"));
+    assert!(handover_bundle.exists());
+    assert_eq!(
+        std::fs::metadata(&handover_bundle)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 10. `profile destroy acme`: dry-run touches nothing, denied fails closed, approved wipes ALL!
+    assert!(
+        latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+            .args(["profile", "destroy", "acme", "--dry-run"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(cfg_path.exists());
+
+    approve_flag.store(false, Ordering::SeqCst);
+    let destroy_denied = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "destroy", "acme"])
+        .output()?;
+    assert!(!destroy_denied.status.success());
+    assert!(cfg_path.exists());
+    assert!(k_profile_path.exists());
+
+    stop_daemon(daemon).await;
+    daemon = start_acme_daemon(&cfg_path, &shim_bin, &master_key)
+        .await
+        .map_err(|e| format!("restart before destroy: {e}"))?;
+    approve_flag.store(true, Ordering::SeqCst);
+    let destroy_ok = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "destroy", "acme", "--json"])
+        .output()?;
+    assert!(
+        destroy_ok.status.success(),
+        "approved profile destroy failed: {}",
+        String::from_utf8_lossy(&destroy_ok.stderr)
+    );
+    assert!(!cfg_path.exists());
+    assert!(!k_profile_path.exists());
+    assert_eq!(std::fs::read_dir(&local1)?.count(), 0);
+    assert_eq!(std::fs::read_dir(&local2)?.count(), 0);
+    assert_eq!(std::fs::read_dir(&ssh_dir)?.count(), 0);
+    assert_eq!(
+        std::fs::read_dir(rclone_root.join("acme-backups"))?.count(),
+        0
+    );
+
+    // Verify relay received `[acme]` host.name label and explicit S10 destruction targets!
+    {
+        let obs = observed.lock().await;
+        assert!(obs.iter().any(|p| p.host.name.ends_with(" [acme]")));
+        let destroy_payload = obs
+            .iter()
+            .find(|p| p.capability.id.as_str() == "latch.admin.destroy_profile")
+            .ok_or("missing destroy_profile approval payload")?;
+        assert!(destroy_payload.capability.target.contains("profile:acme"));
+        assert!(
+            destroy_payload
+                .capability
+                .target
+                .contains(&local1.display().to_string())
+        );
+        assert!(
+            destroy_payload
+                .capability
+                .target
+                .contains(&k_profile_path.display().to_string())
+        );
+        assert!(
+            obs.iter()
+                .any(|p| p.capability.id.as_str() == "latch.admin.purge_backups")
+        );
+        assert!(
+            obs.iter()
+                .any(|p| p.capability.id.as_str() == "latch.admin.handover_export")
+        );
+    }
+
+    daemon.shutdown().await;
+
+    // 11. Stopped profile destroy: fails closed when NO daemon is running, succeeds via `personal` daemon fallback!
+    assert!(
+        latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+            .args([
+                "profile",
+                "create",
+                "beta",
+                "--backend",
+                "local",
+                "--keys-dir",
+                &keys_dir.display().to_string(),
+                "--approver-socket",
+                &relay_sock.display().to_string(),
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    let beta_cfg = home.join(".config/latch/profiles/beta/latch.toml");
+    assert!(beta_cfg.exists());
+
+    // No daemon running at all -> MUST fail closed!
+    let no_daemon_destroy = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "destroy", "beta"])
+        .output()?;
+    assert!(!no_daemon_destroy.status.success());
+    assert!(beta_cfg.exists());
+
+    // Start `personal` daemon at default XDG_RUNTIME_DIR/latch/admin.sock -> fallback approval succeeds!
+    let personal_rt = xdg_runtime.join("latch");
+    std::fs::create_dir_all(&personal_rt)?;
+    let personal_cfg = DaemonConfig {
+        config_version: 2,
+        approvers: vec![ApproverConfig::RelaySocket {
+            name: "relay".to_owned(),
+            socket: relay_sock.clone(),
+        }],
+        vaults: Vec::new(),
+        daemon: DaemonSection {
+            agent_socket: personal_rt.join("agent.sock"),
+            browser_socket: Some(personal_rt.join("browser.sock")),
+            admin_socket: personal_rt.join("admin.sock"),
+            ssh_agent_socket: Some(personal_rt.join("ssh-agent.sock")),
+            reverse_proxy_addr: Some("127.0.0.1:0".parse()?),
+            forward_proxy_addr: Some("127.0.0.1:0".parse()?),
+            vault_db_path: tmp.path().join("personal-vault.sqlite"),
+            audit_log_path: tmp.path().join("personal-audit.jsonl"),
+            audit_head_path: tmp.path().join("personal-audit.head"),
+            keys_dirs: vec![keys_dir.clone()],
+            backup_dir: None,
+            user: "alice".to_owned(),
+            hostname: "macbook-pro".to_owned(),
+            machine_id: b64::encode(&[0x77u8; 32]),
+            browser_cookie_socket: None,
+            allow_synced_passkeys: false,
+            allow_loopback_http: false,
+            blocked_env_prefixes: latch_daemon::config::default_blocked_env_prefixes(),
+            default_adhoc_route_tier: ApprovalTier::SignedApproval,
+            default_inject_file_tier: ApprovalTier::SignedApproval,
+            default_credential_helper_tier: ApprovalTier::SignedApproval,
+            allow_non_root_keys_dir: true,
+            allow_debugger_attach: true,
+            allow_loopback_proxy_targets: true,
+            strict_forward_proxy: true,
+            global_oauth_capture_guard: false,
+            allowlisted_tunnel_hosts: Vec::new(),
+            agent_allowed_uids: Vec::new(),
+            ssh_allowed_uids: Vec::new(),
+            browser_allowed_uids: Vec::new(),
+            admin_allowed_uids: Vec::new(),
+            agent_socket_group: None,
+            agent_socket_mode: Some(0o600),
+            ssh_socket_mode: Some(0o600),
+            unseal_mode: None,
+            age_se_identity_path: None,
+            sealed_master_key_path: None,
+            age_bin: Some(shim_bin.join("age")),
+            profile: None,
+            allow_vault_browser_fill: false,
+            default_browser_fill_tier: ApprovalTier::SignedApproval,
+            default_vault_exec_tier: ApprovalTier::SignedApproval,
+            capture_exec_approval_tier: ApprovalTier::Auto,
+            capture_save_approval_tier: ApprovalTier::Auto,
+            generate_login_approval_tier: ApprovalTier::Auto,
+            generate_alias_approval_tier: ApprovalTier::Auto,
+            auto_sync_interval_secs: None,
+        },
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: Vec::new(),
+        alias_providers: Vec::new(),
+    };
+    let personal_daemon = LatchDaemon::start(
+        personal_cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+
+    let fallback_destroy = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "destroy", "beta"])
+        .output()?;
+    assert!(
+        fallback_destroy.status.success(),
+        "fallback personal-daemon destroy failed: {}",
+        String::from_utf8_lossy(&fallback_destroy.stderr)
+    );
+    assert!(!beta_cfg.exists());
+
+    personal_daemon.shutdown().await;
+    let _ = relay_tx.send(());
+    Ok(())
+}
+
+// Built around backup-enabled profiles: `profile create --backup-mode`, `latch backup`,
+// and a `profile destroy` that purges backups all need the `backup` feature.
+#[cfg(feature = "backup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    let shared_backup_dir = tmp.path().join("shared-backups");
+    let keys_dir = tmp.path().join("keys");
+    let relay_sock = tmp.path().join("relay-elevation.sock");
+
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&xdg_runtime)?;
+    std::fs::create_dir_all(&rclone_root)?;
+    std::fs::create_dir_all(&shared_backup_dir)?;
+
+    install_test_shims(&shim_bin)?;
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let approve_flag = Arc::new(AtomicBool::new(true));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_tx = spawn_toggleable_relay(
+        &relay_sock,
+        sk,
+        kid,
+        Arc::clone(&approve_flag),
+        Arc::clone(&observed),
+    )
+    .await?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+
+    // S16: `profile create` resolves username from USER / LOGNAME (never hardcoded "kgriset")
+    let create_acme = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("USER", "")
+        .env("LOGNAME", "alice-ci")
+        .args([
+            "profile",
+            "create",
+            "acme",
+            "--backend",
+            "local",
+            "--backup-mode",
+            "crypto-shred",
+            "--local-target",
+            &format!("disk={}", shared_backup_dir.display()),
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--approver-socket",
+            &relay_sock.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        create_acme.status.success(),
+        "create acme failed: {}",
+        String::from_utf8_lossy(&create_acme.stderr)
+    );
+    let acme_json: serde_json::Value = serde_json::from_slice(&create_acme.stdout)?;
+    let acme_cfg_path = PathBuf::from(acme_json["config_path"].as_str().ok_or("no cfg")?);
+    let acme_key_path = PathBuf::from(acme_json["local_key_path"].as_str().ok_or("no key")?);
+    let mut acme_cfg = DaemonConfig::load_from_path(&acme_cfg_path)?;
+    assert_eq!(acme_cfg.daemon.user, "alice-ci");
+
+    // Create a second profile `acme-prod` sharing the SAME backup directory!
+    let create_prod = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .env("USER", "bob-ci")
+        .args([
+            "profile",
+            "create",
+            "acme-prod",
+            "--backend",
+            "local",
+            "--backup-mode",
+            "crypto-shred",
+            "--local-target",
+            &format!("disk={}", shared_backup_dir.display()),
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--approver-socket",
+            &relay_sock.display().to_string(),
+            "--json",
+        ])
+        .output()?;
+    assert!(create_prod.status.success());
+    let prod_json: serde_json::Value = serde_json::from_slice(&create_prod.stdout)?;
+    let prod_cfg_path = PathBuf::from(prod_json["config_path"].as_str().ok_or("no prod cfg")?);
+
+    // S10: `profile destroy acme --config <acme-prod.toml>` MUST be refused!
+    let mismatch_destroy = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "destroy",
+            "acme",
+            "--config",
+            &prod_cfg_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(!mismatch_destroy.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch_destroy.stderr).contains("belongs to profile"),
+        "expected profile mismatch error, got: {}",
+        String::from_utf8_lossy(&mismatch_destroy.stderr)
+    );
+    assert!(acme_cfg_path.exists());
+    assert!(prod_cfg_path.exists());
+
+    // Start `acme` daemon
+    acme_cfg.daemon.allow_non_root_keys_dir = true;
+    acme_cfg.daemon.age_bin = Some(shim_bin.join("age"));
+    acme_cfg.daemon.reverse_proxy_addr = Some("127.0.0.1:0".parse()?);
+    acme_cfg.daemon.forward_proxy_addr = Some("127.0.0.1:0".parse()?);
+    let daemon = LatchDaemon::start(
+        acme_cfg,
+        Some(acme_cfg_path.clone()),
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+
+    // S15: `--field-stdin` reads custom field value from stdin (never argv) and merges on update!
+    let mut set1 = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "secret",
+            "set",
+            "svc-cred",
+            "--username",
+            "svc-user",
+            "--password-stdin",
+            "--field-stdin",
+            "api_token",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = set1.stdin.take() {
+        writeln!(stdin, "pw-initial")?;
+        writeln!(stdin, "tok-from-stdin")?;
+    }
+    assert!(set1.wait_with_output()?.status.success());
+
+    // Merge update adding second field via `--field-stdin` preserves first field & username!
+    let mut set2 = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "secret",
+            "set",
+            "svc-cred",
+            "--field-stdin",
+            "webhook_secret",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = set2.stdin.take() {
+        writeln!(stdin, "whsec-stdin")?;
+    }
+    assert!(set2.wait_with_output()?.status.success());
+
+    let list_sec = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "secret", "list"])
+        .output()?;
+    let list_sec_text = String::from_utf8(list_sec.stdout)?;
+    assert!(list_sec_text.contains("api_token"));
+    assert!(list_sec_text.contains("webhook_secret"));
+    assert!(!list_sec_text.contains("tok-from-stdin"));
+    assert!(!list_sec_text.contains("whsec-stdin"));
+
+    // S11: `profile handover --export-to` rejects classical recipient without `--allow-classical-recipient`
+    let classical_key = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let handover_classical_out = tmp.path().join("handover-classical.age");
+    let rejected_handover = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "handover",
+            "acme",
+            "--export-to",
+            classical_key,
+            &handover_classical_out.display().to_string(),
+        ])
+        .output()?;
+    assert!(!rejected_handover.status.success());
+    assert!(!handover_classical_out.exists());
+
+    // Succeeds when `--allow-classical-recipient` is explicitly passed!
+    let allowed_handover = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "profile",
+            "handover",
+            "acme",
+            "--export-to",
+            classical_key,
+            &handover_classical_out.display().to_string(),
+            "--allow-classical-recipient",
+        ])
+        .output()?;
+    assert!(
+        allowed_handover.status.success(),
+        "classical opt-in handover failed: {}",
+        String::from_utf8_lossy(&allowed_handover.stderr)
+    );
+    assert!(handover_classical_out.exists());
+
+    // S1 & S14: Create real backup for `acme`, plus seed:
+    // - `acme-prod` complete backup in the SAME directory
+    // - an older `acme` complete backup
+    // - a newer INCOMPLETE `acme` backup (missing `.key.age`)
+    let run_bk = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "run"])
+        .output()?;
+    assert!(run_bk.status.success());
+
+    let prod_b = shared_backup_dir.join("latch-vault-acme-prod-20261211T160000Z.backup");
+    let prod_k = shared_backup_dir.join("latch-vault-acme-prod-20261211T160000Z.key.age");
+    std::fs::write(&prod_b, b"acme-prod-backup-bytes")?;
+    std::fs::write(&prod_k, b"acme-prod-key-bytes")?;
+
+    let older_acme_b = shared_backup_dir.join("latch-vault-acme-20200101T000000Z.backup");
+    let older_acme_k = shared_backup_dir.join("latch-vault-acme-20200101T000000Z.key.age");
+    std::fs::write(&older_acme_b, b"old-acme-backup")?;
+    std::fs::write(&older_acme_k, b"old-acme-key")?;
+
+    let incomplete_new_acme_b = shared_backup_dir.join("latch-vault-acme-20991231T235959Z.backup");
+    std::fs::write(&incomplete_new_acme_b, b"partial-failed-upload")?;
+
+    // S1: `acme`'s `backup list` must NEVER include `acme-prod`!
+    let acme_list = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "list", "--json"])
+        .output()?;
+    assert!(acme_list.status.success());
+    let acme_list_text = String::from_utf8(acme_list.stdout)?;
+    assert!(!acme_list_text.contains("acme-prod"));
+    assert!(!acme_list_text.contains("20261211T160000Z"));
+
+    // S1: `backup restore ../escape` MUST be rejected!
+    let bad_restore = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "backup",
+            "restore",
+            "../escape",
+            "--from",
+            "disk",
+            "--identity",
+            &acme_key_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(!bad_restore.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_restore.stderr).contains("invalid backup stamp"),
+        "expected invalid stamp error, got: {}",
+        String::from_utf8_lossy(&bad_restore.stderr)
+    );
+
+    // S1 & S14: `acme`'s `backup prune --keep 1` keeps the real complete backup (not evicted by
+    // the newer incomplete 20991231T235959Z upload!), prunes the older 20200101T000000Z pair,
+    // and NEVER touches `acme-prod`!
+    let prune_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "prune", "--keep", "1"])
+        .output()?;
+    assert!(
+        prune_out.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&prune_out.stderr)
+    );
+    assert!(!older_acme_b.exists());
+    assert!(!older_acme_k.exists());
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    // S1: `acme`'s `backup restore latest` restores the preserved complete backup cleanly!
+    let restore_ok = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args([
+            "--profile",
+            "acme",
+            "backup",
+            "restore",
+            "latest",
+            "--from",
+            "disk",
+            "--identity",
+            &acme_key_path.display().to_string(),
+        ])
+        .output()?;
+    assert!(
+        restore_ok.status.success(),
+        "restore latest failed after prune: {}",
+        String::from_utf8_lossy(&restore_ok.stderr)
+    );
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    // S1: `acme`'s `backup purge` and `profile destroy acme` NEVER touch `acme-prod`'s files!
+    let purge_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["--profile", "acme", "backup", "purge"])
+        .output()?;
+    assert!(purge_out.status.success());
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    let destroy_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+        .args(["profile", "destroy", "acme"])
+        .output()?;
+    assert!(destroy_out.status.success());
+    assert!(prod_b.exists());
+    assert!(prod_k.exists());
+
+    daemon.shutdown().await;
+    let _ = relay_tx.send(());
+    Ok(())
+}
+
+/// Installs fake `launchctl`, `systemctl`, and `age-plugin-se` shims. The service managers run
+/// whatever `latchd` command line the rendered plist or unit names, record every invocation in
+/// `$FAKE_SERVICE_DIR`, and stop the daemon by pid, so the real user's LaunchAgents and systemd
+/// user units are never touched.
+fn install_service_shims(bin_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(bin_dir)?;
+    write_executable(
+        &bin_dir.join("launchctl"),
+        r#"#!/bin/sh
+dir="$FAKE_SERVICE_DIR"
+printf '%s\n' "$*" >> "$dir/launchctl.log"
+case "$1" in
+  bootout)
+    if [ "$FAKE_SERVICE_UNINSTALL_FAIL" = "1" ]; then
+      echo "Boot-out failed: 1: Operation not permitted" >&2
+      exit 1
+    fi
+    if [ -f "$dir/pid" ]; then
+      kill "$(cat "$dir/pid")" 2>/dev/null
+      rm -f "$dir/pid"
+      exit 0
+    fi
+    echo "Boot-out failed: 3: No such process" >&2
+    exit 3
+    ;;
+  bootstrap)
+    plist="$3"
+    [ -f "$plist" ] || exit 5
+    args=$(awk '/<key>ProgramArguments<\/key>/ { f = 1; next } f && /<\/array>/ { exit } f && /<string>/ { sub(/.*<string>/, ""); sub(/<\/string>.*/, ""); print }' "$plist")
+    set -f
+    old_ifs=$IFS
+    IFS='
+'
+    set -- $args
+    IFS=$old_ifs
+    "$@" >>"$dir/latchd.log" 2>&1 </dev/null &
+    echo $! > "$dir/pid"
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+    )?;
+    write_executable(
+        &bin_dir.join("systemctl"),
+        r#"#!/bin/sh
+dir="$FAKE_SERVICE_DIR"
+printf '%s\n' "$*" >> "$dir/systemctl.log"
+[ "$1" = "--user" ] || exit 1
+shift
+cmd="$1"
+shift
+now=""
+if [ "$1" = "--now" ]; then
+  now=1
+  shift
+fi
+unit_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$1"
+stop_it() {
+  if [ -f "$dir/pid" ]; then
+    kill "$(cat "$dir/pid")" 2>/dev/null
+    rm -f "$dir/pid"
+    return 0
+  fi
+  return 5
+}
+case "$cmd" in
+  daemon-reload) exit 0 ;;
+  enable)
+    [ -f "$unit_file" ] || exit 1
+    if [ -n "$now" ]; then
+      set -f
+      set -- $(sed -n 's/^ExecStart=//p' "$unit_file")
+      "$@" >>"$dir/latchd.log" 2>&1 </dev/null &
+      echo $! > "$dir/pid"
+    fi
+    exit 0
+    ;;
+  stop) stop_it; exit $? ;;
+  disable)
+    if [ "$FAKE_SERVICE_UNINSTALL_FAIL" = "1" ]; then
+      echo "Failed to disable unit: permission denied" >&2
+      exit 1
+    fi
+    [ -n "$now" ] && stop_it
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+    )?;
+    write_executable(
+        &bin_dir.join("age-plugin-se"),
+        r#"#!/bin/sh
+if [ "$FAKE_SE_FAIL" = "1" ]; then
+  echo "age-plugin-se: error: The operation couldn't be completed. (OSStatus error -25308.)" >&2
+  exit 1
+fi
+if [ "$1" = "keygen" ] && [ "$2" = "--pq" ]; then
+  printf '# created: 2026-12-11T00:00:00Z\n'
+  printf '# access control: none\n'
+  printf '# public key: age1se1qt47vgsxn53m74zf6uqlkv2wy875g4e7e80a9rypep53c75lm0e4kfd7z2f\n'
+  printf '# public key (post-quantum): age1tagpq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\n'
+  printf 'AGE-PLUGIN-SE-1FAKESECUREENCLAVEIDENTITY\n'
+  exit 0
+fi
+echo "unexpected age-plugin-se args: $*" >&2
+exit 1
+"#,
+    )?;
+    Ok(())
+}
+
+/// Kills the shim-launched `latchd` if a test step fails before `profile stop`/`destroy`.
+struct ServicePidGuard(PathBuf);
+
+impl Drop for ServicePidGuard {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+fn wait_for(timeout: std::time::Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    done()
+}
+
+/// Helper entrypoint used by the standalone `latchd` shim when `cargo test -p latch-cli`
+/// runs in a fresh target directory without a prebuilt `latchd` binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked by standalone latchd test shim"]
+async fn latchd_test_helper() -> TestResult {
+    let Ok(cfg_raw) = std::env::var("LATCH_TEST_LATCHD_CONFIG") else {
+        return Ok(());
+    };
+    let cfg_path = PathBuf::from(cfg_raw);
+    let cfg = DaemonConfig::load_from_path(&cfg_path)?;
+    let unsealer: Option<Arc<dyn KeyUnsealer>> = match (
+        &cfg.daemon.age_se_identity_path,
+        &cfg.daemon.sealed_master_key_path,
+    ) {
+        (Some(id_path), Some(sealed_path)) => {
+            let mut u = AgeSeUnsealer::new(id_path, sealed_path);
+            if let Some(age_bin) = &cfg.daemon.age_bin {
+                u.age_bin = age_bin.clone();
+            }
+            Some(Arc::new(u))
+        }
+        _ => None,
+    };
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let handle = LatchDaemon::start(cfg, Some(cfg_path), unsealer, Vec::new()).await?;
+    let shutdown_notify = Arc::clone(&handle.state().shutdown_notify);
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = shutdown_notify.notified() => {}
+    }
+    handle.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult {
+    let macos = cfg!(target_os = "macos");
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    let svc_dir = tmp.path().join("svc");
+    let keys_dir = tmp.path().join("keys");
+    let relay_sock = tmp.path().join("relay-elevation.sock");
+    for d in [&home, &xdg_runtime, &rclone_root, &svc_dir] {
+        std::fs::create_dir_all(d)?;
+    }
+    install_test_shims(&shim_bin)?;
+    install_service_shims(&shim_bin)?;
+    let _pid_guard = ServicePidGuard(svc_dir.join("pid"));
+    let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+    let approve_flag = Arc::new(AtomicBool::new(true));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let relay_tx = spawn_toggleable_relay(
+        &relay_sock,
+        sk,
+        kid,
+        Arc::clone(&approve_flag),
+        Arc::clone(&observed),
+    )
+    .await?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let sibling_latchd = Path::new(latch_bin).with_file_name("latchd");
+    let latchd_bin = if sibling_latchd.exists() {
+        sibling_latchd
+    } else {
+        let test_exe = std::env::current_exe()?;
+        let helper_latchd = shim_bin.join("latchd");
+        write_executable(
+            &helper_latchd,
+            &format!(
+                "#!/bin/sh\ncfg=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--config\" ]; then\n    cfg=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nexec env LATCH_TEST_LATCHD_CONFIG=\"$cfg\" '{}' --ignored --exact latchd_test_helper --nocapture\n",
+                test_exe.display()
+            ),
+        )?;
+        helper_latchd
+    };
+    for tool in ["latch-approve-fido2", "fido2-assert", "fido2-token"] {
+        write_executable(&shim_bin.join(tool), "#!/bin/sh\nexit 0\n")?;
+    }
+    let run = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root);
+        cmd.env("FAKE_SERVICE_DIR", &svc_dir).args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output()
+    };
+    let uid = latch_platform::current_uid();
+
+    // `personal` is allowed in `profile start` and `profile stop` (start reports missing config,
+    // stop succeeds cleanly when not running), while `profile destroy personal` remains refused.
+    let personal_start_missing = run(&["profile", "start", "personal"], &[])?;
+    assert!(!personal_start_missing.status.success());
+    assert!(String::from_utf8_lossy(&personal_start_missing.stderr).contains("config not found"));
+    let personal_stop_idle = run(&["profile", "stop", "personal"], &[])?;
+    assert!(
+        personal_stop_idle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&personal_stop_idle.stderr)
+    );
+    assert!(String::from_utf8_lossy(&personal_stop_idle.stdout).contains("was not running"));
+    let personal_destroy = run(&["profile", "destroy", "personal"], &[])?;
+    assert!(!personal_destroy.status.success());
+    assert!(
+        String::from_utf8_lossy(&personal_destroy.stderr)
+            .contains("refusing to destroy reserved `personal` profile")
+    );
+
+    // `profile create --backend bitwarden` requires `--bitwarden-url` (refuses to emit invalid config).
+    let bad_bw = run(
+        &["profile", "create", "bw-bad", "--backend", "bitwarden"],
+        &[],
+    )?;
+    assert!(!bad_bw.status.success());
+    assert!(String::from_utf8_lossy(&bad_bw.stderr).contains("--bitwarden-url"));
+    assert!(
+        !home
+            .join(".config/latch/profiles/bw-bad/latch.toml")
+            .exists()
+    );
+
+    let created = run(
+        &[
+            "profile",
+            "create",
+            "svc",
+            "--backend",
+            "local",
+            "--keys-dir",
+            &keys_dir.display().to_string(),
+            "--approver-socket",
+            &relay_sock.display().to_string(),
+            "--json",
+        ],
+        &[],
+    )?;
+    assert!(
+        created.status.success(),
+        "profile create failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let created_json: serde_json::Value = serde_json::from_slice(&created.stdout)?;
+    let cfg_path = PathBuf::from(
+        created_json["config_path"]
+            .as_str()
+            .ok_or("no config_path")?,
+    );
+    let data_dir = PathBuf::from(created_json["data_dir"].as_str().ok_or("no data_dir")?);
+    let mut cfg = DaemonConfig::load_from_path(&cfg_path)?;
+    cfg.daemon.allow_non_root_keys_dir = true;
+    cfg.daemon.reverse_proxy_addr = Some("127.0.0.1:0".parse()?);
+    cfg.daemon.forward_proxy_addr = Some("127.0.0.1:0".parse()?);
+    std::fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
+    let canonical_cfg = std::fs::canonicalize(&cfg_path)?;
+
+    let (service_path, service_label, manager_log) = if macos {
+        (
+            home.join("Library/LaunchAgents/dev.latch.daemon.svc.plist"),
+            "dev.latch.daemon.svc",
+            svc_dir.join("launchctl.log"),
+        )
+    } else {
+        (
+            home.join(".config/systemd/user/latchd-svc.service"),
+            "latchd-svc.service",
+            svc_dir.join("systemctl.log"),
+        )
+    };
+    let identity_path = data_dir.join("se-identity.txt");
+    let sealed_path = data_dir.join("master-key.age");
+
+    if macos {
+        let locked_screen = run(&["profile", "start", "svc"], &[("FAKE_SE_FAIL", "1")])?;
+        assert!(!locked_screen.status.success());
+        let stderr = String::from_utf8_lossy(&locked_screen.stderr);
+        assert!(stderr.contains("-25308"), "{stderr}");
+        assert!(
+            stderr.contains("unlock the Mac screen once and retry, or pass --no-se"),
+            "{stderr}"
+        );
+        assert!(!identity_path.exists());
+        assert!(!sealed_path.exists());
+        assert!(!service_path.exists());
+        let untouched = DaemonConfig::load_from_path(&cfg_path)?;
+        assert!(untouched.daemon.sealed_master_key_path.is_none());
+        assert!(untouched.daemon.age_se_identity_path.is_none());
+    }
+
+    let started = run(&["profile", "start", "svc", "--json"], &[])?;
+    assert!(
+        started.status.success(),
+        "profile start failed: {}\nlatchd log:\n{}",
+        String::from_utf8_lossy(&started.stderr),
+        std::fs::read_to_string(svc_dir.join("latchd.log")).unwrap_or_default()
+    );
+    let started_json: serde_json::Value = serde_json::from_slice(&started.stdout)?;
+    assert_eq!(started_json["profile"], "svc");
+    assert_eq!(started_json["running"], true);
+    assert_eq!(started_json["locked"], !macos);
+    assert_eq!(started_json["secure_enclave"], macos);
+    assert_eq!(started_json["secure_enclave_provisioned"], macos);
+    assert_eq!(started_json["service_label"], service_label);
+    assert_eq!(
+        started_json["service_path"],
+        service_path.display().to_string()
+    );
+    assert_eq!(
+        started_json["config_path"],
+        canonical_cfg.display().to_string()
+    );
+    assert_eq!(
+        started_json["agent_socket"],
+        cfg.daemon.agent_socket.display().to_string()
+    );
+    for key in ["reverse_proxy_addr", "forward_proxy_addr"] {
+        let addr = started_json[key].as_str().ok_or("missing proxy addr")?;
+        assert!(
+            addr.starts_with("127.0.0.1:") && !addr.ends_with(":0"),
+            "{addr}"
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&service_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let definition = std::fs::read_to_string(&service_path)?;
+    let canonical_latchd = std::fs::canonicalize(&latchd_bin)?;
+    if macos {
+        assert!(definition.contains(&format!(
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>--config</string>\n\t\t<string>{}</string>\n\t</array>",
+            canonical_latchd.display(),
+            canonical_cfg.display()
+        )));
+        assert!(definition.contains(&format!("<key>{}</key>", sealed_path.display())));
+        assert!(definition.contains(&format!(
+            "<key>PATH</key>\n\t\t<string>{}:/usr/bin:/bin</string>",
+            shim_bin.display()
+        )));
+        for p in [&identity_path, &sealed_path] {
+            assert_eq!(std::fs::metadata(p)?.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(
+            std::fs::metadata(&cfg_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let sealed_cfg = DaemonConfig::load_from_path(&cfg_path)?;
+        assert_eq!(
+            sealed_cfg.daemon.sealed_master_key_path.as_deref(),
+            Some(sealed_path.as_path())
+        );
+        assert_eq!(
+            sealed_cfg.daemon.age_se_identity_path.as_deref(),
+            Some(identity_path.as_path())
+        );
+        assert!(sealed_cfg.daemon.allow_non_root_keys_dir);
+        assert!(
+            std::fs::read_to_string(&manager_log)?
+                .contains(&format!("bootstrap gui/{uid} {}", service_path.display()))
+        );
+    } else {
+        assert!(definition.contains(&format!(
+            "ExecStart={} --config {}\n",
+            canonical_latchd.display(),
+            canonical_cfg.display()
+        )));
+        let log = std::fs::read_to_string(&manager_log)?;
+        assert!(log.contains("--user daemon-reload"));
+        assert!(log.contains("--user enable --now latchd-svc.service"));
+    }
+
+    let listed = run(&["profile", "list", "--json"], &[])?;
+    assert!(listed.status.success());
+    let listed_json: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
+    let entries = listed_json.as_array().ok_or("profile list not an array")?;
+    let svc_entry = entries
+        .iter()
+        .find(|e| e["profile"] == "svc")
+        .ok_or("svc missing from profile list")?;
+    assert_eq!(svc_entry["running"], true);
+    assert_eq!(svc_entry["locked"], !macos);
+    let personal_entry = entries
+        .iter()
+        .find(|e| e["profile"] == "personal")
+        .ok_or("personal missing from profile list")?;
+    assert!(personal_entry["config_path"].is_null());
+
+    let stopped = run(&["profile", "stop", "svc", "--json"], &[])?;
+    assert!(
+        stopped.status.success(),
+        "profile stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let stopped_json: serde_json::Value = serde_json::from_slice(&stopped.stdout)?;
+    assert_eq!(stopped_json["stopped"], true);
+    assert_eq!(stopped_json["shutdown_sent"], true);
+    assert_eq!(stopped_json["service_label"], service_label);
+    assert!(std::os::unix::net::UnixStream::connect(&cfg.daemon.agent_socket).is_err());
+    assert!(service_path.exists());
+    let stop_line = if macos {
+        format!("bootout gui/{uid} {}", service_path.display())
+    } else {
+        "--user stop latchd-svc.service".to_owned()
+    };
+    assert!(std::fs::read_to_string(&manager_log)?.contains(&stop_line));
+
+    let stopped_again = run(&["profile", "stop", "svc"], &[])?;
+    assert!(stopped_again.status.success());
+    assert!(String::from_utf8_lossy(&stopped_again.stdout).contains("was not running"));
+
+    let restarted = run(&["profile", "start", "svc", "--json"], &[])?;
+    assert!(
+        restarted.status.success(),
+        "profile restart failed: {}",
+        String::from_utf8_lossy(&restarted.stderr)
+    );
+    let restarted_json: serde_json::Value = serde_json::from_slice(&restarted.stdout)?;
+    assert_eq!(restarted_json["secure_enclave_provisioned"], false);
+    assert_eq!(restarted_json["locked"], !macos);
+
+    // If the service manager fails unexpectedly during uninstall, `profile destroy` propagates the
+    // error and refuses to delete profile data or config.
+    let failed_uninstall = run(
+        &["profile", "destroy", "svc"],
+        &[("FAKE_SERVICE_UNINSTALL_FAIL", "1")],
+    )?;
+    assert!(!failed_uninstall.status.success());
+    assert!(
+        cfg_path.exists(),
+        "config must not be deleted on uninstall error"
+    );
+    assert!(
+        data_dir.exists(),
+        "data dir must not be deleted on uninstall error"
+    );
+
+    // Restart so `svc` can approve its own clean destruction, then destroy cleanly.
+    let restarted_again = run(&["profile", "start", "svc", "--json"], &[])?;
+    assert!(
+        restarted_again.status.success(),
+        "profile restart after failed uninstall failed: {}",
+        String::from_utf8_lossy(&restarted_again.stderr)
+    );
+
+    let destroyed = run(&["profile", "destroy", "svc", "--json"], &[])?;
+    assert!(
+        destroyed.status.success(),
+        "profile destroy failed: {}",
+        String::from_utf8_lossy(&destroyed.stderr)
+    );
+    assert!(!service_path.exists());
+    assert!(!cfg_path.exists());
+    assert!(!data_dir.exists());
+    let uninstall_line = if macos {
+        format!("bootout gui/{uid} {}", service_path.display())
+    } else {
+        "--user disable --now latchd-svc.service".to_owned()
+    };
+    let manager_calls = std::fs::read_to_string(&manager_log)?;
+    assert!(
+        manager_calls
+            .lines()
+            .last()
+            .is_some_and(|l| { l == uninstall_line || (!macos && l == "--user daemon-reload") })
+    );
+    assert!(manager_calls.contains(&uninstall_line));
+    assert!(wait_for(std::time::Duration::from_secs(5), || {
+        std::os::unix::net::UnixStream::connect(&cfg.daemon.agent_socket).is_err()
+    }));
+
+    // `latch init --start` initializes and starts the `personal` profile service, and
+    // `latch profile stop personal` stops it cleanly.
+    let init_started = run(
+        &[
+            "init",
+            "--yes",
+            "--approver",
+            "none",
+            "--unseal",
+            "passphrase",
+            "--start",
+            "--json",
+        ],
+        &[],
+    )?;
+    assert!(
+        init_started.status.success(),
+        "latch init --start failed: {}\nlatchd log:\n{}",
+        String::from_utf8_lossy(&init_started.stderr),
+        std::fs::read_to_string(svc_dir.join("latchd.log")).unwrap_or_default()
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_started.stdout)?;
+    assert_eq!(init_json["profile"], "personal");
+    assert_eq!(init_json["service"]["profile"], "personal");
+    assert_eq!(init_json["service"]["running"], true);
+    let personal_status = run(&["status", "--json"], &[])?;
+    assert!(
+        personal_status.status.success(),
+        "personal status failed: {}",
+        String::from_utf8_lossy(&personal_status.stderr)
+    );
+    let personal_stopped = run(&["profile", "stop", "personal", "--json"], &[])?;
+    assert!(
+        personal_stopped.status.success(),
+        "personal stop failed: {}",
+        String::from_utf8_lossy(&personal_stopped.stderr)
+    );
+    let personal_stopped_json: serde_json::Value =
+        serde_json::from_slice(&personal_stopped.stdout)?;
+    assert_eq!(personal_stopped_json["profile"], "personal");
+    assert_eq!(personal_stopped_json["stopped"], true);
+
+    let _ = relay_tx.send(());
+    Ok(())
+}
+
+#[test]
+fn profile_create_bitwarden_email_flag_and_omission_note() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    for d in [&home, &xdg_runtime, &shim_bin, &rclone_root] {
+        std::fs::create_dir_all(d)?;
+    }
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let run = |args: &[&str]| {
+        latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
+            .args(args)
+            .output()
+    };
+
+    // `--bitwarden-email` is rejected with `--backend local`.
+    let bad = run(&[
+        "profile",
+        "create",
+        "local-bad",
+        "--backend",
+        "local",
+        "--bitwarden-email",
+        "alice@example.com",
+    ])?;
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--bitwarden-email"));
+
+    // With `--bitwarden-email`, `[bitwarden].email` is populated and no note is emitted.
+    let with_email = run(&[
+        "profile",
+        "create",
+        "bw-with-email",
+        "--backend",
+        "bitwarden",
+        "--bitwarden-url",
+        "https://vault.example",
+        "--bitwarden-email",
+        "bob@example.com",
+        "--json",
+    ])?;
+    assert!(
+        with_email.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with_email.stderr)
+    );
+    let with_json: serde_json::Value = serde_json::from_slice(&with_email.stdout)?;
+    assert!(with_json.get("note").is_none());
+    let with_cfg = DaemonConfig::load_from_path(Path::new(
+        with_json["config_path"].as_str().ok_or("config_path")?,
+    ))?;
+    assert_eq!(
+        with_cfg
+            .bitwarden
+            .as_ref()
+            .and_then(|bw| bw.email.as_deref()),
+        Some("bob@example.com")
+    );
+
+    // Without `--bitwarden-email`, `[bitwarden].email` is omitted and the guidance note is printed.
+    let without_email = run(&[
+        "profile",
+        "create",
+        "bw-no-email",
+        "--backend",
+        "bitwarden",
+        "--bitwarden-url",
+        "https://vault.example",
+        "--json",
+    ])?;
+    assert!(
+        without_email.status.success(),
+        "{}",
+        String::from_utf8_lossy(&without_email.stderr)
+    );
+    let without_json: serde_json::Value = serde_json::from_slice(&without_email.stdout)?;
+    let note = without_json["note"]
+        .as_str()
+        .ok_or("expected omission note in profile create JSON")?;
+    assert!(note.contains("[bitwarden].email"), "{note}");
+    assert!(note.contains("latch vault sync"), "{note}");
+    let without_cfg = DaemonConfig::load_from_path(Path::new(
+        without_json["config_path"].as_str().ok_or("config_path")?,
+    ))?;
+    assert_eq!(
+        without_cfg
+            .bitwarden
+            .as_ref()
+            .and_then(|bw| bw.email.as_deref()),
+        None
+    );
+
+    // Non-JSON text output also prints the guidance note.
+    let without_email_text = run(&[
+        "profile",
+        "create",
+        "bw-no-email-text",
+        "--backend",
+        "bitwarden",
+        "--bitwarden-url",
+        "https://vault.example",
+    ])?;
+    assert!(
+        without_email_text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&without_email_text.stderr)
+    );
+    let text = String::from_utf8_lossy(&without_email_text.stdout);
+    assert!(text.contains("[bitwarden].email"), "{text}");
+    assert!(text.contains("latch vault sync"), "{text}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_stays_open()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let xdg_runtime = tmp.path().join("run");
+    let shim_bin = tmp.path().join("shims");
+    let rclone_root = tmp.path().join("rclone-root");
+    let svc_dir = tmp.path().join("svc");
+    for d in [&home, &xdg_runtime, &rclone_root, &svc_dir] {
+        std::fs::create_dir_all(d)?;
+    }
+    install_test_shims(&shim_bin)?;
+    install_service_shims(&shim_bin)?;
+    let _pid_guard = ServicePidGuard(svc_dir.join("pid"));
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let sibling_latchd = Path::new(latch_bin).with_file_name("latchd");
+    if !sibling_latchd.exists() {
+        let test_exe = std::env::current_exe()?;
+        write_executable(
+            &shim_bin.join("latchd"),
+            &format!(
+                "#!/bin/sh\ncfg=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--config\" ]; then\n    cfg=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nexec env LATCH_TEST_LATCHD_CONFIG=\"$cfg\" '{}' --ignored --exact latchd_test_helper --nocapture\n",
+                test_exe.display()
+            ),
+        )?;
+    }
+
+    let run = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root);
+        cmd.env("FAKE_SERVICE_DIR", &svc_dir).args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output()
+    };
+
+    // Create a custom personal config outside `~/.config/latch/latch.toml` so default does NOT exist.
+    let custom_cfg = tmp.path().join("alt-personal/latch.toml");
+    let custom_cfg_arg = custom_cfg.display().to_string();
+    let inited = run(
+        &[
+            "init",
+            "--yes",
+            "--approver",
+            "none",
+            "--unseal",
+            "passphrase",
+            "--config",
+            &custom_cfg_arg,
+        ],
+        &[],
+    )?;
+    assert!(
+        inited.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&inited.stderr)
+    );
+    assert!(
+        !home.join(".config/latch/latch.toml").exists(),
+        "default personal config must not exist for this test"
+    );
+    // Point sockets into a dedicated directory outside the default runtime dir so we prove
+    // `profile stop personal` resolves sockets from `LATCH_CONFIG`, not the fallback path.
+    let alt_rt = tmp.path().join("alt-run");
+    std::fs::create_dir_all(&alt_rt)?;
+    let mut parsed_cfg = DaemonConfig::load_from_path(&custom_cfg)?;
+    parsed_cfg.daemon.agent_socket = alt_rt.join("agent.sock");
+    parsed_cfg.daemon.admin_socket = alt_rt.join("admin.sock");
+    parsed_cfg.daemon.ssh_agent_socket = Some(alt_rt.join("ssh-agent.sock"));
+    std::fs::write(&custom_cfg, toml::to_string_pretty(&parsed_cfg)?)?;
+    let canonical_custom = std::fs::canonicalize(&custom_cfg)?;
+
+    // A11: `profile start personal` and `profile stop personal` honor `LATCH_CONFIG`.
+    let started = run(
+        &["profile", "start", "personal", "--json"],
+        &[("LATCH_CONFIG", &custom_cfg_arg)],
+    )?;
+    assert!(
+        started.status.success(),
+        "profile start personal with LATCH_CONFIG failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let started_json: serde_json::Value = serde_json::from_slice(&started.stdout)?;
+    assert_eq!(started_json["profile"], "personal");
+    assert_eq!(started_json["running"], true);
+    assert_eq!(
+        started_json["config_path"],
+        canonical_custom.display().to_string()
+    );
+    assert_eq!(
+        started_json["agent_socket"],
+        parsed_cfg.daemon.agent_socket.display().to_string()
+    );
+
+    // Named profiles MUST ignore ambient `LATCH_CONFIG`.
+    let named_ignored = run(
+        &["profile", "start", "ghost"],
+        &[("LATCH_CONFIG", &custom_cfg_arg)],
+    )?;
+    assert!(
+        !named_ignored.status.success(),
+        "named profile must ignore LATCH_CONFIG"
+    );
+    assert!(
+        String::from_utf8_lossy(&named_ignored.stderr).contains("config not found"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&named_ignored.stderr)
+    );
+
+    let stopped = run(
+        &["profile", "stop", "personal", "--json"],
+        &[("LATCH_CONFIG", &custom_cfg_arg)],
+    )?;
+    assert!(
+        stopped.status.success(),
+        "profile stop personal with LATCH_CONFIG failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    let stopped_json: serde_json::Value = serde_json::from_slice(&stopped.stdout)?;
+    assert_eq!(stopped_json["stopped"], true);
+    assert_eq!(stopped_json["shutdown_sent"], true);
+    assert!(
+        std::os::unix::net::UnixStream::connect(&parsed_cfg.daemon.agent_socket).is_err(),
+        "custom agent socket must be closed after stop"
+    );
+
+    // A12: If a previous listener keeps `agent_socket` open, `profile start` must abort instead
+    // of continuing to readiness and falsely succeeding.
+    let stuck_cfg_path = tmp.path().join("stuck/latch.toml");
+    let stuck_cfg_arg = stuck_cfg_path.display().to_string();
+    let stuck_init = run(
+        &[
+            "init",
+            "--yes",
+            "--approver",
+            "none",
+            "--unseal",
+            "passphrase",
+            "--config",
+            &stuck_cfg_arg,
+        ],
+        &[],
+    )?;
+    assert!(
+        stuck_init.status.success(),
+        "stuck init failed: {}",
+        String::from_utf8_lossy(&stuck_init.stderr)
+    );
+    let stuck_rt = tmp.path().join("stuck-run");
+    std::fs::create_dir_all(&stuck_rt)?;
+    let mut stuck_cfg = DaemonConfig::load_from_path(&stuck_cfg_path)?;
+    stuck_cfg.daemon.agent_socket = stuck_rt.join("agent.sock");
+    stuck_cfg.daemon.admin_socket = stuck_rt.join("admin.sock");
+    std::fs::write(&stuck_cfg_path, toml::to_string_pretty(&stuck_cfg)?)?;
+
+    // Bind a stubborn listener that keeps accepting connections on `agent_socket`.
+    let stubborn = std::os::unix::net::UnixListener::bind(&stuck_cfg.daemon.agent_socket)?;
+    stubborn.set_nonblocking(true)?;
+    let keep_listening = Arc::new(AtomicBool::new(true));
+    let keep_listening_bg = Arc::clone(&keep_listening);
+    let accept_thread = std::thread::spawn(move || {
+        while keep_listening_bg.load(Ordering::SeqCst) {
+            let _ = stubborn.accept();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+
+    let aborted = run(
+        &["profile", "start", "personal", "--config", &stuck_cfg_arg],
+        &[],
+    )?;
+    keep_listening.store(false, Ordering::SeqCst);
+    let _ = accept_thread.join();
+
+    assert!(
+        !aborted.status.success(),
+        "profile start must abort when previous agent socket stays open"
+    );
+    let aborted_stderr = String::from_utf8_lossy(&aborted.stderr);
+    assert!(
+        aborted_stderr.contains("still accepting connections"),
+        "unexpected stderr: {aborted_stderr}"
+    );
+    Ok(())
+}

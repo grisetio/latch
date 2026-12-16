@@ -1,0 +1,153 @@
+{
+  "$defs": {
+    "AuditEvent": {
+      "properties": {
+        "approving_key_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "caller_uid": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cap_id": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/$defs/DecisionCodeEmitted"
+        },
+        "dest_host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "header_slot": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lease_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "method": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path_template": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "timestamp_unix": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "timestamp_unix",
+        "thread_id",
+        "caller_uid",
+        "session_id",
+        "cap_id",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "AuditRecord": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/AuditEvent"
+        },
+        {
+          "properties": {
+            "entry_hash": {
+              "$ref": "#/$defs/Hash"
+            },
+            "prev_hash": {
+              "$ref": "#/$defs/Hash"
+            }
+          },
+          "required": [
+            "prev_hash",
+            "entry_hash"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionCodeEmitted": {
+      "enum": [
+        "ok",
+        "no_capability",
+        "needs_approval",
+        "denied",
+        "path_denied",
+        "origin_mismatch",
+        "expired",
+        "reauth_required",
+        "lease_revoked",
+        "broker_down",
+        "forbidden"
+      ]
+    },
+    "Hash": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "$id": "https://latch.dev/schemas/v1/audit-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/AuditRecord"
+    }
+  ]
+}

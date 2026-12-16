@@ -1,0 +1,44 @@
+[package]
+name = "latch-helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "git-credential-latch"
+path = "src/bin/git_credential_latch.rs"
+
+[[bin]]
+name = "docker-credential-latch"
+path = "src/bin/docker_credential_latch.rs"
+
+[[bin]]
+name = "latch-browser-host"
+path = "src/bin/latch_browser_host.rs"
+
+[[bin]]
+name = "latch-approve-fido2"
+path = "src/bin/latch_approve_fido2.rs"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+latch-platform.workspace = true
+latch-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+p256.workspace = true

@@ -1,0 +1,8 @@
+/target
+/result
+/result-*
+.direnv/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

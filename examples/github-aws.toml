@@ -1,0 +1,95 @@
+# GitHub App and AWS SigV4 protocol signer configuration.
+# Read capabilities are auto-approved; write capabilities require a signed hardware approval.
+
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "/run/user/1000/latch/agent.sock"
+admin_socket = "/run/user/1000/latch/admin.sock"
+reverse_proxy_addr = "127.0.0.1:8788"
+forward_proxy_addr = "127.0.0.1:8789"
+vault_db_path = "/var/lib/latch/vault.db"
+audit_log_path = "/var/lib/latch/audit.jsonl"
+audit_head_path = "/var/lib/latch/audit.head"
+keys_dirs = ["/etc/latch/keys/alice"]
+user = "alice"
+hostname = "workstation"
+
+[[approvers]]
+kind = "local_fido2"
+name = "fido2-token"
+
+[[capabilities]]
+id = "github.repo.read"
+verb = "http"
+auth_scheme = "github.app"
+description = "Read-only GitHub API access minted from a GitHub App private key"
+approval_tier = "auto"
+default_ttl_secs = 600
+vault_item_id = "github-app-private-key"
+github_app_id = "123456"
+github_installation_id = "98765432"
+service_prefix = "github-read"
+forward_mitm = true
+scheme = "https"
+host = "api.github.com"
+path_glob = "/repos/**"
+methods = ["GET", "HEAD"]
+
+[[capabilities]]
+id = "github.repo.write"
+verb = "http"
+auth_scheme = "github.app"
+description = "Write GitHub API access gated by hardware approval"
+approval_tier = "signed_approval"
+default_ttl_secs = 300
+default_max_uses = 10
+vault_item_id = "github-app-private-key"
+github_app_id = "123456"
+github_installation_id = "98765432"
+service_prefix = "github-write"
+forward_mitm = true
+scheme = "https"
+host = "api.github.com"
+path_glob = "/repos/**"
+methods = ["POST", "PATCH", "PUT"]
+
+[[capabilities]]
+id = "aws.s3.read"
+verb = "http"
+auth_scheme = "aws.sigv4"
+description = "Read-only AWS S3 requests signed with SigV4 inside latchd"
+approval_tier = "auto"
+default_ttl_secs = 600
+vault_item_id = "aws-iam-deployer"
+aws_region = "us-east-1"
+aws_service = "s3"
+aws_allowed_regions = ["us-east-1", "us-west-2"]
+service_prefix = "aws-s3-read"
+forward_mitm = true
+scheme = "https"
+host = "s3.us-east-1.amazonaws.com"
+path_glob = "/**"
+methods = ["GET", "HEAD"]
+
+[[capabilities]]
+id = "aws.s3.write"
+verb = "http"
+auth_scheme = "aws.sigv4"
+description = "Write AWS S3 requests signed with SigV4 and gated by hardware approval"
+approval_tier = "signed_approval"
+default_ttl_secs = 300
+default_max_uses = 10
+vault_item_id = "aws-iam-deployer"
+aws_region = "us-east-1"
+aws_service = "s3"
+aws_allowed_regions = ["us-east-1"]
+service_prefix = "aws-s3-write"
+forward_mitm = true
+scheme = "https"
+host = "s3.us-east-1.amazonaws.com"
+path_glob = "/**"
+methods = ["PUT", "POST", "DELETE"]

@@ -1,0 +1,4401 @@
+//! `latch` CLI — synchronous agent and admin interface to `latchd`.
+
+mod approve;
+mod client;
+mod generate;
+mod init;
+mod inject;
+mod profile;
+mod run;
+mod service;
+mod sops;
+
+use clap::parser::ValueSource;
+use clap::{
+    ArgGroup, ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum,
+};
+use client::{AgentControlSession, send_admin_request, send_agent_request};
+use latch_daemon::{BackupKeyMode, DaemonConfig, VaultBackend};
+use latch_platform::paths::{ProfilePaths, resolve_client_socket};
+use latch_policy::AuditLedger;
+use latch_protocol::{
+    AdminRequest, AdminResponsePayload, AgentRequest, AgentResponse, AgentResponsePayload,
+    ApprovalTier, BackupMaterial, BitwardenSyncCredentials, BrowserFillState, CapId, CapVerb,
+    CaptureSummary, DEFAULT_SESSION_ENV_VARS, DecisionCode, HttpRunMode, OriginItemSummary,
+    UnlockMaterial, VaultItemKind, VaultItemListEntry, format_latch_error,
+};
+use profile::{DEFAULT_PROFILE, ProfileCreateArgs};
+use std::collections::BTreeMap;
+use std::io::BufRead as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use zeroize::Zeroize as _;
+
+const EXIT_OK: u8 = 0;
+const EXIT_ERROR: u8 = 1;
+/// Command-line usage error (same code clap uses).
+const EXIT_USAGE: u8 = 2;
+const EXIT_LOCKED: u8 = 3;
+const EXIT_DENIED: u8 = 4;
+/// Upper bound for inline approval waits; latchd clamps to the same range.
+const MAX_WAIT_SECS: u64 = 300;
+
+#[derive(Parser, Debug)]
+#[command(name = "latch", version, about = "Agentic secret broker CLI")]
+struct Cli {
+    /// Named profile (defaults to `personal`).
+    #[arg(long, env = "LATCH_PROFILE", global = true)]
+    profile: Option<String>,
+    /// Path to `agent.sock`.
+    #[arg(long, env = "LATCH_AGENT_SOCKET", global = true)]
+    agent_socket: Option<PathBuf>,
+    /// Path to `admin.sock`.
+    #[arg(long, env = "LATCH_ADMIN_SOCKET", global = true)]
+    admin_socket: Option<PathBuf>,
+    /// Session ID that owns leases and captures. Defaults to `LATCH_SESSION_ID`, then the first
+    /// set variable named in `LATCH_SESSION_ENV_VARS` (default `SESSION_ID`),
+    /// then `cli-<parent pid>` so commands from one shell share a session.
+    #[arg(long, env = "LATCH_SESSION_ID", global = true)]
+    session_id: Option<String>,
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Initialize a starter `latch.toml` and optionally enroll an approval key and start the service.
+    Init {
+        /// Vault backend (`local`, `bitwarden`, or `deadbolt`).
+        #[arg(long, value_enum, default_value_t = init::VaultArg::Local)]
+        vault: init::VaultArg,
+        /// Bitwarden server base URL (required with `--vault bitwarden`).
+        #[arg(long, value_name = "URL")]
+        bitwarden_url: Option<String>,
+        /// Bitwarden account email (optional with `--vault bitwarden`; required before `latch vault sync`).
+        #[arg(long, value_name = "EMAIL")]
+        bitwarden_email: Option<String>,
+        /// Hardware approver mode (`auto`, `se`, `fido2`, or `none`).
+        #[arg(long, value_enum, default_value_t = init::ApproverArg::Auto)]
+        approver: init::ApproverArg,
+        /// Optional relay approver socket (`[[approvers]] kind = "relay_socket"`).
+        #[arg(long, value_name = "PATH")]
+        approver_socket: Option<PathBuf>,
+        /// Enrolled approval key directory (`keys_dirs`); repeatable.
+        #[arg(long = "keys-dir", value_name = "DIR")]
+        keys_dirs: Vec<PathBuf>,
+        /// Vault master key unseal mode (`auto`, `se`, or `passphrase`).
+        #[arg(long, value_enum, default_value_t = init::UnsealArg::Auto)]
+        unseal: init::UnsealArg,
+        /// Override the profile's `latch.toml` path.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Install and start the user service after writing `latch.toml`.
+        #[arg(long)]
+        start: bool,
+        /// Print the plan and rendered `latch.toml` without writing anything to disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Never prompt; fail clearly if a required input is missing.
+        #[arg(long, visible_alias = "non-interactive")]
+        yes: bool,
+    },
+    /// List value-free capabilities in the catalog.
+    Catalog,
+    /// Show daemon status, lock state, active leases, and proxy addresses.
+    Status,
+    /// Request an attenuated capability lease.
+    Request {
+        cap: String,
+        #[arg(long)]
+        why: String,
+        #[arg(long)]
+        verb: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        methods: Option<Vec<String>>,
+        #[arg(long)]
+        ttl: Option<u64>,
+        #[arg(long)]
+        max_uses: Option<u32>,
+        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "300",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+    },
+    /// List value-free summaries of vault logins saved for an HTTPS page origin.
+    Logins {
+        /// Strict page origin, e.g. `https://dash.cloudflare.com`.
+        origin: String,
+        /// Only list logins that have this field (`username`, `password`, `totp`, `passkey`); repeatable.
+        #[arg(long = "field", value_name = "FIELD")]
+        fields: Vec<String>,
+        /// Sync from Bitwarden first (rate-limited by latchd).
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Wait for a pending hardware-signed approval request.
+    Wait {
+        request_id: String,
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+    /// Run an unmodified command with credentials and masked stdout/stderr.
+    ///
+    /// Sources: configured `http`/`exec` capabilities (`latch run [--proxy] <CAP>... -- <cmd>`),
+    /// ad-hoc routes (`--broker --route ALIAS=URL,...`), vault references
+    /// (`--env NAME=latch://...`, `--env-file .env.tpl`), a blind capture (`--capture`), or one
+    /// field of an unbound vault item (`--item`). HTTP capabilities reach the child as
+    /// `*_BASE_URL` plus a placeholder key, or with `--proxy` as `HTTPS_PROXY` plus a per-run CA
+    /// bundle; the child never needs Latch-specific code.
+    #[command(group(ArgGroup::new("delivery").args(["env", "stdin"]).multiple(true)))]
+    Run {
+        /// Configured capabilities to use (omit with `--capture` or `--item`).
+        #[arg(value_name = "CAP", conflicts_with_all = ["capture", "item"])]
+        caps: Vec<String>,
+        /// Deliver a blind browser capture (see `latch capture list`) instead of a capability.
+        #[arg(
+            long,
+            value_name = "CAPTURE_ID",
+            conflicts_with = "item",
+            requires = "delivery"
+        )]
+        capture: Option<String>,
+        /// Deliver one field of an unbound vault item (see `latch items`) instead of a capability.
+        #[arg(long, value_name = "ITEM_ID", requires = "delivery")]
+        item: Option<String>,
+        /// Vault that owns `--item`, when several vaults hold the same item ID.
+        #[arg(long, value_name = "VAULT_ID", requires = "item")]
+        vault: Option<String>,
+        /// Vault item field for `--item`: `password` (login default), `username`, `totp`, or
+        /// `field:<NAME>` (a secure note's single field by default).
+        #[arg(long, value_name = "FIELD")]
+        field: Option<String>,
+        /// With `--capture`/`--item`: the variable that receives the secret (`--env VAR`).
+        /// Otherwise `NAME=latch://[vault/]item/field` (or `deadbolt://...`) resolved by latchd,
+        /// or `NAME=literal` passed through unchanged. Repeatable.
+        #[arg(long, value_name = "VAR | NAME=VALUE", conflicts_with = "stdin")]
+        env: Vec<String>,
+        /// Read `NAME=VALUE` bindings like `--env` from a `.env`-style file: `#` comments,
+        /// optional `export `, simple quotes, no shell expansion. Repeatable; `--env` wins.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["capture", "item", "stdin"])]
+        env_file: Vec<PathBuf>,
+        /// Deliver the secret on the command's stdin (exact bytes, then EOF). With
+        /// capabilities, exactly one `exec` `<CAP>` is allowed.
+        #[arg(long)]
+        stdin: bool,
+        /// Expose HTTP capabilities through the forward proxy (`HTTPS_PROXY` plus a per-run CA
+        /// bundle) even when a base-URL route is available.
+        #[arg(long, conflicts_with_all = ["capture", "item", "stdin"])]
+        proxy: bool,
+        /// Open a per-run broker for `--route` (Deadbolt-compatible).
+        #[arg(long, requires = "routes", conflicts_with_all = ["capture", "item", "stdin"])]
+        broker: bool,
+        /// Ad-hoc HTTP route `ALIAS=URL[,bearer=REF|header=NAME=REF|sigv4=REGION/SERVICE,...]`
+        /// `[,env=NAME][,base-env=NAME][,method=M][,prefix=P][,glob=G][,max-body=BYTES]`.
+        #[arg(
+            long = "route",
+            value_name = "ALIAS=URL[,KEY=VALUE...]",
+            requires = "broker"
+        )]
+        routes: Vec<String>,
+        /// Keep the capture after a successful run (default: drop it when the command exits 0).
+        #[arg(long, conflicts_with = "item")]
+        keep: bool,
+        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "300",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+        #[arg(long, env = "LATCH_LEASE_TOKEN", allow_hyphen_values = true)]
+        lease: Option<String>,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Render `{{ latch://... }}` / `{{ deadbolt://... }}` placeholders in a template into an
+    /// atomic `0600` file (or stdout). A file changed since latch rendered it is never
+    /// overwritten without `--force`.
+    Inject {
+        /// Template path (default stdin).
+        #[arg(short = 'i', long = "input", value_name = "INPUT")]
+        input: Option<PathBuf>,
+        /// Output path (default or `-`: stdout).
+        #[arg(short = 'o', long = "output", value_name = "OUTPUT")]
+        output: Option<PathBuf>,
+        /// Overwrite an output file latch did not render or that changed since.
+        #[arg(long)]
+        force: bool,
+        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "300",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+        /// Lease token from `latch wait` after approving a pending request.
+        #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
+        lease: Option<String>,
+    },
+    /// Browser-plane ceremonies (value-free).
+    Browser {
+        #[command(subcommand)]
+        action: BrowserCommands,
+    },
+    /// Approve a pending request from this terminal with a hardware-backed signature
+    /// (FIDO2 security key via `fido2-assert`, a local Secure Enclave approver, or a
+    /// configured `exec` approver). With no flags, the payload comes from latchd over
+    /// `admin.sock` and the signer from the profile's `[[approvers]]` and enrolled keys.
+    Approve {
+        request_id: String,
+        /// Canonical approval payload (unpadded base64url) shown by the approval request;
+        /// `-` reads it from stdin. Default: fetched from latchd for REQUEST_ID.
+        #[arg(long, value_name = "B64", allow_hyphen_values = true)]
+        payload_b64url: Option<String>,
+        /// Enrolled key file (`<keyId>.json`) for FIDO2, or the key file passed to the
+        /// Secure Enclave approver. Default: the profile's configured approver.
+        #[arg(long, value_name = "PATH")]
+        key_file: Option<PathBuf>,
+        /// FIDO2 device path (default: first device from `fido2-token -L`).
+        #[arg(long, value_name = "DEV")]
+        fido2_device: Option<String>,
+        /// Credential ID (base64url) overriding the key file's WebAuthn binding.
+        #[arg(long, value_name = "ID")]
+        fido2_cred: Option<String>,
+        /// Relying party ID overriding the key file's WebAuthn binding.
+        #[arg(long, value_name = "RP_ID")]
+        rp_id: Option<String>,
+        /// Secure Enclave approver binary (default `latch-se-approver` on `PATH`).
+        #[arg(long, value_name = "PATH")]
+        approver_bin: Option<PathBuf>,
+    },
+    /// Onboard email-alias providers inside latchd (tokens never reach this process).
+    Alias {
+        #[command(subcommand)]
+        action: AliasCommands,
+    },
+    /// List value-free vault items that `latch run --item` can deliver (never their values).
+    Items {
+        /// Case-insensitive filter on item name, URI, or host.
+        query: Option<String>,
+        /// Sync from Bitwarden first (rate-limited by latchd).
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Generate logins, secrets, and email aliases inside latchd without revealing them.
+    Generate {
+        #[command(subcommand)]
+        command: generate::GenerateCommand,
+    },
+    /// List, drop, or save blind browser captures held by latchd (value-free).
+    Capture {
+        #[command(subcommand)]
+        action: CaptureCommands,
+    },
+    /// Initiate upstream cookie/session re-authentication for a capability.
+    Reauth { cap: String },
+    /// Run broker health and security diagnostics and show the configured approval tiers.
+    Doctor {
+        /// `latch.toml` to read approval tiers from (defaults to the profile's config).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Verify the tamper-evident audit ledger hash chain.
+    Audit {
+        #[command(subcommand)]
+        action: AuditCommands,
+    },
+    /// Manage local vault lock, sync, and encrypted offline backups.
+    Vault {
+        #[command(subcommand)]
+        action: VaultCommands,
+    },
+    /// Inspect or revoke active capability leases.
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCommands,
+    },
+    /// Run, list, restore, prune, or purge encrypted multi-target vault backups.
+    #[cfg(feature = "backup")]
+    Backup {
+        #[command(subcommand)]
+        action: BackupCommands,
+    },
+    /// Create, list, start, stop, inspect handover, or destroy isolated Latch profiles.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommands,
+    },
+    /// Manage local-backend vault secrets (`set`, `list`, `delete`, `import-sops`).
+    Secret {
+        #[command(subcommand)]
+        action: SecretCommands,
+    },
+}
+
+impl Cli {
+    /// Parses `matches` and applies the rules clap cannot express.
+    fn from_matches_validated(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let mut cli = Self::from_arg_matches(matches)?;
+        cli.command.validate()?;
+        // S1: an ambient `LATCH_LEASE_TOKEN` belongs to a capability lease. Captures and
+        // vault items only accept a lease passed explicitly with `--lease`.
+        if let Commands::Run {
+            capture,
+            item,
+            lease,
+            ..
+        } = &mut cli.command
+            && (capture.is_some() || item.is_some())
+        {
+            let from_cli = matches
+                .subcommand_matches("run")
+                .and_then(|m| m.value_source("lease"))
+                == Some(ValueSource::CommandLine);
+            if !from_cli {
+                *lease = None;
+            }
+        }
+        Ok(cli)
+    }
+}
+
+impl Commands {
+    /// `latch run` flag rules clap cannot enforce with `requires`: it skips a requirement
+    /// whose target conflicts with a present argument, `--env` means a variable name with
+    /// `--capture`/`--item` and a binding otherwise, and some source must be given.
+    fn validate(&self) -> Result<(), clap::Error> {
+        let Self::Run {
+            caps,
+            capture,
+            item,
+            field,
+            env,
+            env_file,
+            stdin,
+            proxy,
+            routes,
+            keep,
+            wait,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let usage = |kind, message: String| Err(Cli::command().error(kind, message));
+        if field.is_some() && item.is_none() {
+            return usage(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "`latch run --field` requires `--item <ITEM_ID>`".to_owned(),
+            );
+        }
+        if capture.is_some() || item.is_some() {
+            return match env.as_slice() {
+                [] => Ok(()),
+                [var] if !var.contains('=') => Ok(()),
+                _ => usage(
+                    clap::error::ErrorKind::ValueValidation,
+                    "`latch run --capture/--item` takes one `--env VAR` naming the variable that receives the secret".to_owned(),
+                ),
+            };
+        }
+        if *keep {
+            return usage(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "`latch run --keep` requires `--capture <CAPTURE_ID>`".to_owned(),
+            );
+        }
+        if let Some(bad) = env.iter().find(|e| !e.contains('=')) {
+            return usage(
+                clap::error::ErrorKind::ValueValidation,
+                format!(
+                    "`latch run --env {bad}` needs `NAME=VALUE` (a bare variable name only applies to `--capture` or `--item`)"
+                ),
+            );
+        }
+        if *stdin {
+            if caps.len() != 1 {
+                return usage(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!(
+                        "`latch run --stdin` delivers exactly one capability, got {}",
+                        caps.len()
+                    ),
+                );
+            }
+            if wait.is_some() {
+                return usage(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "`latch run <CAP> --stdin` cannot wait inline; approve first with `latch request --wait`".to_owned(),
+                );
+            }
+            return Ok(());
+        }
+        if caps.is_empty() && routes.is_empty() && env.is_empty() && env_file.is_empty() {
+            return usage(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "`latch run` needs a source: `<CAP>...`, `--broker --route`, `--env NAME=REF`, `--env-file`, `--capture`, or `--item`".to_owned(),
+            );
+        }
+        if *proxy && caps.is_empty() && routes.is_empty() {
+            return usage(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "`latch run --proxy` needs an HTTP capability or `--broker --route`".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Local,
+    Bitwarden,
+}
+
+impl BackendArg {
+    const fn to_vault_backend(self) -> VaultBackend {
+        match self {
+            Self::Local => VaultBackend::Local,
+            Self::Bitwarden => VaultBackend::Bitwarden,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackupModeArg {
+    CryptoShred,
+    Personal,
+}
+
+impl BackupModeArg {
+    const fn to_backup_key_mode(self) -> BackupKeyMode {
+        match self {
+            Self::CryptoShred => BackupKeyMode::CryptoShred,
+            Self::Personal => BackupKeyMode::Personal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SecretKindArg {
+    Login,
+    SecureNote,
+    Secret,
+}
+
+impl SecretKindArg {
+    const fn to_item_kind(self) -> VaultItemKind {
+        match self {
+            Self::Login => VaultItemKind::Login,
+            Self::SecureNote => VaultItemKind::SecureNote,
+            Self::Secret => VaultItemKind::Secret,
+        }
+    }
+}
+
+#[cfg(feature = "backup")]
+#[derive(Subcommand, Debug)]
+enum BackupCommands {
+    /// Export, restore-verify, PQ-wrap, and upload encrypted vault backups to all configured targets.
+    Run {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// List backup stamps across configured targets.
+    List {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Download, unwrap, and import a backup snapshot into the active daemon vault.
+    Restore {
+        /// Stamp (`YYYYMMDDTHHMMSSZ`) or `latest`.
+        stamp: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(long)]
+        sealed_key: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Prune old backup stamps keeping the newest N (requires hardware-signed approval unless `--dry-run`).
+    Prune {
+        #[arg(long)]
+        keep: usize,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Purge all backup files for this profile (requires hardware-signed approval unless `--dry-run`).
+    Purge {
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ProfileCommands {
+    /// Create a new isolated Latch profile with non-colliding ports and optional PQ backup config.
+    Create {
+        name: String,
+        #[arg(long, value_enum, default_value_t = BackendArg::Local)]
+        backend: BackendArg,
+        /// Bitwarden server base URL (required with `--backend bitwarden`).
+        #[arg(long, value_name = "URL")]
+        bitwarden_url: Option<String>,
+        /// Bitwarden account email (optional with `--backend bitwarden`; required before `latch vault sync`).
+        #[arg(long, value_name = "EMAIL")]
+        bitwarden_email: Option<String>,
+        #[arg(long, value_enum)]
+        backup_mode: Option<BackupModeArg>,
+        #[arg(long)]
+        backup_recipient: Option<String>,
+        #[arg(long = "ssh-target")]
+        ssh_targets: Vec<String>,
+        #[arg(long = "rclone-target")]
+        rclone_targets: Vec<String>,
+        #[arg(long = "local-target")]
+        local_targets: Vec<String>,
+        /// Enrolled approval key directory (`keys_dirs`); repeatable. Defaults to the
+        /// `personal` profile's key directories.
+        #[arg(long = "keys-dir", value_name = "DIR")]
+        keys_dirs: Vec<PathBuf>,
+        /// Relay approver socket (`[[approvers]] kind = "relay_socket"`), for example an external
+        /// `elevation.sock`. Defaults to the `personal` profile's approvers.
+        #[arg(long, value_name = "PATH")]
+        approver_socket: Option<PathBuf>,
+    },
+    /// List `personal` and all named profiles with live running/locked status.
+    List,
+    /// Install and start a profile's `latchd` service (launchd on macOS, systemd user unit on Linux).
+    Start {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Skip first-start Secure Enclave sealing of the vault master key on macOS.
+        #[arg(long)]
+        no_se: bool,
+    },
+    /// Stop a profile's `latchd` service.
+    Stop {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Print value-free handover manifest and backup inventory, optionally exporting an age-encrypted bundle.
+    Handover {
+        name: String,
+        #[arg(long, num_args = 2, value_names = ["AGE_PUBKEY", "OUT_AGE"])]
+        export_to: Option<Vec<String>>,
+        /// Allow classical (`age1...`) handover recipients instead of post-quantum (`age1pq1...`).
+        #[arg(long)]
+        allow_classical_recipient: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Destroy a profile locally and across all remote backup targets (requires hardware-signed approval unless `--dry-run`).
+    Destroy {
+        name: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretCommands {
+    /// Store or update a secret in a `local` backend vault.
+    Set {
+        name: String,
+        #[arg(long, value_enum)]
+        kind: Option<SecretKindArg>,
+        #[arg(long = "uri")]
+        uris: Vec<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        value_stdin: bool,
+        #[arg(long)]
+        totp_stdin: bool,
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        /// Read a secret custom field value from stdin (never argv); repeatable.
+        #[arg(long = "field-stdin", value_name = "NAME")]
+        field_stdin: Vec<String>,
+        #[arg(long)]
+        browser_fillable: Option<bool>,
+        /// Replace all omitted fields instead of merging into an existing item.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// List value-free summaries of stored secrets.
+    List,
+    /// Delete a secret from a `local` backend vault by ID or name.
+    Delete { id_or_name: String },
+    /// Decrypt a SOPS file in memory (`<sops> -d --output-type json`) and store each key via `SecretSet`.
+    ImportSops {
+        file: PathBuf,
+        /// SOPS-compatible binary (default `$SOPS_BIN`, else `sops`).
+        #[arg(long, value_name = "PATH")]
+        sops_bin: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuditCommands {
+    Verify {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        head: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum VaultCommands {
+    /// Unlock the local vault (reads passphrase from TTY without echo or `--passphrase-stdin`; never argv).
+    Unlock {
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    Lock,
+    /// Sync items from Bitwarden (pass master password via `--passphrase-stdin` or `--prompt`, or omit to reuse sealed vault credentials).
+    Sync {
+        #[arg(long)]
+        passphrase_stdin: bool,
+        #[arg(long)]
+        api_client_id: Option<String>,
+        #[arg(long)]
+        api_secret_stdin: bool,
+        #[arg(long)]
+        prompt: bool,
+        /// Do not cache API key + derived UserKey in encrypted vault metadata.
+        #[arg(long)]
+        no_save_credentials: bool,
+        /// Forget any previously cached Bitwarden auto-sync credentials and exit.
+        #[arg(long)]
+        forget_credentials: bool,
+    },
+    /// Export an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
+    Backup {
+        output_path: PathBuf,
+        #[arg(long, conflicts_with = "recovery_key_stdin")]
+        passphrase_stdin: bool,
+        #[arg(long, conflicts_with = "passphrase_stdin")]
+        recovery_key_stdin: bool,
+    },
+    /// Import an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
+    Import {
+        input_path: PathBuf,
+        #[arg(long, conflicts_with = "recovery_key_stdin")]
+        passphrase_stdin: bool,
+        #[arg(long, conflicts_with = "passphrase_stdin")]
+        recovery_key_stdin: bool,
+    },
+    /// Copy every `[bitwarden].allowed_collection_ids` item into a personal Bitwarden folder,
+    /// re-encrypted inside latchd with the sealed UserKey (non-destructive, idempotent, value-free output).
+    MigrateToFolder {
+        folder_name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum CaptureCommands {
+    /// List this session's captures (metadata only, never values).
+    List,
+    /// Drop a capture from latchd memory.
+    Drop { capture_id: String },
+    /// Save a capture into the vault as a new Secure Note (create-only, idempotent on retry).
+    Save {
+        capture_id: String,
+        /// Vault item name.
+        #[arg(long)]
+        name: String,
+        /// Custom field holding the value (default `value`).
+        #[arg(long)]
+        field: Option<String>,
+        /// Drop the capture after a successful save.
+        #[arg(long)]
+        drop: bool,
+        #[arg(long, allow_hyphen_values = true)]
+        lease: Option<String>,
+        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "300",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LeaseCommands {
+    List,
+    Revoke {
+        lease_id: String,
+    },
+    /// Revoke every lease of a session.
+    RevokeSession {
+        #[arg(value_name = "SESSION_ID")]
+        session_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserCommands {
+    /// Ask a registered browser host to sign in on an exact origin. Prints only the
+    /// value-free `{request_id, state, reason}` result.
+    Fill {
+        /// Exact page origin, e.g. `https://app.example.com`.
+        #[arg(long)]
+        origin: String,
+        /// Vault item ID or exact name to fill (default: the single matching login).
+        #[arg(long, value_name = "ITEM")]
+        item: Option<String>,
+        /// Vault that owns `--item`, when several vaults hold the same item ID.
+        #[arg(long, value_name = "VAULT_ID", requires = "item")]
+        vault: Option<String>,
+        /// Case-insensitive item name filter when several logins match.
+        #[arg(long = "match", value_name = "QUERY")]
+        match_query: Option<String>,
+        /// Why the sign-in is needed (shown on the approval).
+        #[arg(long, value_name = "WHY")]
+        purpose: String,
+        /// Wait up to SECS for approval and the sign-in outcome (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "300",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AliasCommands {
+    /// Onboard an alias provider (`duckduckgo`): request a one-time passphrase, then rerun
+    /// with `--otp-stdin` to store the provider token in the vault.
+    Onboard {
+        /// Provider kind, e.g. `duckduckgo`.
+        provider: String,
+        /// Provider account (for DuckDuckGo: username or full @duck.com address).
+        #[arg(long)]
+        user: String,
+        /// Read the emailed one-time passphrase from stdin to finish onboarding.
+        #[arg(long)]
+        otp_stdin: bool,
+        /// New vault item name for the token.
+        #[arg(long)]
+        name: Option<String>,
+        /// Hidden custom field for the token (default `token`).
+        #[arg(long)]
+        field: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SocketArg {
+    pub(crate) value: Option<PathBuf>,
+    pub(crate) from_command_line: bool,
+}
+
+impl SocketArg {
+    fn from_matches(matches: &ArgMatches, id: &str, value: Option<PathBuf>) -> Self {
+        Self {
+            value,
+            from_command_line: matches.value_source(id) == Some(ValueSource::CommandLine),
+        }
+    }
+
+    /// Returns this socket path only when it was passed on the command line or when
+    /// `target_profile` is `personal` (whose sockets `LATCH_AGENT_SOCKET`/`LATCH_ADMIN_SOCKET` describe).
+    pub(crate) fn for_profile(&self, target_profile: &str) -> Option<&Path> {
+        if self.from_command_line || target_profile == DEFAULT_PROFILE {
+            self.value.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn cli_only(&self) -> Option<&Path> {
+        if self.from_command_line {
+            self.value.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn env_personal(&self) -> Option<&Path> {
+        if !self.from_command_line {
+            self.value.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SocketSelection {
+    agent_sock: PathBuf,
+    admin_sock: PathBuf,
+    explicit_admin_sock: Option<PathBuf>,
+}
+
+/// Picks the agent/admin sockets for `profile_name` using unified precedence:
+/// explicit CLI flag -> personal-only socket env -> selected profile config -> runtime default.
+/// Named profiles ignore ambient personal socket environment variables.
+fn select_sockets(
+    profile_name: &str,
+    agent: SocketArg,
+    admin: SocketArg,
+    profile_paths: &ProfilePaths,
+    profile_config: Option<&DaemonConfig>,
+) -> SocketSelection {
+    let agent_sock = resolve_client_socket(
+        profile_name,
+        agent.cli_only(),
+        agent.env_personal(),
+        profile_config.map(|cfg| cfg.daemon.agent_socket.as_path()),
+        &profile_paths.agent_socket,
+    );
+    let admin_sock = resolve_client_socket(
+        profile_name,
+        admin.cli_only(),
+        admin.env_personal(),
+        profile_config.map(|cfg| cfg.daemon.admin_socket.as_path()),
+        &profile_paths.admin_socket,
+    );
+    let explicit_admin_sock = admin.for_profile(profile_name).map(Path::to_path_buf);
+    SocketSelection {
+        agent_sock,
+        admin_sock,
+        explicit_admin_sock,
+    }
+}
+
+fn load_profile_config(profile_name: &str) -> Option<DaemonConfig> {
+    let cfg_path = profile::resolve_config_path(None, profile_name).ok()?;
+    DaemonConfig::load_from_path(&cfg_path).ok()
+}
+
+fn main() -> ExitCode {
+    let matches = Cli::command().get_matches();
+    let cli = match Cli::from_matches_validated(&matches) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
+    let profile_name = cli
+        .profile
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_owned());
+    let profile_paths = match ProfilePaths::for_profile(&profile_name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("latch: {e}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    let agent_arg = SocketArg::from_matches(&matches, "agent_socket", cli.agent_socket);
+    let admin_arg = SocketArg::from_matches(&matches, "admin_socket", cli.admin_socket);
+    let profile_config = if agent_arg.from_command_line && admin_arg.from_command_line {
+        None
+    } else {
+        load_profile_config(&profile_name)
+    };
+    let sockets = select_sockets(
+        &profile_name,
+        agent_arg,
+        admin_arg.clone(),
+        &profile_paths,
+        profile_config.as_ref(),
+    );
+    let session_id = resolve_session_id(
+        cli.session_id,
+        |name| std::env::var(name).ok(),
+        std::os::unix::process::parent_id(),
+    );
+
+    let ctx = DispatchContext {
+        profile_name: &profile_name,
+        profile_paths: &profile_paths,
+        agent_sock: &sockets.agent_sock,
+        admin_sock: &sockets.admin_sock,
+        admin_arg: &admin_arg,
+        session_id: &session_id,
+        json_mode: cli.json,
+    };
+    ExitCode::from(dispatch(cli.command, &ctx))
+}
+
+/// The session that owns this invocation's leases: `--session-id`/`LATCH_SESSION_ID`, then
+/// the first non-empty variable named in `LATCH_SESSION_ENV_VARS`, then `cli-<ppid>` so
+/// commands typed in one shell share a session.
+fn resolve_session_id(
+    explicit: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+    parent_pid: u32,
+) -> String {
+    if let Some(id) = explicit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    let names = env("LATCH_SESSION_ENV_VARS")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SESSION_ENV_VARS.to_owned());
+    names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .find_map(|name| {
+            env(name)
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("cli-{parent_pid}"))
+}
+
+/// Everything a subcommand needs besides its own arguments.
+struct DispatchContext<'a> {
+    profile_name: &'a str,
+    profile_paths: &'a ProfilePaths,
+    agent_sock: &'a Path,
+    admin_sock: &'a Path,
+    admin_arg: &'a SocketArg,
+    session_id: &'a str,
+    json_mode: bool,
+}
+
+fn dispatch(cmd: Commands, ctx: &DispatchContext<'_>) -> u8 {
+    let DispatchContext {
+        profile_name,
+        agent_sock,
+        admin_sock,
+        admin_arg,
+        session_id,
+        json_mode,
+        ..
+    } = *ctx;
+    match cmd {
+        Commands::Init {
+            vault,
+            bitwarden_url,
+            bitwarden_email,
+            approver,
+            approver_socket,
+            keys_dirs,
+            unseal,
+            config,
+            start,
+            dry_run,
+            yes,
+        } => {
+            let args = init::InitArgs {
+                vault,
+                bitwarden_url,
+                bitwarden_email,
+                approver,
+                approver_socket,
+                keys_dirs,
+                unseal,
+                config,
+                start,
+                dry_run,
+                yes,
+            };
+            match init::run_init(profile_name, args, json_mode) {
+                Ok(()) => EXIT_OK,
+                Err(msg) => {
+                    eprintln!("latch: init failed: {msg}");
+                    EXIT_ERROR
+                }
+            }
+        }
+        Commands::Catalog => {
+            let resp = match send_agent_request(agent_sock, session_id, AgentRequest::Catalog) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else if let Some(AgentResponsePayload::Catalog { entries }) = &resp.payload {
+                for entry in entries {
+                    println!(
+                        "{}\t{}\t{:?}\t{:?}\t{}",
+                        entry.id, entry.verb, entry.approval_tier, entry.state, entry.description
+                    );
+                }
+            }
+            decision_to_exit_code(&resp)
+        }
+        Commands::Status => {
+            let resp = match send_agent_request(agent_sock, session_id, AgentRequest::Status) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else if let Some(AgentResponsePayload::Status {
+                locked,
+                active_leases,
+                reverse_proxy_addr,
+                forward_proxy_addr,
+                ssh_agent_socket,
+                last_sync_unix,
+                ..
+            }) = &resp.payload
+            {
+                println!(
+                    "locked={} active_leases={} reverse_proxy={} forward_proxy={} ssh_agent={}{}",
+                    locked,
+                    active_leases,
+                    reverse_proxy_addr.as_deref().unwrap_or("-"),
+                    forward_proxy_addr.as_deref().unwrap_or("-"),
+                    ssh_agent_socket.as_deref().unwrap_or("-"),
+                    last_sync_unix
+                        .map(|ts| format!(" last_sync_unix={ts}"))
+                        .unwrap_or_default(),
+                );
+                if *locked {
+                    eprintln!(
+                        "{}",
+                        format_latch_error(
+                            DecisionCode::BrokerDown,
+                            "vault locked",
+                            None,
+                            Some("run `latch vault unlock`")
+                        )
+                    );
+                    return EXIT_LOCKED;
+                }
+            }
+            decision_to_exit_code(&resp)
+        }
+        Commands::Request {
+            cap,
+            why,
+            verb,
+            host,
+            methods,
+            ttl,
+            max_uses,
+            wait,
+        } => {
+            let cap_id = match CapId::new(cap) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("latch: invalid capability id: {e}");
+                    return EXIT_DENIED;
+                }
+            };
+            let resolved_verb = match verb {
+                Some(v) => match serde_json::from_value::<CapVerb>(serde_json::Value::String(v)) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        eprintln!("latch: invalid verb: {e}");
+                        return EXIT_DENIED;
+                    }
+                },
+                None => lookup_verb_from_catalog(agent_sock, session_id, &cap_id)
+                    .unwrap_or(CapVerb::Http),
+            };
+            let resp = match send_agent_request(
+                agent_sock,
+                session_id,
+                AgentRequest::RequestApproval {
+                    cap_id,
+                    verb: resolved_verb,
+                    purpose: why,
+                    host,
+                    methods,
+                    ttl_secs: ttl,
+                    max_uses,
+                },
+            ) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if let (Some(timeout_secs), DecisionCode::NeedsApproval, Some(request_id)) =
+                (wait, resp.code, resp.request_id.clone())
+            {
+                let timeout_secs = timeout_secs.clamp(1, MAX_WAIT_SECS);
+                if !json_mode {
+                    eprintln!(
+                        "pending request_id={request_id}; waiting up to {timeout_secs}s for hardware approval"
+                    );
+                }
+                return wait_for_approval(
+                    agent_sock,
+                    session_id,
+                    request_id,
+                    timeout_secs,
+                    json_mode,
+                );
+            }
+            if json_mode {
+                print_json(&resp);
+            } else {
+                match &resp.payload {
+                    Some(AgentResponsePayload::LeaseGranted { lease, lease_token }) => {
+                        if let Some(tok) = lease_token {
+                            println!(
+                                "granted lease_id={} cap={} ttl={}s lease_token={}",
+                                lease.lease_id, lease.cap_id, lease.remaining_ttl_secs, tok
+                            );
+                        } else {
+                            println!(
+                                "granted lease_id={} cap={} ttl={}s",
+                                lease.lease_id, lease.cap_id, lease.remaining_ttl_secs
+                            );
+                        }
+                    }
+                    Some(AgentResponsePayload::ApprovalPending {
+                        request_id,
+                        expires_at,
+                    }) => {
+                        println!("pending request_id={request_id} expires_at={expires_at}");
+                    }
+                    _ => {}
+                }
+            }
+            decision_to_exit_code(&resp)
+        }
+        Commands::Logins {
+            origin,
+            fields,
+            refresh,
+        } => {
+            let resp = match send_agent_request(
+                agent_sock,
+                session_id,
+                AgentRequest::ListOriginLogins {
+                    origin,
+                    fields,
+                    refresh,
+                },
+            ) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else if let Some(AgentResponsePayload::OriginLogins { origin, items }) = &resp.payload
+            {
+                if items.is_empty() {
+                    println!(
+                        "no saved logins for {origin}{}",
+                        if refresh {
+                            ""
+                        } else {
+                            " (try --refresh to sync the vault first)"
+                        }
+                    );
+                }
+                for item in items {
+                    println!("{}", format_origin_login(item));
+                }
+            }
+            decision_to_exit_code(&resp)
+        }
+        Commands::Wait {
+            request_id,
+            timeout,
+        } => wait_for_approval(agent_sock, session_id, request_id, timeout, json_mode),
+        Commands::Items { query, refresh } => {
+            let resp = match send_agent_request(
+                agent_sock,
+                session_id,
+                AgentRequest::ListVaultItems { query, refresh },
+            ) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else if let Some(AgentResponsePayload::VaultItems { items }) = &resp.payload {
+                if items.is_empty() {
+                    println!(
+                        "no matching vault items{}",
+                        if refresh {
+                            ""
+                        } else {
+                            " (try --refresh to sync the vault first)"
+                        }
+                    );
+                }
+                for item in items {
+                    println!("{}", format_vault_item(item));
+                }
+            }
+            decision_to_exit_code(&resp)
+        }
+        run @ Commands::Run { .. } => match run_args(run) {
+            Ok(args) => run_command(agent_sock, session_id, args, json_mode),
+            Err(e) => {
+                eprintln!("latch: {e}");
+                EXIT_DENIED
+            }
+        },
+        Commands::Inject {
+            input,
+            output,
+            force,
+            wait,
+            lease,
+        } => {
+            let args = inject::InjectArgs {
+                input,
+                output,
+                force,
+                wait_timeout_secs: wait.map(|s| s.clamp(1, MAX_WAIT_SECS)),
+                lease_token: lease,
+            };
+            match inject::inject(agent_sock, session_id, &ctx.profile_paths.data_dir, args) {
+                Ok(inject::InjectOutcome::Written { path, refs }) => {
+                    if json_mode {
+                        print_json(&serde_json::json!({
+                            "ok": true,
+                            "output": path.display().to_string(),
+                            "refs": refs,
+                        }));
+                    } else {
+                        eprintln!(
+                            "latch: rendered {refs} reference(s) into {}",
+                            path.display()
+                        );
+                    }
+                    EXIT_OK
+                }
+                Ok(inject::InjectOutcome::Stdout) => EXIT_OK,
+                Ok(inject::InjectOutcome::Refused(resp)) => {
+                    report_action_refusal(&resp, json_mode, "rerun `latch inject`")
+                }
+                Err(e) => {
+                    eprintln!("latch: inject failed: {e}");
+                    EXIT_ERROR
+                }
+            }
+        }
+        Commands::Browser { action } => match action {
+            fill @ BrowserCommands::Fill { .. } => browser_fill(
+                agent_sock,
+                session_id,
+                browser_fill_request(fill),
+                json_mode,
+            ),
+        },
+        Commands::Approve {
+            request_id,
+            payload_b64url,
+            key_file,
+            fido2_device,
+            fido2_cred,
+            rp_id,
+            approver_bin,
+        } => {
+            let args = approve::ApproveArgs {
+                request_id,
+                payload_b64url,
+                key_file,
+                fido2_device,
+                fido2_cred,
+                rp_id,
+                approver_bin,
+            };
+            let payload_b64url = match &args.payload_b64url {
+                Some(arg) => approve::read_payload(arg),
+                None => match pending_approval_payload(admin_sock, &args.request_id) {
+                    Ok(payload) => Ok(payload),
+                    Err(code) => return code,
+                },
+            };
+            let request = match payload_b64url.and_then(|payload| {
+                approve::build_delivery(&args, payload, || load_doctor_tiers(None, profile_name))
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("latch: approve: {e}");
+                    return EXIT_DENIED;
+                }
+            };
+            let resp = match send_admin_request(admin_sock, request) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else if resp.code == DecisionCode::Ok {
+                println!(
+                    "approved request_id={} ({})",
+                    args.request_id,
+                    resp.message.as_deref().unwrap_or("ok")
+                );
+            }
+            admin_decision_exit_code(resp.code, resp.message.as_deref())
+        }
+        Commands::Alias { action } => match action {
+            AliasCommands::Onboard {
+                provider,
+                user,
+                otp_stdin,
+                name,
+                field,
+            } => generate::onboard_alias_provider(
+                admin_sock,
+                &generate::OnboardArgs {
+                    provider: &provider,
+                    username: &user,
+                    otp_stdin,
+                    name: name.as_deref(),
+                    field: field.as_deref(),
+                },
+                json_mode,
+            ),
+        },
+        Commands::Capture { action } => capture_command(agent_sock, session_id, action, json_mode),
+        Commands::Generate { command } => {
+            generate::generate_command(agent_sock, admin_sock, session_id, &command, json_mode)
+        }
+        Commands::Reauth { cap } => {
+            let cap_id = match CapId::new(cap) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("latch: invalid capability id: {e}");
+                    return EXIT_DENIED;
+                }
+            };
+            let resp =
+                match send_agent_request(agent_sock, session_id, AgentRequest::Reauth { cap_id }) {
+                    Ok(r) => r,
+                    Err(e) => return fail_broker_down(&e.to_string()),
+                };
+            if json_mode {
+                print_json(&resp);
+            } else {
+                println!("{}", resp.message.as_deref().unwrap_or("reauth started"));
+            }
+            decision_to_exit_code(&resp)
+        }
+        Commands::Doctor { config } => {
+            let tiers = load_doctor_tiers(config.as_deref(), profile_name);
+            let mut resp = match send_admin_request(admin_sock, AdminRequest::Doctor) {
+                Ok(r) => r,
+                Err(e) => {
+                    // The tiers come from the local config, so show them even with latchd down:
+                    // a config typo is a common reason the daemon will not start.
+                    if !json_mode {
+                        println!("{}", format_doctor_tiers(&tiers));
+                    }
+                    return fail_broker_down(&e.to_string());
+                }
+            };
+            if json_mode {
+                resp.details
+                    .insert("config".to_owned(), doctor_tiers_json(&tiers));
+                print_json(&resp);
+            } else {
+                println!(
+                    "doctor: {} ({})",
+                    resp.code,
+                    serde_json::to_string(&resp.details).unwrap_or_default()
+                );
+                println!("{}", format_doctor_tiers(&tiers));
+            }
+            admin_decision_exit_code(resp.code, resp.message.as_deref())
+        }
+        Commands::Audit { action } => match action {
+            AuditCommands::Verify { path, head } => {
+                if let Some(log_path) = path {
+                    let head_path = head.unwrap_or_else(|| {
+                        let mut p = log_path.clone();
+                        p.set_extension("head");
+                        p
+                    });
+                    match AuditLedger::verify_chain(&log_path, &head_path) {
+                        Ok(summary) => {
+                            if json_mode {
+                                print_json(&serde_json::json!({
+                                    "ok": true,
+                                    "entries_verified": summary.entries_verified,
+                                    "head_hash": summary.head_hash,
+                                }));
+                            } else {
+                                println!(
+                                    "audit verified: entries={} head_hash={}",
+                                    summary.entries_verified, summary.head_hash
+                                );
+                            }
+                            EXIT_OK
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "{}",
+                                format_latch_error(
+                                    DecisionCode::Denied,
+                                    "audit verification failed",
+                                    None,
+                                    Some(&e.to_string())
+                                )
+                            );
+                            EXIT_DENIED
+                        }
+                    }
+                } else {
+                    let resp = match send_admin_request(admin_sock, AdminRequest::AuditVerify) {
+                        Ok(r) => r,
+                        Err(e) => return fail_broker_down(&e.to_string()),
+                    };
+                    if json_mode {
+                        print_json(&resp);
+                    } else if resp.code == DecisionCode::Ok {
+                        println!(
+                            "audit verified: entries={} head_hash={}",
+                            resp.details
+                                .get("entries_verified")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0),
+                            resp.details
+                                .get("head_hash")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("-")
+                        );
+                    }
+                    admin_decision_exit_code(resp.code, resp.message.as_deref())
+                }
+            }
+        },
+        Commands::Vault { action } => {
+            let req = match action {
+                VaultCommands::Unlock { passphrase_stdin } => {
+                    let passphrase =
+                        match read_secret_input(passphrase_stdin, "Vault unlock passphrase: ") {
+                            Ok(p) if !p.is_empty() => p,
+                            Ok(_) => {
+                                eprintln!("latch: unlock passphrase must not be empty");
+                                return EXIT_ERROR;
+                            }
+                            Err(e) => {
+                                eprintln!("latch: failed reading passphrase: {e}");
+                                return EXIT_ERROR;
+                            }
+                        };
+                    AdminRequest::Unlock {
+                        material: UnlockMaterial { passphrase },
+                    }
+                }
+                VaultCommands::Lock => AdminRequest::Lock,
+                VaultCommands::Sync {
+                    passphrase_stdin,
+                    api_client_id,
+                    api_secret_stdin,
+                    prompt,
+                    no_save_credentials,
+                    forget_credentials,
+                } => {
+                    if forget_credentials {
+                        AdminRequest::ForgetSyncCredentials
+                    } else {
+                        let save_credentials =
+                            (api_client_id.is_some() || api_secret_stdin) && !no_save_credentials;
+                        let credentials = if passphrase_stdin
+                            || api_client_id.is_some()
+                            || api_secret_stdin
+                            || prompt
+                        {
+                            let mut stdin_lines = if passphrase_stdin || api_secret_stdin {
+                                Some(std::io::stdin().lock().lines())
+                            } else {
+                                None
+                            };
+                            let master_password = if passphrase_stdin {
+                                match stdin_lines.as_mut().and_then(Iterator::next) {
+                                    Some(Ok(line)) => Some(trim_line_endings(line)),
+                                    Some(Err(e)) => {
+                                        eprintln!("latch: failed reading master password: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                    None => None,
+                                }
+                            } else if prompt {
+                                match latch_platform::read_secret_line(
+                                    "Bitwarden master password: ",
+                                ) {
+                                    Ok(p) if !p.is_empty() => Some(p),
+                                    Ok(_) => None,
+                                    Err(e) => {
+                                        eprintln!("latch: failed reading master password: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let api_client_secret = if api_secret_stdin {
+                                match stdin_lines.as_mut().and_then(Iterator::next) {
+                                    Some(Ok(line)) => Some(trim_line_endings(line)),
+                                    Some(Err(e)) => {
+                                        eprintln!("latch: failed reading API client secret: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                    None => None,
+                                }
+                            } else if prompt && api_client_id.is_some() {
+                                match latch_platform::read_secret_line(
+                                    "Bitwarden API client secret: ",
+                                ) {
+                                    Ok(s) if !s.is_empty() => Some(s),
+                                    Ok(_) => None,
+                                    Err(e) => {
+                                        eprintln!("latch: failed reading API client secret: {e}");
+                                        return EXIT_ERROR;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            Some(BitwardenSyncCredentials {
+                                master_password,
+                                api_client_id,
+                                api_client_secret,
+                            })
+                        } else {
+                            None
+                        };
+                        AdminRequest::Sync {
+                            credentials,
+                            save_credentials,
+                        }
+                    }
+                }
+                VaultCommands::Backup {
+                    output_path,
+                    passphrase_stdin,
+                    recovery_key_stdin,
+                } => {
+                    let material = match read_backup_material(
+                        passphrase_stdin,
+                        recovery_key_stdin,
+                        "Backup passphrase: ",
+                    ) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            eprintln!("latch: {msg}");
+                            return EXIT_ERROR;
+                        }
+                    };
+                    AdminRequest::Backup {
+                        output_path: output_path.display().to_string(),
+                        material,
+                    }
+                }
+                VaultCommands::Import {
+                    input_path,
+                    passphrase_stdin,
+                    recovery_key_stdin,
+                } => {
+                    let material = match read_backup_material(
+                        passphrase_stdin,
+                        recovery_key_stdin,
+                        "Backup passphrase: ",
+                    ) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            eprintln!("latch: {msg}");
+                            return EXIT_ERROR;
+                        }
+                    };
+                    AdminRequest::ImportBackup {
+                        input_path: input_path.display().to_string(),
+                        material,
+                    }
+                }
+                VaultCommands::MigrateToFolder { folder_name } => {
+                    AdminRequest::MigrateCollectionsToFolder { folder_name }
+                }
+            };
+            let resp = match send_admin_request(admin_sock, req) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else if let Some(AdminResponsePayload::MigratedToFolder {
+                folder_id,
+                folder_name,
+                items,
+            }) = &resp.payload
+            {
+                println!("folder_id: {folder_id}");
+                println!("folder_name: {folder_name}");
+                for item in items {
+                    let state = if item.created { "created" } else { "existing" };
+                    println!("{} -> {} ({state}) {}", item.old_id, item.new_id, item.name);
+                }
+            } else {
+                println!("{}", resp.message.as_deref().unwrap_or("ok"));
+            }
+            admin_decision_exit_code(resp.code, resp.message.as_deref())
+        }
+        Commands::Lease { action } => {
+            let req = match action {
+                LeaseCommands::List => AdminRequest::ListLeases,
+                LeaseCommands::Revoke { lease_id } => AdminRequest::RevokeLease { lease_id },
+                LeaseCommands::RevokeSession { session_id } => {
+                    AdminRequest::SessionRevoke { session_id }
+                }
+            };
+            let resp = match send_admin_request(admin_sock, req) {
+                Ok(r) => r,
+                Err(e) => return fail_broker_down(&e.to_string()),
+            };
+            if json_mode {
+                print_json(&resp);
+            } else {
+                println!(
+                    "{}: {}",
+                    resp.message.as_deref().unwrap_or("ok"),
+                    serde_json::to_string(&resp.details).unwrap_or_default()
+                );
+            }
+            admin_decision_exit_code(resp.code, resp.message.as_deref())
+        }
+        #[cfg(feature = "backup")]
+        Commands::Backup { action } => backup_command(action, admin_arg, profile_name, json_mode),
+        Commands::Profile { action } => {
+            let res = match action {
+                ProfileCommands::Create {
+                    name,
+                    backend,
+                    bitwarden_url,
+                    bitwarden_email,
+                    backup_mode,
+                    backup_recipient,
+                    ssh_targets,
+                    rclone_targets,
+                    local_targets,
+                    keys_dirs,
+                    approver_socket,
+                } => profile::profile_create(
+                    ProfileCreateArgs {
+                        name,
+                        backend: backend.to_vault_backend(),
+                        bitwarden_url,
+                        bitwarden_email,
+                        backup_mode: backup_mode.map(BackupModeArg::to_backup_key_mode),
+                        backup_recipient,
+                        ssh_targets,
+                        rclone_targets,
+                        local_targets,
+                        keys_dirs,
+                        approver_socket,
+                    },
+                    json_mode,
+                ),
+                ProfileCommands::List => profile::profile_list(json_mode),
+                ProfileCommands::Start {
+                    name,
+                    config,
+                    no_se,
+                } => service::profile_start(&name, config.as_deref(), no_se, json_mode),
+                ProfileCommands::Stop { name, config } => {
+                    service::profile_stop(&name, config.as_deref(), json_mode)
+                }
+                ProfileCommands::Handover {
+                    name,
+                    export_to,
+                    allow_classical_recipient,
+                    config,
+                } => {
+                    let export_pair = match &export_to {
+                        Some(vals) => match (vals.first(), vals.get(1)) {
+                            (Some(r), Some(p)) => Some((r.as_str(), Path::new(p))),
+                            _ => {
+                                eprintln!("latch: --export-to requires <age-pubkey> and <out.age>");
+                                return EXIT_ERROR;
+                            }
+                        },
+                        None => None,
+                    };
+                    profile::profile_handover(
+                        &name,
+                        admin_arg,
+                        config.as_deref(),
+                        export_pair,
+                        allow_classical_recipient,
+                        json_mode,
+                    )
+                }
+                ProfileCommands::Destroy {
+                    name,
+                    dry_run,
+                    config,
+                } => profile::profile_destroy(
+                    &name,
+                    admin_arg,
+                    config.as_deref(),
+                    dry_run,
+                    json_mode,
+                ),
+            };
+            match res {
+                Ok(()) => EXIT_OK,
+                Err(msg) => {
+                    eprintln!("latch: profile error: {msg}");
+                    EXIT_DENIED
+                }
+            }
+        }
+        Commands::Secret { action } => match action {
+            SecretCommands::Set {
+                name,
+                kind,
+                uris,
+                username,
+                password_stdin,
+                value_stdin,
+                totp_stdin,
+                fields,
+                field_stdin,
+                browser_fillable,
+                replace,
+            } => {
+                let mut stdin_lines =
+                    if password_stdin || value_stdin || totp_stdin || !field_stdin.is_empty() {
+                        Some(std::io::stdin().lock().lines())
+                    } else {
+                        None
+                    };
+                let password = if password_stdin {
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => Some(trim_line_endings(l)),
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading password: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let mut secret_value = if value_stdin {
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => Some(trim_line_endings(l)),
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading secret value: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let totp = if totp_stdin {
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => Some(trim_line_endings(l)),
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading totp: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                let mut parsed_fields = BTreeMap::new();
+                for pair in fields {
+                    let Some((k, v)) = pair.split_once('=') else {
+                        eprintln!("latch: invalid `--field`: expected `key=value`");
+                        return EXIT_ERROR;
+                    };
+                    parsed_fields.insert(k.to_owned(), v.to_owned());
+                }
+                for field_name in field_stdin {
+                    let trimmed = field_name.trim();
+                    if trimmed.is_empty() {
+                        eprintln!("latch: `--field-stdin` name must not be empty");
+                        return EXIT_ERROR;
+                    }
+                    match stdin_lines.as_mut().and_then(Iterator::next) {
+                        Some(Ok(l)) => {
+                            parsed_fields.insert(trimmed.to_owned(), trim_line_endings(l));
+                        }
+                        Some(Err(e)) => {
+                            eprintln!("latch: failed reading `--field-stdin {trimmed}`: {e}");
+                            return EXIT_ERROR;
+                        }
+                        None => {
+                            eprintln!("latch: missing stdin line for `--field-stdin {trimmed}`");
+                            return EXIT_ERROR;
+                        }
+                    }
+                }
+
+                let resolved_kind = kind.map(SecretKindArg::to_item_kind);
+
+                if password.is_none()
+                    && secret_value.is_none()
+                    && totp.is_none()
+                    && parsed_fields.is_empty()
+                    && username.is_none()
+                    && uris.is_empty()
+                    && browser_fillable.is_none()
+                {
+                    match latch_platform::read_secret_line("Secret value: ") {
+                        Ok(v) if !v.is_empty() => secret_value = Some(v),
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("latch: failed reading secret value: {e}");
+                            return EXIT_ERROR;
+                        }
+                    }
+                }
+
+                let resp = match send_admin_request(
+                    admin_sock,
+                    AdminRequest::SecretSet {
+                        name,
+                        kind: resolved_kind,
+                        uris,
+                        username,
+                        password,
+                        totp,
+                        secret_value,
+                        fields: parsed_fields,
+                        browser_fillable,
+                        replace,
+                    },
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return fail_broker_down(&e.to_string()),
+                };
+                if json_mode {
+                    print_json(&resp);
+                } else if let Some(AdminResponsePayload::SecretSaved { item }) = &resp.payload {
+                    println!(
+                        "saved secret `{}` (id={}, kind={}, browser_fillable={})",
+                        item.name,
+                        item.id,
+                        item.kind.as_str(),
+                        item.browser_fillable
+                    );
+                } else {
+                    println!("{}", resp.message.as_deref().unwrap_or("ok"));
+                }
+                admin_decision_exit_code(resp.code, resp.message.as_deref())
+            }
+            SecretCommands::List => {
+                let resp = match send_admin_request(admin_sock, AdminRequest::SecretList) {
+                    Ok(r) => r,
+                    Err(e) => return fail_broker_down(&e.to_string()),
+                };
+                if json_mode {
+                    print_json(&resp);
+                } else if let Some(AdminResponsePayload::SecretList { items }) = &resp.payload {
+                    for item in items {
+                        println!(
+                            "{}\t{}\t{}\tfillable={}\turis={}\tfields={}",
+                            item.id,
+                            item.name,
+                            item.kind.as_str(),
+                            item.browser_fillable,
+                            item.uris.join(","),
+                            item.field_names.join(",")
+                        );
+                    }
+                }
+                admin_decision_exit_code(resp.code, resp.message.as_deref())
+            }
+            SecretCommands::Delete { id_or_name } => {
+                let resp =
+                    match send_admin_request(admin_sock, AdminRequest::SecretDelete { id_or_name })
+                    {
+                        Ok(r) => r,
+                        Err(e) => return fail_broker_down(&e.to_string()),
+                    };
+                if json_mode {
+                    print_json(&resp);
+                } else if let Some(AdminResponsePayload::SecretDeleted { item_id }) = &resp.payload
+                {
+                    println!("deleted secret `{item_id}`");
+                }
+                admin_decision_exit_code(resp.code, resp.message.as_deref())
+            }
+            SecretCommands::ImportSops { file, sops_bin } => {
+                let mut pairs = match sops::decrypt_and_parse_sops_file(&file, sops_bin.as_deref())
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("latch: sops import failed: {e}");
+                        return EXIT_ERROR;
+                    }
+                };
+                let mut imported_names = Vec::with_capacity(pairs.len());
+                for (key, mut value) in pairs.drain(..) {
+                    let resp = match send_admin_request(
+                        admin_sock,
+                        AdminRequest::SecretSet {
+                            name: key.clone(),
+                            kind: Some(VaultItemKind::Secret),
+                            uris: Vec::new(),
+                            username: None,
+                            password: None,
+                            totp: None,
+                            secret_value: Some(value.clone()),
+                            fields: BTreeMap::new(),
+                            browser_fillable: Some(false),
+                            replace: true,
+                        },
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            value.zeroize();
+                            return fail_broker_down(&e.to_string());
+                        }
+                    };
+                    value.zeroize();
+                    if resp.code != DecisionCode::Ok {
+                        return admin_decision_exit_code(resp.code, resp.message.as_deref());
+                    }
+                    imported_names.push(key);
+                }
+                if json_mode {
+                    print_json(&serde_json::json!({
+                        "imported_count": imported_names.len(),
+                        "keys": imported_names,
+                    }));
+                } else {
+                    println!(
+                        "imported {} secrets from SOPS: {}",
+                        imported_names.len(),
+                        imported_names.join(", ")
+                    );
+                }
+                EXIT_OK
+            }
+        },
+    }
+}
+
+/// What `latch run` delivers. Every source opens the same daemon-owned run grant.
+enum RunSource {
+    /// Configured capabilities, `--broker --route` routes, and `--env`/`--env-file`
+    /// bindings; with `--stdin`, exactly one `exec` capability.
+    Grant {
+        cap_ids: Vec<CapId>,
+        routes: Vec<String>,
+        env: Vec<String>,
+        env_files: Vec<PathBuf>,
+        mode: HttpRunMode,
+    },
+    /// A blind capture, dropped after a successful run unless `keep`.
+    Capture {
+        capture_id: String,
+        env_var: Option<String>,
+        keep: bool,
+    },
+    /// One field of an unbound vault item.
+    Item {
+        item_id: String,
+        /// Vault that owns `item_id` (`--vault`).
+        vault_id: Option<String>,
+        field: Option<String>,
+        env_var: Option<String>,
+    },
+}
+
+/// Parsed `latch run` arguments.
+struct RunArgs {
+    source: RunSource,
+    stdin: bool,
+    wait: Option<u64>,
+    lease: Option<String>,
+    cmd: Vec<String>,
+}
+
+/// Collects `--env-file` then `--env` bindings in order, so `--env` wins.
+fn env_bindings(env: &[String], env_files: &[PathBuf]) -> Result<run::EnvBindings, String> {
+    let mut pairs = Vec::new();
+    for path in env_files {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        pairs.extend(run::parse_env_file(&text).map_err(|e| format!("`{}` {e}", path.display()))?);
+    }
+    for binding in env {
+        let (name, value) = binding
+            .split_once('=')
+            .ok_or_else(|| format!("`--env {binding}` needs `NAME=VALUE`"))?;
+        pairs.push((name.to_owned(), value.to_owned()));
+    }
+    run::EnvBindings::from_pairs(pairs)
+}
+
+/// The `run_open` request for `args`, the literal `--env` values the child also gets, and
+/// the retry hint for a refusal (`None` reports it like any other agent refusal).
+type RunOpenPlan = (AgentRequest, BTreeMap<String, String>, Option<&'static str>);
+
+fn run_open_request(args: &RunArgs) -> Result<RunOpenPlan, String> {
+    let mut cap_ids = Vec::new();
+    let mut adhoc_routes = Vec::new();
+    let mut mode = HttpRunMode::Auto;
+    let mut env_refs = Vec::new();
+    let mut literals = BTreeMap::new();
+    let (mut capture_id, mut item_id, mut vault_id, mut field, mut env_var) =
+        (None, None, None, None, None);
+    let retry = match &args.source {
+        RunSource::Grant {
+            cap_ids: caps,
+            routes,
+            env,
+            env_files,
+            mode: run_mode,
+        } => {
+            adhoc_routes = routes
+                .iter()
+                .map(|r| run::parse_route(r))
+                .collect::<Result<Vec<_>, _>>()?;
+            let bindings = env_bindings(env, env_files)?;
+            env_refs = bindings.refs;
+            literals = bindings.literals;
+            cap_ids.clone_from(caps);
+            mode = *run_mode;
+            // `<CAP> --stdin` keeps the plain refusal report of a capability delivery.
+            (!args.stdin).then_some("rerun `latch run`")
+        }
+        RunSource::Capture {
+            capture_id: id,
+            env_var: var,
+            ..
+        } => {
+            capture_id = Some(id.clone());
+            env_var.clone_from(var);
+            Some("rerun `latch run --capture`")
+        }
+        RunSource::Item {
+            item_id: id,
+            vault_id: vault,
+            field: spec,
+            env_var: var,
+        } => {
+            item_id = Some(id.clone());
+            vault_id.clone_from(vault);
+            field.clone_from(spec);
+            env_var.clone_from(var);
+            Some("rerun `latch run --item`")
+        }
+    };
+    // Only a released secret is bound to the command; brokered runs leave it off the wire.
+    let released = args.stdin || capture_id.is_some() || item_id.is_some();
+    let request = AgentRequest::RunOpen {
+        cap_ids,
+        adhoc_routes,
+        mode,
+        env_refs,
+        lease_token: args.lease.clone(),
+        wait_timeout_secs: args.wait,
+        capture_id,
+        item_id,
+        field,
+        env_var,
+        stdin: args.stdin,
+        command: if released {
+            args.cmd.clone()
+        } else {
+            Vec::new()
+        },
+        vault_id,
+    };
+    Ok((request, literals, retry))
+}
+
+/// The `browser_fill` request for `latch browser fill`, with `--wait` clamped.
+fn browser_fill_request(fill: BrowserCommands) -> AgentRequest {
+    let BrowserCommands::Fill {
+        origin,
+        item,
+        vault,
+        match_query,
+        purpose,
+        wait,
+    } = fill;
+    AgentRequest::BrowserFill {
+        origin,
+        item,
+        match_query,
+        purpose,
+        wait_timeout_secs: wait.map(|s| s.clamp(1, MAX_WAIT_SECS)),
+        vault_id: vault,
+    }
+}
+
+/// The parsed `latch run` arguments for a `run` command, with `--wait` clamped.
+fn run_args(run: Commands) -> Result<RunArgs, String> {
+    let Commands::Run {
+        caps,
+        capture,
+        item,
+        vault,
+        field,
+        env,
+        env_file,
+        stdin,
+        proxy,
+        broker: _,
+        routes,
+        keep,
+        wait,
+        lease,
+        cmd,
+    } = run
+    else {
+        return Err("expected the `run` command".to_owned());
+    };
+    let source = if let Some(capture_id) = capture {
+        RunSource::Capture {
+            capture_id,
+            env_var: env.into_iter().next(),
+            keep,
+        }
+    } else if let Some(item_id) = item {
+        RunSource::Item {
+            item_id,
+            vault_id: vault,
+            field,
+            env_var: env.into_iter().next(),
+        }
+    } else {
+        let cap_ids = caps
+            .into_iter()
+            .map(CapId::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid capability id: {e}"))?;
+        RunSource::Grant {
+            cap_ids,
+            routes,
+            env,
+            env_files: env_file,
+            mode: if proxy {
+                HttpRunMode::ForwardProxy
+            } else {
+                HttpRunMode::Auto
+            },
+        }
+    };
+    Ok(RunArgs {
+        source,
+        stdin,
+        wait: wait.map(|s| s.clamp(1, MAX_WAIT_SECS)),
+        lease,
+        cmd,
+    })
+}
+
+/// `latch run` for every source. One `agent.sock` connection is held from `run_open` until
+/// the child exits, so the grant and its process-tree taint end with it; `run_close` is sent
+/// even when the delivery check, `run_begin`, or the spawn fails. A capture is dropped after
+/// a successful (exit 0) run unless `--keep`, once `run_close` has released the taint.
+fn run_command(agent_sock: &Path, session_id: &str, args: RunArgs, json_mode: bool) -> u8 {
+    let (request, literals, retry) = match run_open_request(&args) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("latch: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    let mut session = match AgentControlSession::connect(agent_sock, session_id) {
+        Ok(s) => s,
+        Err(e) => return fail_broker_down(&e.to_string()),
+    };
+    let resp = match session.request(request) {
+        Ok(r) => r,
+        Err(e) => return fail_broker_down(&e.to_string()),
+    };
+    if resp.code != DecisionCode::Ok {
+        return match retry {
+            Some(retry) => report_action_refusal(&resp, json_mode, retry),
+            None => decision_to_exit_code(&resp),
+        };
+    }
+    let Some(AgentResponsePayload::RunOpened(opened)) = resp.payload else {
+        eprintln!("latch: unexpected reply payload from daemon");
+        return EXIT_ERROR;
+    };
+    let delivery = match (&args.source, args.stdin) {
+        (_, true) => run::Delivery::Stdin,
+        (RunSource::Capture { .. } | RunSource::Item { .. }, false) => run::Delivery::Env,
+        (RunSource::Grant { .. }, false) => run::Delivery::Brokered,
+    };
+    let outcome = run::run_opened(&mut session, &opened, &literals, &args.cmd, delivery);
+    let exit_code = match outcome.exit {
+        Ok(code) => u8::try_from(code).unwrap_or(1),
+        Err(run::RunError::Broker(e)) => return fail_broker_down(&e.to_string()),
+        Err(run::RunError::Refused(code, msg)) => {
+            eprintln!("{}", format_latch_error(code, "", None, Some(&msg)));
+            return if code == DecisionCode::BrokerDown {
+                EXIT_LOCKED
+            } else {
+                EXIT_DENIED
+            };
+        }
+        Err(e @ (run::RunError::Setup(_) | run::RunError::Spawn(_))) => {
+            eprintln!("latch: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    if let RunSource::Capture {
+        capture_id,
+        keep: false,
+        ..
+    } = &args.source
+        && exit_code == 0
+    {
+        // Best effort: the command already succeeded, so a failed drop only warns. The drop
+        // goes out only after `run_close`, while this process is no longer tainted.
+        let warning = match outcome.closed {
+            Err(e) => Some(format!("run not closed: {e}")),
+            Ok(()) => match session.request(AgentRequest::CaptureDrop {
+                capture_id: capture_id.clone(),
+            }) {
+                Ok(r) if r.code == DecisionCode::Ok => None,
+                Ok(r) => Some(r.message.unwrap_or_else(|| r.code.to_string())),
+                Err(e) => Some(e.to_string()),
+            },
+        };
+        if let Some(detail) = warning {
+            eprintln!(
+                "latch: warning: could not drop capture_id={capture_id} ({detail}); run `latch capture drop {capture_id}`"
+            );
+        }
+    }
+    exit_code
+}
+
+/// Exit code for a push-mode browser fill outcome: success states are 0, a locked vault is 3,
+/// a denied approval is 4, and any other refusal is 1.
+fn browser_fill_exit_code(state: BrowserFillState, reason: Option<&str>) -> u8 {
+    match state {
+        BrowserFillState::Pending
+        | BrowserFillState::Filled
+        | BrowserFillState::Submitted
+        | BrowserFillState::SignedIn
+        | BrowserFillState::Needs2fa
+        | BrowserFillState::Captcha => EXIT_OK,
+        BrowserFillState::Refused => match reason {
+            Some("locked") => EXIT_LOCKED,
+            Some("denied") => EXIT_DENIED,
+            _ => EXIT_ERROR,
+        },
+    }
+}
+
+fn browser_fill(agent_sock: &Path, session_id: &str, request: AgentRequest, json_mode: bool) -> u8 {
+    let resp = match send_agent_request(agent_sock, session_id, request) {
+        Ok(r) => r,
+        Err(e) => return fail_broker_down(&e.to_string()),
+    };
+    let Some(AgentResponsePayload::BrowserFillStatus {
+        request_id,
+        state,
+        reason,
+    }) = &resp.payload
+    else {
+        if resp.code == DecisionCode::Ok {
+            eprintln!("latch: unexpected reply payload from daemon");
+            return EXIT_ERROR;
+        }
+        return decision_to_exit_code(&resp);
+    };
+    if json_mode {
+        print_json(&serde_json::json!({
+            "request_id": request_id,
+            "state": state,
+            "reason": reason,
+        }));
+    } else {
+        let reason = reason
+            .as_deref()
+            .map(|r| format!(" reason={}", terminal_safe(r)))
+            .unwrap_or_default();
+        println!("request_id={request_id} state={state}{reason}");
+    }
+    browser_fill_exit_code(*state, reason.as_deref())
+}
+
+#[cfg(feature = "backup")]
+struct CliAdminTransport;
+
+#[cfg(feature = "backup")]
+impl latch_backup::AdminTransport for CliAdminTransport {
+    fn send(
+        &self,
+        socket: &Path,
+        request: AdminRequest,
+    ) -> Result<latch_protocol::AdminResponse, String> {
+        send_admin_request(socket, request).map_err(|e| e.to_string())
+    }
+
+    fn hardware_approval(
+        &self,
+        socket: &Path,
+        action: latch_protocol::DestructiveAction,
+        target: &str,
+    ) -> Result<String, String> {
+        profile::request_and_consume_hardware_approval(&[socket.to_path_buf()], action, target, 120)
+            .map(|(_, key_id)| key_id)
+    }
+}
+
+#[cfg(feature = "backup")]
+fn print_report<R: serde::Serialize + std::fmt::Display>(report: &R, json_mode: bool) {
+    if json_mode {
+        print_json(report);
+    } else {
+        println!("{report}");
+    }
+}
+
+#[cfg(feature = "backup")]
+fn backup_command(
+    action: BackupCommands,
+    admin_arg: &SocketArg,
+    profile_name: &str,
+    json_mode: bool,
+) -> u8 {
+    let config = match &action {
+        BackupCommands::Run { config, .. }
+        | BackupCommands::List { config, .. }
+        | BackupCommands::Restore { config, .. }
+        | BackupCommands::Prune { config, .. }
+        | BackupCommands::Purge { config, .. } => config.clone(),
+    };
+    let fail = |msg: String| {
+        eprintln!("latch: backup error: {msg}");
+        EXIT_DENIED
+    };
+    let config_path = match profile::resolve_config_path(config.as_deref(), profile_name) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let admin_socket_for = |profile: &str| admin_arg.for_profile(profile).map(Path::to_path_buf);
+    let ctx = latch_backup::BackupContext {
+        config_path: &config_path,
+        admin_socket_for: &admin_socket_for,
+        transport: &CliAdminTransport,
+    };
+    let res = match action {
+        BackupCommands::Run { target, .. } => latch_backup::backup_run(&ctx, target.as_deref())
+            .and_then(|report| {
+                print_report(&report, json_mode);
+                if report.failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(report.failures.join("; "))
+                }
+            }),
+        BackupCommands::List { target, .. } => {
+            latch_backup::backup_list(&config_path, target.as_deref())
+                .map(|report| print_report(&report, json_mode))
+        }
+        BackupCommands::Restore {
+            stamp,
+            from,
+            identity,
+            sealed_key,
+            ..
+        } => latch_backup::backup_restore(
+            &ctx,
+            &latch_backup::RestoreRequest {
+                stamp: &stamp,
+                from_target: &from,
+                identity_path: &identity,
+                sealed_key_path: sealed_key.as_deref(),
+            },
+        )
+        .map(|report| print_report(&report, json_mode)),
+        BackupCommands::Prune {
+            keep,
+            target,
+            dry_run,
+            ..
+        } => latch_backup::backup_prune(&ctx, keep, target.as_deref(), dry_run)
+            .map(|report| print_report(&report, json_mode)),
+        BackupCommands::Purge {
+            target, dry_run, ..
+        } => latch_backup::backup_purge(&ctx, target.as_deref(), dry_run)
+            .map(|report| print_report(&report, json_mode)),
+    };
+    match res {
+        Ok(()) => EXIT_OK,
+        Err(msg) => fail(msg),
+    }
+}
+
+/// Blocks on `WaitApproval` and prints the final lease, denial, or timeout.
+/// Shared by `latch wait` and `latch request --wait`.
+fn wait_for_approval(
+    agent_sock: &Path,
+    session_id: &str,
+    request_id: String,
+    timeout_secs: u64,
+    json_mode: bool,
+) -> u8 {
+    let resp = match send_agent_request(
+        agent_sock,
+        session_id,
+        AgentRequest::WaitApproval {
+            request_id,
+            timeout_secs,
+        },
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail_broker_down(&e.to_string()),
+    };
+    if json_mode {
+        print_json(&resp);
+    } else if let Some(AgentResponsePayload::LeaseGranted { lease, lease_token }) = &resp.payload {
+        if let Some(tok) = lease_token {
+            println!(
+                "approved lease_id={} cap={} key_id={} lease_token={}",
+                lease.lease_id,
+                lease.cap_id,
+                lease.approved_by_key_id.as_deref().unwrap_or("-"),
+                tok
+            );
+        } else {
+            println!(
+                "approved lease_id={} cap={} key_id={}",
+                lease.lease_id,
+                lease.cap_id,
+                lease.approved_by_key_id.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    decision_to_exit_code(&resp)
+}
+
+fn capture_command(
+    agent_sock: &Path,
+    session_id: &str,
+    action: CaptureCommands,
+    json_mode: bool,
+) -> u8 {
+    let request = match action {
+        CaptureCommands::List => AgentRequest::CaptureList,
+        CaptureCommands::Drop { capture_id } => AgentRequest::CaptureDrop { capture_id },
+        CaptureCommands::Save {
+            capture_id,
+            name,
+            field,
+            drop,
+            lease,
+            wait,
+        } => AgentRequest::CaptureSave {
+            capture_id,
+            name,
+            field_name: field,
+            drop_after: drop,
+            lease_token: lease,
+            wait_timeout_secs: wait.map(|s| s.clamp(1, MAX_WAIT_SECS)),
+        },
+    };
+    let is_save = matches!(request, AgentRequest::CaptureSave { .. });
+    let resp = match send_agent_request(agent_sock, session_id, request) {
+        Ok(r) => r,
+        Err(e) => return fail_broker_down(&e.to_string()),
+    };
+    if is_save && resp.code != DecisionCode::Ok {
+        return report_action_refusal(&resp, json_mode, "rerun `latch capture save`");
+    }
+    if json_mode {
+        print_json(&resp);
+    } else {
+        match &resp.payload {
+            Some(AgentResponsePayload::Captures { captures }) => {
+                if captures.is_empty() {
+                    println!("no active captures");
+                }
+                for capture in captures {
+                    println!("{}", format_capture_summary(capture));
+                }
+            }
+            Some(AgentResponsePayload::CaptureDropped {
+                capture_id,
+                dropped,
+            }) => {
+                let state = if *dropped { "dropped" } else { "not_found" };
+                println!("{state} capture_id={capture_id}");
+            }
+            Some(AgentResponsePayload::CaptureSaved {
+                item,
+                field_name,
+                backend,
+                dropped,
+            }) => println!(
+                "saved item_id={} name={} field={} backend={backend} dropped={dropped}",
+                item.id,
+                terminal_safe(&item.name),
+                terminal_safe(field_name),
+            ),
+            _ => {}
+        }
+    }
+    decision_to_exit_code(&resp)
+}
+
+/// Reports a refused capture or generate action. A pending hardware approval prints
+/// `needs_approval request_id=...` on stdout (like `latch request`'s `pending ...` line)
+/// and the next step on stderr, exiting 4.
+fn format_action_refusal_error(resp: &AgentResponse, request_id: &str, retry: &str) -> String {
+    let detail = resp
+        .message
+        .as_deref()
+        .map(terminal_safe)
+        .unwrap_or_default();
+    let next = format!(
+        "approve it, then run `latch wait {request_id}` and {retry} with `--lease <lease_token>`; or {retry} with `--wait` to approve inline"
+    );
+    format_latch_error(
+        DecisionCode::NeedsApproval,
+        detail.trim(),
+        Some(request_id),
+        Some(&next),
+    )
+}
+
+fn report_action_refusal(resp: &AgentResponse, json_mode: bool, retry: &str) -> u8 {
+    if json_mode {
+        print_json(resp);
+    }
+    let (DecisionCode::NeedsApproval, Some(request_id)) = (resp.code, resp.request_id.as_deref())
+    else {
+        return decision_to_exit_code(resp);
+    };
+    if !json_mode {
+        let expires = match &resp.payload {
+            Some(AgentResponsePayload::ApprovalPending { expires_at, .. }) => {
+                format!(" expires_at={expires_at}")
+            }
+            _ => String::new(),
+        };
+        println!("needs_approval request_id={request_id}{expires}");
+    }
+    eprintln!("{}", format_action_refusal_error(resp, request_id, retry));
+    EXIT_DENIED
+}
+
+/// One tab-separated, value-free line per capture.
+fn format_capture_summary(capture: &CaptureSummary) -> String {
+    let mut line = format!(
+        "{}\t{}\tbytes={}\tttl={}s\tuses={}",
+        capture.capture_id,
+        terminal_safe(&capture.origin),
+        capture.byte_len,
+        capture.remaining_ttl_secs,
+        capture.remaining_uses,
+    );
+    if let Some(label) = capture.label.as_deref().map(terminal_safe)
+        && !label.trim().is_empty()
+    {
+        line.push_str("\tlabel=");
+        line.push_str(label.trim());
+    }
+    line
+}
+
+/// Makes page-supplied text safe for one terminal line: control characters (including
+/// tabs and newlines) become spaces and bidi overrides are removed.
+fn terminal_safe(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The canonical payload of pending approval `request_id`, fetched from latchd over
+/// `admin.sock`; `Err` carries latch's exit code after reporting why.
+fn pending_approval_payload(admin_sock: &Path, request_id: &str) -> Result<String, u8> {
+    let resp = send_admin_request(
+        admin_sock,
+        AdminRequest::GetPendingApproval {
+            request_id: request_id.to_owned(),
+        },
+    )
+    .map_err(|e| fail_broker_down(&e.to_string()))?;
+    match resp.payload {
+        Some(AdminResponsePayload::PendingApprovalPayload {
+            request_id: pending,
+            payload_b64url,
+            ..
+        }) if resp.code == DecisionCode::Ok && pending == request_id => Ok(payload_b64url),
+        _ if resp.code != DecisionCode::Ok => {
+            Err(admin_decision_exit_code(resp.code, resp.message.as_deref()))
+        }
+        _ => {
+            eprintln!("latch: approve: unexpected reply payload from daemon");
+            Err(EXIT_ERROR)
+        }
+    }
+}
+
+/// Approval tiers from the local `latch.toml`, or why they could not be read.
+type DoctorTiers = Result<(PathBuf, DaemonConfig), String>;
+
+fn load_doctor_tiers(explicit: Option<&Path>, profile_name: &str) -> DoctorTiers {
+    let path = profile::resolve_config_path(explicit, profile_name)?;
+    let cfg = DaemonConfig::load_from_path(&path)
+        .map_err(|e| format!("cannot load `{}`: {e}", path.display()))?;
+    Ok((path, cfg))
+}
+
+const fn tier_name(tier: ApprovalTier) -> &'static str {
+    match tier {
+        ApprovalTier::Auto => "auto",
+        ApprovalTier::SignedApproval => "signed_approval",
+        ApprovalTier::Deny => "deny",
+    }
+}
+
+fn format_doctor_tiers(tiers: &DoctorTiers) -> String {
+    match tiers {
+        Ok((path, cfg)) => format!(
+            "config: {} default_browser_fill_tier={} default_vault_exec_tier={} capture_exec_approval_tier={} capture_save_approval_tier={} generate_login_approval_tier={} generate_alias_approval_tier={}",
+            path.display(),
+            tier_name(cfg.daemon.default_browser_fill_tier),
+            tier_name(cfg.daemon.default_vault_exec_tier),
+            tier_name(cfg.daemon.capture_exec_approval_tier),
+            tier_name(cfg.daemon.capture_save_approval_tier),
+            tier_name(cfg.daemon.generate_login_approval_tier),
+            tier_name(cfg.daemon.generate_alias_approval_tier),
+        ),
+        Err(e) => format!("config: unavailable ({e})"),
+    }
+}
+
+fn doctor_tiers_json(tiers: &DoctorTiers) -> serde_json::Value {
+    match tiers {
+        Ok((path, cfg)) => serde_json::json!({
+            "path": path.display().to_string(),
+            "default_browser_fill_tier": tier_name(cfg.daemon.default_browser_fill_tier),
+            "default_vault_exec_tier": tier_name(cfg.daemon.default_vault_exec_tier),
+            "capture_exec_approval_tier": tier_name(cfg.daemon.capture_exec_approval_tier),
+            "capture_save_approval_tier": tier_name(cfg.daemon.capture_save_approval_tier),
+            "generate_login_approval_tier": tier_name(cfg.daemon.generate_login_approval_tier),
+            "generate_alias_approval_tier": tier_name(cfg.daemon.generate_alias_approval_tier),
+        }),
+        Err(e) => serde_json::json!({ "error": e }),
+    }
+}
+
+/// One tab-separated, value-free line per saved login. The full `item_id`
+/// comes first so it can be passed straight to `latch browser fill --item`.
+fn format_origin_login(item: &OriginItemSummary) -> String {
+    let mut fields = item.fields.clone();
+    if item.has_passkey && !fields.iter().any(|f| f == "passkey") {
+        fields.push("passkey".to_owned());
+    }
+    let fields = if fields.is_empty() {
+        "-".to_owned()
+    } else {
+        fields.join(",")
+    };
+    let approval = if item.requires_approval {
+        "signed_approval"
+    } else {
+        "auto"
+    };
+    let mut line = format!(
+        "{}\t{}\tfields={fields}\tmatch={}\tsaved_host={}\tsource={}\tapproval={approval}",
+        item.item_id,
+        item.name.replace(char::is_control, " "),
+        item.match_kind.as_deref().unwrap_or("-"),
+        item.saved_host.as_deref().unwrap_or("-"),
+        item.source.as_deref().unwrap_or("-"),
+    );
+    if let Some(rev) = &item.revision_date {
+        line.push_str("\trevision_date=");
+        line.push_str(rev);
+    }
+    push_vault(&mut line, item.vault_id.as_deref());
+    line
+}
+
+/// Vault the daemon resolves an unqualified item ID against (`latch-crypto`'s store default).
+const DEFAULT_VAULT_ID: &str = "default";
+
+/// Appends the owning vault to a listing line when it is not the default vault, the only case
+/// where `--vault` is needed to address the item.
+fn push_vault(line: &mut String, vault_id: Option<&str>) {
+    if let Some(vault) = vault_id.filter(|v| *v != DEFAULT_VAULT_ID) {
+        line.push_str("\tvault=");
+        line.push_str(&terminal_safe(vault));
+    }
+}
+
+/// One tab-separated, value-free line per vault item, item ID first so it can be passed
+/// straight to `latch run --item`. Vault text is made terminal-safe.
+fn format_vault_item(item: &VaultItemListEntry) -> String {
+    let list = |values: &[String]| {
+        if values.is_empty() {
+            "-".to_owned()
+        } else {
+            terminal_safe(&values.join(","))
+        }
+    };
+    let mut line = format!(
+        "{}\t{}\tkind={}\tfields={}\thosts={}\tapproval={}",
+        terminal_safe(&item.item_id),
+        terminal_safe(&item.name),
+        item.kind.as_str(),
+        list(&item.fields),
+        list(&item.hosts),
+        tier_name(item.approval_tier),
+    );
+    if let Some(rev) = &item.revision_date {
+        line.push_str("\trevision_date=");
+        line.push_str(&terminal_safe(rev));
+    }
+    push_vault(&mut line, item.vault_id.as_deref());
+    line
+}
+
+fn lookup_verb_from_catalog(
+    agent_sock: &Path,
+    session_id: &str,
+    cap_id: &CapId,
+) -> Option<CapVerb> {
+    let resp = send_agent_request(agent_sock, session_id, AgentRequest::Catalog).ok()?;
+    let Some(AgentResponsePayload::Catalog { entries }) = resp.payload else {
+        return None;
+    };
+    entries
+        .into_iter()
+        .find(|e| e.id == *cap_id)
+        .map(|e| e.verb)
+}
+
+fn fail_broker_down(detail: &str) -> u8 {
+    eprintln!(
+        "{}",
+        format_latch_error(DecisionCode::BrokerDown, detail, None, None)
+    );
+    EXIT_LOCKED
+}
+
+fn decision_to_exit_code(resp: &AgentResponse) -> u8 {
+    match resp.code {
+        DecisionCode::Ok => EXIT_OK,
+        DecisionCode::BrokerDown => {
+            eprintln!(
+                "{}",
+                format_latch_error(
+                    resp.code,
+                    "",
+                    resp.request_id.as_deref(),
+                    resp.message.as_deref()
+                )
+            );
+            EXIT_LOCKED
+        }
+        DecisionCode::NeedsApproval
+        | DecisionCode::NoCapability
+        | DecisionCode::Denied
+        | DecisionCode::PathDenied
+        | DecisionCode::OriginMismatch
+        | DecisionCode::Expired
+        | DecisionCode::ReauthRequired
+        | DecisionCode::LeaseRevoked
+        | DecisionCode::Forbidden
+        | DecisionCode::Unknown => {
+            eprintln!(
+                "{}",
+                format_latch_error(
+                    resp.code,
+                    "",
+                    resp.request_id.as_deref(),
+                    resp.message.as_deref()
+                )
+            );
+            EXIT_DENIED
+        }
+    }
+}
+
+fn admin_decision_exit_code(code: DecisionCode, message: Option<&str>) -> u8 {
+    match code {
+        DecisionCode::Ok => EXIT_OK,
+        DecisionCode::BrokerDown => {
+            eprintln!("{}", format_latch_error(code, "", None, message));
+            EXIT_LOCKED
+        }
+        DecisionCode::NeedsApproval
+        | DecisionCode::NoCapability
+        | DecisionCode::Denied
+        | DecisionCode::PathDenied
+        | DecisionCode::OriginMismatch
+        | DecisionCode::Expired
+        | DecisionCode::ReauthRequired
+        | DecisionCode::LeaseRevoked
+        | DecisionCode::Forbidden
+        | DecisionCode::Unknown => {
+            eprintln!("{}", format_latch_error(code, "", None, message));
+            EXIT_DENIED
+        }
+    }
+}
+
+fn print_json<T: serde::Serialize>(val: &T) {
+    if let Ok(s) = serde_json::to_string_pretty(val) {
+        println!("{s}");
+    }
+}
+
+fn trim_line_endings(mut s: String) -> String {
+    while s.ends_with('\n') || s.ends_with('\r') {
+        s.pop();
+    }
+    s
+}
+
+fn read_secret_input(from_stdin: bool, prompt: &str) -> Result<String, String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        Ok(trim_line_endings(line))
+    } else {
+        latch_platform::read_secret_line(prompt).map_err(|e| e.to_string())
+    }
+}
+
+fn read_backup_material(
+    passphrase_stdin: bool,
+    recovery_key_stdin: bool,
+    prompt: &str,
+) -> Result<BackupMaterial, String> {
+    if recovery_key_stdin {
+        let key = read_secret_input(true, "")?;
+        if key.trim().is_empty() {
+            return Err("backup recovery key must not be empty".to_owned());
+        }
+        Ok(BackupMaterial {
+            passphrase: None,
+            raw_key_b64url: Some(key.trim().to_owned()),
+        })
+    } else {
+        let pass = read_secret_input(passphrase_stdin, prompt)?;
+        if pass.is_empty() {
+            return Err("backup passphrase must not be empty".to_owned());
+        }
+        Ok(BackupMaterial {
+            passphrase: Some(pass),
+            raw_key_b64url: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn paths(runtime: &str) -> ProfilePaths {
+        let runtime_dir = PathBuf::from(runtime);
+        ProfilePaths {
+            profile: "acme".to_owned(),
+            config_file: PathBuf::from("/cfg/latch.toml"),
+            data_dir: PathBuf::from("/data"),
+            agent_socket: runtime_dir.join("agent.sock"),
+            browser_socket: runtime_dir.join("browser.sock"),
+            admin_socket: runtime_dir.join("admin.sock"),
+            ssh_agent_socket: runtime_dir.join("ssh-agent.sock"),
+            vault_db: PathBuf::from("/data/vault.sqlite"),
+            audit_log: PathBuf::from("/data/audit.jsonl"),
+            audit_anchor: PathBuf::from("/data/audit.head"),
+            sealed_master_key: PathBuf::from("/data/master-key.age"),
+            se_identity_file: PathBuf::from("/data/se-identity.txt"),
+            pending_keys_dir: PathBuf::from("/data/pending-keys"),
+            runtime_dir,
+        }
+    }
+
+    fn env_arg(path: &str) -> SocketArg {
+        SocketArg {
+            value: Some(PathBuf::from(path)),
+            from_command_line: false,
+        }
+    }
+
+    fn cli_arg(path: &str) -> SocketArg {
+        SocketArg {
+            value: Some(PathBuf::from(path)),
+            from_command_line: true,
+        }
+    }
+
+    fn unset() -> SocketArg {
+        SocketArg {
+            value: None,
+            from_command_line: false,
+        }
+    }
+
+    fn acme_config() -> Result<DaemonConfig, toml::de::Error> {
+        toml::from_str(
+            r#"
+[daemon]
+agent_socket = "/acme-cfg/agent.sock"
+browser_socket = "/acme-cfg/browser.sock"
+admin_socket = "/acme-cfg/admin.sock"
+ssh_agent_socket = "/acme-cfg/ssh.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "/acme-cfg/vault.db"
+audit_log_path = "/acme-cfg/audit.jsonl"
+audit_head_path = "/acme-cfg/audit.head"
+keys_dirs = ["/acme-cfg/keys"]
+"#,
+        )
+    }
+
+    #[test]
+    fn named_profile_ignores_personal_socket_env() {
+        let sel = select_sockets(
+            "acme",
+            env_arg("/personal/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run/profiles/acme"),
+            None,
+        );
+        assert_eq!(
+            sel,
+            SocketSelection {
+                agent_sock: PathBuf::from("/run/profiles/acme/agent.sock"),
+                admin_sock: PathBuf::from("/run/profiles/acme/admin.sock"),
+                explicit_admin_sock: None,
+            }
+        );
+    }
+
+    #[test]
+    fn named_profile_prefers_its_config_sockets_over_env() -> TestResult {
+        let cfg = acme_config()?;
+        let sel = select_sockets(
+            "acme",
+            env_arg("/personal/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run/profiles/acme"),
+            Some(&cfg),
+        );
+        assert_eq!(sel.agent_sock, PathBuf::from("/acme-cfg/agent.sock"));
+        assert_eq!(sel.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
+        assert_eq!(sel.explicit_admin_sock, None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_cli_flags_win_on_named_profile() -> TestResult {
+        let cfg = acme_config()?;
+        let sel = select_sockets(
+            "acme",
+            cli_arg("/custom/agent.sock"),
+            cli_arg("/custom/admin.sock"),
+            &paths("/run/profiles/acme"),
+            Some(&cfg),
+        );
+        assert_eq!(
+            sel,
+            SocketSelection {
+                agent_sock: PathBuf::from("/custom/agent.sock"),
+                admin_sock: PathBuf::from("/custom/admin.sock"),
+                explicit_admin_sock: Some(PathBuf::from("/custom/admin.sock")),
+            }
+        );
+        let mixed = select_sockets(
+            "acme",
+            cli_arg("/custom/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run/profiles/acme"),
+            Some(&cfg),
+        );
+        assert_eq!(mixed.agent_sock, PathBuf::from("/custom/agent.sock"));
+        assert_eq!(mixed.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
+        assert_eq!(mixed.explicit_admin_sock, None);
+        Ok(())
+    }
+
+    #[test]
+    fn personal_profile_honors_socket_env() -> TestResult {
+        let cfg = acme_config()?;
+        let sel = select_sockets(
+            DEFAULT_PROFILE,
+            env_arg("/personal/agent.sock"),
+            env_arg("/personal/admin.sock"),
+            &paths("/run"),
+            Some(&cfg),
+        );
+        assert_eq!(
+            sel,
+            SocketSelection {
+                agent_sock: PathBuf::from("/personal/agent.sock"),
+                admin_sock: PathBuf::from("/personal/admin.sock"),
+                explicit_admin_sock: Some(PathBuf::from("/personal/admin.sock")),
+            }
+        );
+        let from_cfg = select_sockets(
+            DEFAULT_PROFILE,
+            unset(),
+            unset(),
+            &paths("/run"),
+            Some(&cfg),
+        );
+        assert_eq!(from_cfg.agent_sock, PathBuf::from("/acme-cfg/agent.sock"));
+        assert_eq!(from_cfg.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
+        assert_eq!(from_cfg.explicit_admin_sock, None);
+        let fallback = select_sockets(DEFAULT_PROFILE, unset(), unset(), &paths("/run"), None);
+        assert_eq!(fallback.agent_sock, PathBuf::from("/run/agent.sock"));
+        assert_eq!(fallback.admin_sock, PathBuf::from("/run/admin.sock"));
+        assert_eq!(fallback.explicit_admin_sock, None);
+        Ok(())
+    }
+
+    #[test]
+    fn value_source_detects_command_line_flags_in_any_position() -> TestResult {
+        for argv in [
+            vec!["latch", "--agent-socket", "/custom/agent.sock", "status"],
+            vec!["latch", "status", "--agent-socket", "/custom/agent.sock"],
+        ] {
+            let matches = Cli::command().try_get_matches_from(&argv)?;
+            let cli = Cli::from_arg_matches(&matches)?;
+            let agent = SocketArg::from_matches(&matches, "agent_socket", cli.agent_socket);
+            assert!(agent.from_command_line, "{argv:?}");
+            assert_eq!(agent.value, Some(PathBuf::from("/custom/agent.sock")));
+            let admin = SocketArg::from_matches(&matches, "admin_socket", cli.admin_socket);
+            assert!(!admin.from_command_line, "{argv:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn socket_arg_for_profile_scopes_env_to_personal_only() {
+        let env_admin = env_arg("/personal/admin.sock");
+        assert_eq!(
+            env_admin.for_profile(DEFAULT_PROFILE),
+            Some(Path::new("/personal/admin.sock"))
+        );
+        assert_eq!(env_admin.for_profile("acme"), None);
+        assert_eq!(env_admin.cli_only(), None);
+        assert_eq!(
+            env_admin.env_personal(),
+            Some(Path::new("/personal/admin.sock"))
+        );
+
+        let cli_admin = cli_arg("/custom/admin.sock");
+        assert_eq!(
+            cli_admin.for_profile(DEFAULT_PROFILE),
+            Some(Path::new("/custom/admin.sock"))
+        );
+        assert_eq!(
+            cli_admin.for_profile("acme"),
+            Some(Path::new("/custom/admin.sock"))
+        );
+        assert_eq!(cli_admin.cli_only(), Some(Path::new("/custom/admin.sock")));
+        assert_eq!(cli_admin.env_personal(), None);
+    }
+
+    fn parse_request_wait(args: &[&str]) -> Result<Option<u64>, Box<dyn std::error::Error>> {
+        let Commands::Request { wait, .. } = Cli::try_parse_from(args)?.command else {
+            return Err("expected `request` subcommand".into());
+        };
+        Ok(wait)
+    }
+
+    #[test]
+    fn request_wait_flag_defaults_to_max_and_accepts_seconds() -> TestResult {
+        let base = ["latch", "request", "demo.cap", "--why", "x"];
+        assert_eq!(parse_request_wait(&base)?, None);
+        assert_eq!(
+            parse_request_wait(&[&base[..], &["--wait"]].concat())?,
+            Some(300)
+        );
+        assert_eq!(
+            parse_request_wait(&[&base[..], &["--wait=45"]].concat())?,
+            Some(45)
+        );
+        assert_eq!(
+            parse_request_wait(&["latch", "request", "--wait", "demo.cap", "--why", "x"])?,
+            Some(300)
+        );
+        assert_eq!(
+            parse_request_wait(&["latch", "request", "--wait=45", "demo.cap", "--why", "x"])?,
+            Some(45)
+        );
+        assert_eq!(
+            parse_request_wait(&["latch", "request", "demo.cap", "--wait", "--why", "x"])?,
+            Some(300)
+        );
+        assert!(parse_request_wait(&[&base[..], &["--wait=-5"]].concat()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn run_keeps_legacy_capability_form() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "latch",
+            "run",
+            "demo.exec",
+            "--lease",
+            "tok",
+            "--",
+            "env",
+            "-0",
+        ])?;
+        let Commands::Run {
+            caps,
+            capture,
+            item,
+            field,
+            env,
+            stdin,
+            keep,
+            wait,
+            lease,
+            cmd,
+            ..
+        } = cli.command
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert_eq!(caps, ["demo.exec"]);
+        assert_eq!(lease.as_deref(), Some("tok"));
+        assert_eq!(cmd, ["env", "-0"]);
+        assert!(capture.is_none() && item.is_none() && field.is_none());
+        assert!(env.is_empty() && !stdin && !keep && wait.is_none());
+        Ok(())
+    }
+
+    fn parse_run(args: &[&str]) -> Result<Commands, clap::Error> {
+        let argv = [&["latch", "run"], args, &["--", "tool", "--flag"]].concat();
+        let matches = Cli::command().try_get_matches_from(argv)?;
+        Ok(Cli::from_matches_validated(&matches)?.command)
+    }
+
+    #[test]
+    fn run_static_capabilities_accept_stdin_only_for_one_cap() -> TestResult {
+        let Commands::Run {
+            caps, stdin, lease, ..
+        } = parse_run(&["demo.exec", "--stdin", "--lease", "tok"])?
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert_eq!(caps, ["demo.exec"]);
+        assert!(stdin);
+        assert_eq!(lease.as_deref(), Some("tok"));
+
+        let Commands::Run { caps, stdin, .. } = parse_run(&["a.exec", "b.exec"])? else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert_eq!(caps, ["a.exec", "b.exec"]);
+        assert!(!stdin);
+
+        use clap::error::ErrorKind;
+        let err = parse_run(&["a.exec", "b.exec", "--stdin"])
+            .err()
+            .ok_or("--stdin with two capabilities must fail")?;
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        assert_eq!(err.exit_code(), i32::from(EXIT_USAGE));
+        assert!(err.to_string().contains("exactly one capability"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn run_item_parses_delivery_field_wait_and_lease() -> TestResult {
+        let Commands::Run {
+            caps,
+            capture,
+            item,
+            field,
+            env,
+            stdin,
+            keep,
+            wait,
+            lease,
+            cmd,
+            ..
+        } = parse_run(&[
+            "--item",
+            "item-1",
+            "--env",
+            "API_KEY",
+            "--field",
+            "field:api",
+            "--wait=45",
+            "--lease",
+            "tok",
+        ])?
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert!(caps.is_empty() && capture.is_none());
+        assert_eq!(item.as_deref(), Some("item-1"));
+        assert_eq!(field.as_deref(), Some("field:api"));
+        assert_eq!(env, ["API_KEY"]);
+        assert!(!stdin && !keep);
+        assert_eq!(wait, Some(45));
+        assert_eq!(lease.as_deref(), Some("tok"));
+        assert_eq!(cmd, ["tool", "--flag"]);
+
+        let Commands::Run {
+            item,
+            field,
+            env,
+            stdin,
+            wait,
+            ..
+        } = parse_run(&["--item", "item-1", "--stdin", "--wait"])?
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert_eq!(item.as_deref(), Some("item-1"));
+        assert!(field.is_none() && env.is_empty() && stdin);
+        assert_eq!(wait, Some(300));
+
+        use clap::error::ErrorKind;
+        let kind = |args: &[&str]| parse_run(args).err().map(|e| e.kind());
+        // Exactly one delivery mode.
+        assert_eq!(
+            kind(&["--item", "i"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            kind(&["--item", "i", "--env", "A", "--stdin"]),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        // `--item` excludes captures, capabilities, and `--keep`.
+        for flags in [
+            &["--item", "i", "--capture", "c", "--stdin"][..],
+            &["demo.exec", "--item", "i", "--stdin"],
+            &["--item", "i", "--stdin", "--keep"],
+        ] {
+            assert_eq!(kind(flags), Some(ErrorKind::ArgumentConflict), "{flags:?}");
+        }
+        // `--field` needs `--item`.
+        for flags in [
+            &["demo.exec", "--field", "password"][..],
+            &["--capture", "c", "--stdin", "--field", "password"],
+        ] {
+            assert_eq!(
+                kind(flags),
+                Some(ErrorKind::MissingRequiredArgument),
+                "{flags:?}"
+            );
+        }
+        // `--wait` only accepts `--wait=SECS`: a separate value is not swallowed.
+        assert_eq!(
+            kind(&["--item", "i", "--stdin", "--wait", "45"]),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn run_capture_and_item_ignore_ambient_lease_token() -> TestResult {
+        // Mirrors `LATCH_LEASE_TOKEN` being set: only the clap env source differs.
+        let lease_for = |args: &[&str]| -> Result<Option<String>, clap::Error> {
+            let cmd = Cli::command().mut_subcommand("run", |run| {
+                run.mut_arg("lease", |arg| arg.default_value("ambient"))
+            });
+            let argv = [&["latch", "run"], args, &["--", "tool"]].concat();
+            let matches = cmd.try_get_matches_from(argv)?;
+            let Commands::Run { lease, .. } = Cli::from_matches_validated(&matches)?.command else {
+                return Ok(None);
+            };
+            Ok(lease)
+        };
+        assert_eq!(lease_for(&["demo.exec"])?.as_deref(), Some("ambient"));
+        assert_eq!(lease_for(&["--item", "i", "--stdin"])?, None);
+        assert_eq!(lease_for(&["--capture", "c", "--stdin"])?, None);
+        assert_eq!(
+            lease_for(&["--item", "i", "--stdin", "--lease", "explicit"])?.as_deref(),
+            Some("explicit")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn items_parses_query_and_refresh() -> TestResult {
+        let Commands::Items { query, refresh } =
+            Cli::try_parse_from(["latch", "items", "github", "--refresh"])?.command
+        else {
+            return Err("expected `items` subcommand".into());
+        };
+        assert_eq!(query.as_deref(), Some("github"));
+        assert!(refresh);
+        assert!(matches!(
+            Cli::try_parse_from(["latch", "items"])?.command,
+            Commands::Items {
+                query: None,
+                refresh: false
+            }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn vault_item_line_is_value_free_and_terminal_safe() {
+        let mut item = VaultItemListEntry {
+            item_id: "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01".to_owned(),
+            name: "GitHub\tbot\n\u{202e}".to_owned(),
+            kind: VaultItemKind::Login,
+            fields: vec!["username".to_owned(), "password".to_owned()],
+            hosts: vec!["github.com".to_owned(), "api.github.com".to_owned()],
+            approval_tier: ApprovalTier::SignedApproval,
+            revision_date: Some("2026-12-12T08:00:00Z".to_owned()),
+            vault_id: None,
+        };
+        assert_eq!(
+            format_vault_item(&item),
+            "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01\tGitHub bot \tkind=login\tfields=username,password\thosts=github.com,api.github.com\tapproval=signed_approval\trevision_date=2026-12-12T08:00:00Z"
+        );
+        item.kind = VaultItemKind::SecureNote;
+        item.fields = vec!["field:api".to_owned()];
+        item.hosts.clear();
+        item.approval_tier = ApprovalTier::Auto;
+        item.revision_date = None;
+        assert_eq!(
+            format_vault_item(&item),
+            "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01\tGitHub bot \tkind=secure_note\tfields=field:api\thosts=-\tapproval=auto"
+        );
+        item.vault_id = Some(DEFAULT_VAULT_ID.to_owned());
+        assert!(!format_vault_item(&item).contains("vault="));
+        item.vault_id = Some("work\t\u{202e}".to_owned());
+        assert_eq!(
+            format_vault_item(&item),
+            "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01\tGitHub bot \tkind=secure_note\tfields=field:api\thosts=-\tapproval=auto\tvault=work "
+        );
+    }
+
+    #[test]
+    fn run_capture_parses_delivery_keep_and_wait() -> TestResult {
+        let parse = parse_run;
+        let Commands::Run {
+            caps,
+            capture,
+            env,
+            stdin,
+            keep,
+            wait,
+            cmd,
+            ..
+        } = parse(&[
+            "--capture",
+            "cap_1",
+            "--env",
+            "MY_TOKEN",
+            "--keep",
+            "--wait",
+        ])?
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert!(caps.is_empty());
+        assert_eq!(capture.as_deref(), Some("cap_1"));
+        assert_eq!(env, ["MY_TOKEN"]);
+        assert!(!stdin && keep);
+        assert_eq!(wait, Some(300));
+        assert_eq!(cmd, ["tool", "--flag"]);
+
+        let Commands::Run {
+            env,
+            stdin,
+            keep,
+            wait,
+            ..
+        } = parse(&["--capture", "cap_1", "--stdin", "--wait=45"])?
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert!(env.is_empty() && stdin && !keep);
+        assert_eq!(wait, Some(45));
+
+        use clap::error::ErrorKind;
+        let kind = |args: &[&str]| parse(args).err().map(|e| e.kind());
+        // Exactly one delivery mode is required with `--capture`.
+        assert_eq!(
+            kind(&["--capture", "cap_1"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            kind(&["--capture", "cap_1", "--env", "A", "--stdin"]),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        // A capability and a capture are mutually exclusive; one of them is required.
+        assert_eq!(
+            kind(&["demo.exec", "--capture", "cap_1", "--stdin"]),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(kind(&[]), Some(ErrorKind::MissingRequiredArgument));
+        // `--keep` needs `--capture`; a bare `--env VAR` only names a capture/item variable.
+        assert_eq!(
+            kind(&["demo.exec", "--keep"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            kind(&["demo.exec", "--env", "A"]),
+            Some(ErrorKind::ValueValidation)
+        );
+        assert_eq!(
+            kind(&["--capture", "cap_1", "--env", "A=latch://x/y"]),
+            Some(ErrorKind::ValueValidation)
+        );
+        // Capabilities can now wait inline for approval through `run_open`.
+        assert_eq!(kind(&["demo.exec", "--wait"]), None);
+        let usage = parse(&["--capture", "cap_1"]).err().map(|e| e.exit_code());
+        assert_eq!(usage, Some(i32::from(EXIT_USAGE)));
+        Ok(())
+    }
+
+    #[test]
+    fn run_grant_sources_parse_routes_env_refs_and_proxy() -> TestResult {
+        let Commands::Run {
+            caps,
+            env,
+            env_file,
+            proxy,
+            broker,
+            routes,
+            wait,
+            ..
+        } = parse_run(&[
+            "--proxy",
+            "anthropic.api",
+            "--broker",
+            "--route",
+            "openai=https://api.openai.com/v1,bearer=latch://personal/OpenAI/key,env=OPENAI_API_KEY",
+            "--env",
+            "DB_PASSWORD=deadbolt://db/password",
+            "--env",
+            "MODE=literal value",
+            "--env-file",
+            ".env.tpl",
+            "--wait=30",
+        ])?
+        else {
+            return Err("expected `run` subcommand".into());
+        };
+        assert_eq!(caps, ["anthropic.api"]);
+        assert!(proxy && broker);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            env,
+            ["DB_PASSWORD=deadbolt://db/password", "MODE=literal value"]
+        );
+        assert_eq!(env_file, [PathBuf::from(".env.tpl")]);
+        assert_eq!(wait, Some(30));
+
+        use clap::error::ErrorKind;
+        let kind = |args: &[&str]| parse_run(args).err().map(|e| e.kind());
+        // `--route` and `--broker` go together.
+        assert_eq!(
+            kind(&["--route", "a=https://x.example"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        assert_eq!(
+            kind(&["--broker"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        // Env refs alone are a source; no source at all is not.
+        assert_eq!(kind(&["--env", "TOKEN=latch://a/password"]), None);
+        assert_eq!(kind(&["--env-file", "x.env"]), None);
+        assert_eq!(
+            kind(&["--proxy", "--env", "A=b"]),
+            Some(ErrorKind::MissingRequiredArgument)
+        );
+        // `--stdin` stays the single-`exec`-capability path.
+        assert_eq!(
+            kind(&["--stdin", "--env", "A=b", "demo.exec"]),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            kind(&["demo.exec", "--stdin", "--wait"]),
+            Some(ErrorKind::ArgumentConflict)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn env_file_then_env_bindings_split_refs_from_literals() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(".env.tpl");
+        std::fs::write(
+            &file,
+            "# comment\nexport API_KEY=latch://personal/api/password\nMODE='$HOME and $(id)'\nOVERRIDE=from-file\n",
+        )?;
+        let bindings = env_bindings(
+            &[
+                "OVERRIDE=from-flag".to_owned(),
+                "DB=deadbolt://db/field:pw".to_owned(),
+            ],
+            std::slice::from_ref(&file),
+        )?;
+        assert_eq!(
+            bindings.refs,
+            [
+                latch_protocol::EnvRefSpec {
+                    env_var: "API_KEY".into(),
+                    secret_ref: "latch://personal/api/password".into(),
+                },
+                latch_protocol::EnvRefSpec {
+                    env_var: "DB".into(),
+                    secret_ref: "deadbolt://db/field:pw".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            bindings.literals,
+            BTreeMap::from([
+                ("MODE".to_owned(), "$HOME and $(id)".to_owned()),
+                ("OVERRIDE".to_owned(), "from-flag".to_owned()),
+            ])
+        );
+        assert!(env_bindings(&["1BAD=x".to_owned()], &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn session_id_prefers_flag_then_listed_env_vars_then_parent_pid() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(
+            resolve_session_id(Some(" explicit ".into()), env(&[("SESSION_ID", "s")]), 7),
+            "explicit"
+        );
+        assert_eq!(
+            resolve_session_id(None, env(&[("SESSION_ID", " sess-1 ")]), 7),
+            "sess-1"
+        );
+        assert_eq!(
+            resolve_session_id(
+                None,
+                env(&[("UNLISTED_THREAD_ID", "ignored"), ("SESSION_ID", "s")]),
+                7
+            ),
+            "s"
+        );
+        assert_eq!(
+            resolve_session_id(
+                None,
+                env(&[
+                    ("LATCH_SESSION_ENV_VARS", " AGENT_RUN , SESSION_ID"),
+                    ("AGENT_RUN", " run-9 "),
+                    ("SESSION_ID", "fallback"),
+                ]),
+                7
+            ),
+            "run-9"
+        );
+        assert_eq!(resolve_session_id(Some(" ".into()), env(&[]), 42), "cli-42");
+    }
+
+    #[test]
+    fn browser_fill_exit_codes_follow_state_and_reason() {
+        use BrowserFillState as S;
+        for state in [
+            S::Pending,
+            S::Filled,
+            S::Submitted,
+            S::SignedIn,
+            S::Needs2fa,
+            S::Captcha,
+        ] {
+            assert_eq!(browser_fill_exit_code(state, None), EXIT_OK, "{state}");
+        }
+        assert_eq!(
+            browser_fill_exit_code(S::Refused, Some("locked")),
+            EXIT_LOCKED
+        );
+        assert_eq!(
+            browser_fill_exit_code(S::Refused, Some("denied")),
+            EXIT_DENIED
+        );
+        for reason in [Some("no_tab"), Some("expired"), None] {
+            assert_eq!(browser_fill_exit_code(S::Refused, reason), EXIT_ERROR);
+        }
+    }
+
+    #[test]
+    fn lease_revoke_session_parses_and_rejects_retired_revoke_thread() -> TestResult {
+        let cli = Cli::try_parse_from(["latch", "lease", "revoke-session", "sess-1"])?;
+        let Commands::Lease {
+            action: LeaseCommands::RevokeSession { session_id },
+        } = cli.command
+        else {
+            return Err("expected `lease revoke-session`".into());
+        };
+        assert_eq!(session_id, "sess-1");
+        assert!(
+            Cli::try_parse_from(["latch", "lease", "revoke-thread", "sess-1"]).is_err(),
+            "retired `revoke-thread` alias must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "latch",
+                "profile",
+                "create",
+                "demo",
+                "--approver-socket",
+                "/tmp/e.sock"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "latch",
+                "profile",
+                "create",
+                "demo",
+                "--t3-elevation-socket",
+                "/tmp/e.sock"
+            ])
+            .is_err(),
+            "retired `--t3-elevation-socket` alias must be rejected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_subcommands_parse_save_wait_and_flags() -> TestResult {
+        let parse_save = |extra: &[&str]| -> Result<CaptureCommands, Box<dyn std::error::Error>> {
+            let argv = [
+                &["latch", "capture", "save", "cap_1", "--name", "GitHub PAT"],
+                extra,
+            ]
+            .concat();
+            let Commands::Capture { action } = Cli::try_parse_from(argv)?.command else {
+                return Err("expected `capture` subcommand".into());
+            };
+            Ok(action)
+        };
+        let CaptureCommands::Save {
+            capture_id,
+            name,
+            field,
+            drop,
+            lease,
+            wait,
+        } = parse_save(&[])?
+        else {
+            return Err("expected `capture save`".into());
+        };
+        assert_eq!(
+            (capture_id.as_str(), name.as_str()),
+            ("cap_1", "GitHub PAT")
+        );
+        assert!(field.is_none() && !drop && lease.is_none() && wait.is_none());
+
+        let CaptureCommands::Save {
+            field,
+            drop,
+            lease,
+            wait,
+            ..
+        } = parse_save(&["--field", "token", "--drop", "--lease", "tok", "--wait"])?
+        else {
+            return Err("expected `capture save`".into());
+        };
+        assert_eq!(field.as_deref(), Some("token"));
+        assert!(drop);
+        assert_eq!(lease.as_deref(), Some("tok"));
+        assert_eq!(wait, Some(300));
+        let CaptureCommands::Save { wait, .. } = parse_save(&["--wait=12"])? else {
+            return Err("expected `capture save`".into());
+        };
+        assert_eq!(wait, Some(12));
+        assert!(parse_save(&["--wait=-1"]).is_err());
+        assert!(Cli::try_parse_from(["latch", "capture", "save", "cap_1"]).is_err());
+
+        assert!(matches!(
+            Cli::try_parse_from(["latch", "capture", "list"])?.command,
+            Commands::Capture {
+                action: CaptureCommands::List
+            }
+        ));
+        let Commands::Capture {
+            action: CaptureCommands::Drop { capture_id },
+        } = Cli::try_parse_from(["latch", "capture", "drop", "cap_9"])?.command
+        else {
+            return Err("expected `capture drop`".into());
+        };
+        assert_eq!(capture_id, "cap_9");
+        Ok(())
+    }
+
+    #[test]
+    fn capture_summary_line_is_value_free_and_terminal_safe() {
+        let mut capture = CaptureSummary {
+            capture_id: "cap_0123456789abcdef0123456789abcd".to_owned(),
+            origin: "https://capture.example.com".to_owned(),
+            label: Some("API\ttoken\n\u{202e}field".to_owned()),
+            byte_len: 28,
+            expires_at: 1_800_000_000,
+            remaining_ttl_secs: 597,
+            remaining_uses: 5,
+        };
+        assert_eq!(
+            format_capture_summary(&capture),
+            "cap_0123456789abcdef0123456789abcd\thttps://capture.example.com\tbytes=28\tttl=597s\tuses=5\tlabel=API token field"
+        );
+        capture.label = Some("\n\u{2066}".to_owned());
+        assert_eq!(
+            format_capture_summary(&capture),
+            "cap_0123456789abcdef0123456789abcd\thttps://capture.example.com\tbytes=28\tttl=597s\tuses=5"
+        );
+        capture.label = None;
+        assert!(!format_capture_summary(&capture).contains("label="));
+    }
+
+    #[test]
+    fn doctor_shows_effective_tiers_or_load_error() -> TestResult {
+        let cli = Cli::try_parse_from(["latch", "doctor", "--config", "/etc/latch.toml"])?;
+        let Commands::Doctor { config } = cli.command else {
+            return Err("expected `doctor` subcommand".into());
+        };
+        assert_eq!(config, Some(PathBuf::from("/etc/latch.toml")));
+        assert!(matches!(
+            Cli::try_parse_from(["latch", "doctor"])?.command,
+            Commands::Doctor { config: None }
+        ));
+
+        let path = PathBuf::from("/acme-cfg/latch.toml");
+        let defaults: DoctorTiers = Ok((path.clone(), acme_config()?));
+        assert_eq!(
+            format_doctor_tiers(&defaults),
+            "config: /acme-cfg/latch.toml default_browser_fill_tier=signed_approval default_vault_exec_tier=signed_approval capture_exec_approval_tier=auto capture_save_approval_tier=auto generate_login_approval_tier=auto generate_alias_approval_tier=auto"
+        );
+        let mut cfg = acme_config()?;
+        cfg.daemon.default_browser_fill_tier = ApprovalTier::Auto;
+        cfg.daemon.default_vault_exec_tier = ApprovalTier::Deny;
+        cfg.daemon.capture_exec_approval_tier = ApprovalTier::SignedApproval;
+        cfg.daemon.capture_save_approval_tier = ApprovalTier::Deny;
+        cfg.daemon.generate_login_approval_tier = ApprovalTier::SignedApproval;
+        cfg.daemon.generate_alias_approval_tier = ApprovalTier::Deny;
+        let custom: DoctorTiers = Ok((path, cfg));
+        assert_eq!(
+            format_doctor_tiers(&custom),
+            "config: /acme-cfg/latch.toml default_browser_fill_tier=auto default_vault_exec_tier=deny capture_exec_approval_tier=signed_approval capture_save_approval_tier=deny generate_login_approval_tier=signed_approval generate_alias_approval_tier=deny"
+        );
+        assert_eq!(
+            doctor_tiers_json(&custom),
+            serde_json::json!({
+                "path": "/acme-cfg/latch.toml",
+                "default_browser_fill_tier": "auto",
+                "default_vault_exec_tier": "deny",
+                "capture_exec_approval_tier": "signed_approval",
+                "capture_save_approval_tier": "deny",
+                "generate_login_approval_tier": "signed_approval",
+                "generate_alias_approval_tier": "deny",
+            })
+        );
+
+        // A mistyped tier value fails to load and is reported instead of silently ignored.
+        let dir = tempfile::tempdir()?;
+        let bad = dir.path().join("latch.toml");
+        std::fs::write(&bad, "[daemon]\ncapture_exec_approval_tier = \"signd\"\n")?;
+        let err = load_doctor_tiers(Some(&bad), DEFAULT_PROFILE);
+        let line = format_doctor_tiers(&err);
+        assert!(
+            line.starts_with("config: unavailable (cannot load `"),
+            "{line}"
+        );
+        assert!(doctor_tiers_json(&err)["error"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn logins_parses_repeated_fields_and_refresh() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "latch",
+            "logins",
+            "https://dash.cloudflare.com",
+            "--field",
+            "password",
+            "--field",
+            "totp",
+            "--refresh",
+        ])?;
+        let Commands::Logins {
+            origin,
+            fields,
+            refresh,
+        } = cli.command
+        else {
+            return Err("expected `logins` subcommand".into());
+        };
+        assert_eq!(origin, "https://dash.cloudflare.com");
+        assert_eq!(fields, ["password", "totp"]);
+        assert!(refresh);
+        Ok(())
+    }
+
+    #[test]
+    fn origin_login_line_is_value_free_and_marks_passkeys() {
+        let mut item = OriginItemSummary {
+            item_id: "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01".to_owned(),
+            name: "Cloudflare\nops".to_owned(),
+            origin: "https://dash.cloudflare.com".to_owned(),
+            fields: vec!["username".to_owned(), "totp".to_owned()],
+            has_passkey: true,
+            requires_approval: false,
+            match_kind: Some("parent".to_owned()),
+            saved_host: Some("cloudflare.com".to_owned()),
+            source: Some("static".to_owned()),
+            revision_date: None,
+            passkey_credential_ids: Vec::new(),
+            vault_id: None,
+            passkeys: Vec::new(),
+        };
+        assert_eq!(
+            format_origin_login(&item),
+            "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01\tCloudflare ops\tfields=username,totp,passkey\tmatch=parent\tsaved_host=cloudflare.com\tsource=static\tapproval=auto"
+        );
+
+        item.fields.clear();
+        item.has_passkey = false;
+        item.requires_approval = true;
+        item.match_kind = None;
+        item.saved_host = None;
+        item.source = None;
+        item.revision_date = Some("2026-12-12T08:00:00Z".to_owned());
+        assert_eq!(
+            format_origin_login(&item),
+            "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01\tCloudflare ops\tfields=-\tmatch=-\tsaved_host=-\tsource=-\tapproval=signed_approval\trevision_date=2026-12-12T08:00:00Z"
+        );
+
+        item.vault_id = Some(DEFAULT_VAULT_ID.to_owned());
+        assert!(!format_origin_login(&item).contains("vault="));
+        item.vault_id = Some("work\n".to_owned());
+        assert_eq!(
+            format_origin_login(&item),
+            "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01\tCloudflare ops\tfields=-\tmatch=-\tsaved_host=-\tsource=-\tapproval=signed_approval\trevision_date=2026-12-12T08:00:00Z\tvault=work "
+        );
+    }
+
+    #[test]
+    fn action_refusal_surfaces_sanitized_daemon_guidance() {
+        let resp = AgentResponse {
+            v: 1,
+            id: "req-1".to_owned(),
+            code: DecisionCode::NeedsApproval,
+            request_id: Some("appr-1".to_owned()),
+            message: Some("FIDO2 token requires PIN\nrun `latch approve appr-1`".to_owned()),
+            payload: None,
+        };
+        let rendered = format_action_refusal_error(&resp, "appr-1", "rerun `latch run`");
+        assert!(rendered.contains("latch: needs_approval"), "{rendered}");
+        assert!(rendered.contains("FIDO2 token requires PIN"), "{rendered}");
+        assert!(rendered.contains("latch approve appr-1"), "{rendered}");
+        assert!(!rendered.contains('\n'), "{rendered}");
+        assert!(rendered.contains("latch wait appr-1"), "{rendered}");
+    }
+
+    #[test]
+    fn run_item_vault_rides_run_open() -> TestResult {
+        let args = run_args(parse_run(&[
+            "--vault", "work", "--item", "id-1", "--env", "TOKEN",
+        ])?)?;
+        let (request, _, _) = run_open_request(&args)?;
+        let AgentRequest::RunOpen {
+            item_id,
+            vault_id,
+            env_var,
+            command,
+            ..
+        } = request
+        else {
+            return Err("expected a `run_open` request".into());
+        };
+        assert_eq!(item_id.as_deref(), Some("id-1"));
+        assert_eq!(vault_id.as_deref(), Some("work"));
+        assert_eq!(env_var.as_deref(), Some("TOKEN"));
+        assert_eq!(command, ["tool", "--flag"]);
+
+        let args = run_args(parse_run(&["--item", "id-1", "--stdin"])?)?;
+        let (request, _, _) = run_open_request(&args)?;
+        let AgentRequest::RunOpen { vault_id, .. } = request else {
+            return Err("expected a `run_open` request".into());
+        };
+        assert!(vault_id.is_none());
+
+        // `--vault` only qualifies `--item`.
+        use clap::error::ErrorKind;
+        let err = parse_run(&["demo.exec", "--vault", "work"])
+            .err()
+            .ok_or("--vault without --item must fail")?;
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_fill_vault_rides_browser_fill() -> TestResult {
+        let base = [
+            "latch",
+            "browser",
+            "fill",
+            "--origin",
+            "https://example.com",
+            "--purpose",
+            "sign in",
+        ];
+        let parse_fill = |extra: &[&str]| -> Result<AgentRequest, Box<dyn std::error::Error>> {
+            let Commands::Browser { action } =
+                Cli::try_parse_from([&base[..], extra].concat())?.command
+            else {
+                return Err("expected `browser` subcommand".into());
+            };
+            Ok(browser_fill_request(action))
+        };
+        assert_eq!(
+            parse_fill(&["--vault", "work", "--item", "id-1", "--wait=900"])?,
+            AgentRequest::BrowserFill {
+                origin: "https://example.com".to_owned(),
+                item: Some("id-1".to_owned()),
+                match_query: None,
+                purpose: "sign in".to_owned(),
+                wait_timeout_secs: Some(MAX_WAIT_SECS),
+                vault_id: Some("work".to_owned()),
+            }
+        );
+        let AgentRequest::BrowserFill { vault_id, .. } = parse_fill(&["--item", "id-1"])? else {
+            return Err("expected a `browser_fill` request".into());
+        };
+        assert!(vault_id.is_none());
+        assert!(parse_fill(&["--vault", "work"]).is_err());
+        Ok(())
+    }
+
+    fn parse_generate(args: &[&str]) -> Result<generate::GenerateCommand, clap::Error> {
+        let argv = [&["latch", "generate"][..], args].concat();
+        let Commands::Generate { command } = Cli::try_parse_from(argv)?.command else {
+            return Err(Cli::command().error(
+                clap::error::ErrorKind::InvalidSubcommand,
+                "expected `generate`",
+            ));
+        };
+        Ok(command)
+    }
+
+    fn generate_request(args: &[&str]) -> Result<AgentRequest, Box<dyn std::error::Error>> {
+        Ok(match parse_generate(args)? {
+            generate::GenerateCommand::Login(a) => a.request(),
+            generate::GenerateCommand::Secret(a) => a.request(),
+            generate::GenerateCommand::Alias(a) => a.request(),
+            generate::GenerateCommand::Providers => AgentRequest::ListGenerateProviders,
+            generate::GenerateCommand::OnboardDdg { .. } => {
+                return Err("expected agent request".into());
+            }
+        })
+    }
+
+    #[test]
+    fn cli_parses_without_clap_debug_asserts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn onboard_ddg_accepts_only_stdin_for_otp() -> TestResult {
+        let base = ["onboard-ddg", "--user", "test_user@duck.com"];
+        assert!(matches!(
+            parse_generate(&base)?,
+            generate::GenerateCommand::OnboardDdg {
+                otp_stdin: false,
+                name: None,
+                field: None,
+                ..
+            }
+        ));
+        let command = parse_generate(
+            &[
+                &base[..],
+                &["--otp-stdin", "--name", "DDG", "--field", "api_key"],
+            ]
+            .concat(),
+        )?;
+        assert!(matches!(command, generate::GenerateCommand::OnboardDdg {
+            user, otp_stdin: true, name: Some(name), field: Some(field)
+        } if user == "test_user@duck.com" && name == "DDG" && field == "api_key"));
+        assert!(parse_generate(&["onboard-ddg"]).is_err());
+        assert!(parse_generate(&[&base[..], &["--otp", "synthetic"]].concat()).is_err());
+        assert!(parse_generate(&[&base[..], &["--otp=synthetic"]].concat()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generate_login_wait_never_swallows_origin() -> TestResult {
+        for (argv, wait) in [
+            (
+                &["login", "--wait", "https://new.example", "--name", "N"][..],
+                Some(300),
+            ),
+            (
+                &["login", "--wait=12", "https://new.example", "--name", "N"][..],
+                Some(12),
+            ),
+            (
+                &["login", "--wait=9999", "https://new.example", "--name", "N"][..],
+                Some(300),
+            ),
+            (
+                &["login", "https://new.example", "--name", "N", "--wait"][..],
+                Some(300),
+            ),
+            (&["login", "https://new.example", "--name", "N"][..], None),
+        ] {
+            let AgentRequest::GenerateLogin {
+                origin,
+                wait_timeout_secs,
+                lease_token,
+                ..
+            } = generate_request(argv)?
+            else {
+                return Err("expected generate_login".into());
+            };
+            assert_eq!(origin, "https://new.example", "{argv:?}");
+            assert_eq!(wait_timeout_secs, wait, "{argv:?}");
+            assert_eq!(lease_token, None);
+        }
+        // `--wait SECS` (no `=`) leaves SECS as a stray positional instead of a timeout.
+        assert!(
+            parse_generate(&[
+                "login",
+                "--wait",
+                "30",
+                "https://new.example",
+                "--name",
+                "N"
+            ])
+            .is_err()
+        );
+        let AgentRequest::GenerateAlias {
+            wait_timeout_secs,
+            lease_token,
+            ..
+        } = generate_request(&["alias", "--wait", "--lease", "tok"])?
+        else {
+            return Err("expected generate_alias".into());
+        };
+        assert_eq!(
+            (wait_timeout_secs, lease_token.as_deref()),
+            (Some(300), Some("tok"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generate_login_maps_identity_and_password_flags() -> TestResult {
+        let req = generate_request(&[
+            "login",
+            "https://new.example",
+            "--name",
+            "NewSite",
+            "--username-words",
+            "--username-words-count",
+            "3",
+            "--username-digits",
+            "2",
+            "--username-separator",
+            "_",
+            "--username-max-len",
+            "24",
+            "--email-provider",
+            "local-catchall",
+            "--login-with",
+            "email",
+            "--passphrase",
+            "--words",
+            "9",
+            "--separator",
+            ".",
+            "--capitalize",
+            "random",
+            "--include-number",
+            "--capture",
+            "--resume",
+            "gen_1",
+            "--lease",
+            "tok",
+        ])?;
+        assert_eq!(
+            req,
+            AgentRequest::GenerateLogin {
+                origin: "https://new.example".to_owned(),
+                name: "NewSite".to_owned(),
+                username: Some(latch_protocol::UsernameSpec::Words {
+                    words: Some(3),
+                    digits: Some(2),
+                    separator: Some("_".to_owned()),
+                    max_len: Some(24),
+                }),
+                email: Some(latch_protocol::EmailSpec::Provider {
+                    provider: Some("local-catchall".to_owned()),
+                }),
+                login_with: latch_protocol::LoginIdentifierSlot::Email,
+                password: Some(latch_protocol::PasswordSpec::Passphrase(
+                    latch_protocol::PassphraseSpec {
+                        words: Some(9),
+                        separator: Some(".".to_owned()),
+                        capitalize: Some(latch_protocol::PassphraseCapitalize::Random),
+                        include_number: Some(true),
+                    }
+                )),
+                capture: true,
+                resume: Some("gen_1".to_owned()),
+                wait_timeout_secs: None,
+                lease_token: Some("tok".to_owned()),
+            }
+        );
+        let AgentRequest::GenerateLogin {
+            username,
+            email,
+            login_with,
+            password,
+            capture,
+            ..
+        } = generate_request(&["login", "https://a.example", "--name", "A"])?
+        else {
+            return Err("expected generate_login".into());
+        };
+        assert_eq!(
+            (username, email, password, capture),
+            (None, None, None, false)
+        );
+        assert_eq!(login_with, latch_protocol::LoginIdentifierSlot::Username);
+        let AgentRequest::GenerateLogin {
+            username,
+            email,
+            password,
+            ..
+        } = generate_request(&[
+            "login",
+            "https://a.example",
+            "--name",
+            "A",
+            "--username-handle",
+            "--handle-length",
+            "10",
+            "--email-alias",
+            "--length",
+            "32",
+            "--no-symbols",
+            "--avoid-ambiguous",
+            "--exclude",
+            "xyz",
+            "--min-digits",
+            "3",
+        ])?
+        else {
+            return Err("expected generate_login".into());
+        };
+        assert_eq!(
+            username,
+            Some(latch_protocol::UsernameSpec::Handle { length: Some(10) })
+        );
+        assert_eq!(
+            email,
+            Some(latch_protocol::EmailSpec::Provider { provider: None })
+        );
+        assert_eq!(
+            password,
+            Some(latch_protocol::PasswordSpec::Random(
+                latch_protocol::RandomPasswordSpec {
+                    length: Some(32),
+                    symbols: Some(false),
+                    avoid_ambiguous: Some(true),
+                    exclude: Some("xyz".to_owned()),
+                    min_digits: Some(3),
+                    ..Default::default()
+                }
+            ))
+        );
+        let AgentRequest::GenerateLogin {
+            username, password, ..
+        } = generate_request(&[
+            "login",
+            "https://a.example",
+            "--name",
+            "A",
+            "--username",
+            "me",
+            "--preset",
+            "legacy16",
+        ])?
+        else {
+            return Err("expected generate_login".into());
+        };
+        assert_eq!(
+            username,
+            Some(latch_protocol::UsernameSpec::Literal {
+                value: "me".to_owned()
+            })
+        );
+        assert_eq!(
+            password,
+            Some(latch_protocol::PasswordSpec::Preset {
+                preset: latch_protocol::PasswordPreset::Legacy16
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generate_secret_maps_modes_and_defaults() -> TestResult {
+        let spec = |args: &[&str]| -> Result<Option<latch_protocol::SecretSpec>, Box<dyn std::error::Error>> {
+            let AgentRequest::GenerateSecret {
+                spec,
+                wait_timeout_secs: None,
+                lease_token: None,
+                ..
+            } = generate_request(&[&["secret"][..], args].concat())?
+            else {
+                return Err("expected generate_secret without wait or lease".into());
+            };
+            Ok(spec)
+        };
+        assert_eq!(spec(&[])?, None);
+        assert_eq!(
+            spec(&["--bytes", "32"])?,
+            Some(latch_protocol::SecretSpec::Bytes {
+                bytes: Some(32),
+                encoding: latch_protocol::ByteEncoding::Base64url
+            })
+        );
+        assert_eq!(
+            spec(&["--encoding", "hex"])?,
+            Some(latch_protocol::SecretSpec::Bytes {
+                bytes: None,
+                encoding: latch_protocol::ByteEncoding::Hex
+            })
+        );
+        assert_eq!(
+            spec(&["--preset", "token"])?,
+            Some(latch_protocol::SecretSpec::Preset {
+                preset: latch_protocol::SecretPreset::Token
+            })
+        );
+        assert_eq!(
+            spec(&["--length", "40", "--symbols", "!-"])?,
+            Some(latch_protocol::SecretSpec::Random(
+                latch_protocol::RandomPasswordSpec {
+                    length: Some(40),
+                    symbols: Some(true),
+                    symbol_set: Some("!-".to_owned()),
+                    ..Default::default()
+                }
+            ))
+        );
+        assert_eq!(
+            spec(&["--passphrase"])?,
+            Some(latch_protocol::SecretSpec::Passphrase(Default::default()))
+        );
+        let AgentRequest::GenerateSecret { label, origin, .. } =
+            generate_request(&["secret", "--label", "api", "--origin", "https://a.example"])?
+        else {
+            return Err("expected generate_secret".into());
+        };
+        assert_eq!(label.as_deref(), Some("api"));
+        assert_eq!(origin.as_deref(), Some("https://a.example"));
+        Ok(())
+    }
+
+    #[test]
+    fn generate_rejects_conflicting_or_orphaned_flags() {
+        let login = |extra: &[&str]| {
+            parse_generate(&[&["login", "https://a.example", "--name", "A"][..], extra].concat())
+        };
+        for extra in [
+            &["--passphrase", "--length", "20"][..],
+            &["--preset", "strong", "--length", "20"],
+            &["--preset", "strong", "--passphrase"],
+            &["--preset", "token"],
+            &["--words", "8"],
+            &["--include-number"],
+            &["--no-symbols", "--symbols", "!"],
+            &["--username", "me", "--username-words"],
+            &["--username-handle", "--username-words"],
+            &["--username-digits", "3"],
+            &["--handle-length", "8"],
+            &["--email", "a@b.example", "--email-alias"],
+            &["--email-provider", "duck", "--email-alias"],
+            &["--login-with", "phone"],
+            &["--bytes", "32"],
+        ] {
+            assert!(login(extra).is_err(), "login accepted {extra:?}");
+        }
+        let err = login(&["--passphrase", "--length", "20"]).err();
+        assert_eq!(
+            err.map(|e| e.kind()),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
+        for argv in [
+            &["secret", "--bytes", "32", "--length", "20"][..],
+            &["secret", "--encoding", "hex", "--passphrase"],
+            &["secret", "--preset", "token", "--bytes", "32"],
+            &["secret", "--preset", "alnum", "--no-digits"],
+            &["secret", "--passphrase", "--min-digits", "2"],
+            &["secret", "--wait"],
+            &["secret", "--lease", "tok"],
+            &["secret", "--encoding", "base32"],
+            &["login", "--name", "A"],
+            &["login", "https://a.example"],
+            &["providers", "--wait"],
+        ] {
+            assert!(parse_generate(argv).is_err(), "accepted {argv:?}");
+        }
+    }
+}

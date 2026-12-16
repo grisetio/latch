@@ -1,0 +1,3178 @@
+{
+  "$defs": {
+    "AdhocRouteSpec": {
+      "properties": {
+        "alias": {
+          "type": "string"
+        },
+        "auth_scheme": {
+          "$ref": "#/$defs/AuthScheme"
+        },
+        "aws_region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "aws_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "base_url_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env_var": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "header_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max_body_bytes": {
+          "anyOf": [
+            {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "methods": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path_globs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path_prefixes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secondary_secret_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "secret_ref": {
+          "type": "string"
+        },
+        "session_token_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "upstream_url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "alias",
+        "upstream_url",
+        "auth_scheme",
+        "secret_ref"
+      ],
+      "type": "object"
+    },
+    "AgentEnvelope": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/AgentRequest"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "session_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentRequest": {
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "catalog"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "status"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cap_id": {
+              "$ref": "#/$defs/CapId"
+            },
+            "host": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_uses": {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "methods": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "request_approval"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "ttl_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "verb": {
+              "$ref": "#/$defs/CapVerb"
+            }
+          },
+          "required": [
+            "cap_id",
+            "verb",
+            "purpose",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "wait_approval"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "timeout_secs": {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "request_id",
+            "timeout_secs",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "lease_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "lease_status"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cap_id": {
+              "$ref": "#/$defs/CapId"
+            },
+            "op": {
+              "const": "reauth"
+            }
+          },
+          "required": [
+            "cap_id",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fields": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "op": {
+              "const": "list_origin_logins"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "refresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "origin",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "capture_list"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capture_id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "capture_drop"
+            }
+          },
+          "required": [
+            "capture_id",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capture_id": {
+              "type": "string"
+            },
+            "drop_after": {
+              "type": "boolean"
+            },
+            "field_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "const": "capture_save"
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "capture_id",
+            "name",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capture": {
+              "type": "boolean"
+            },
+            "email": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EmailSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "login_with": {
+              "$ref": "#/$defs/LoginIdentifierSlot"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "const": "generate_login"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "password": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PasswordSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "resume": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "username": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/UsernameSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "origin",
+            "name",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "label": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "generate_secret"
+            },
+            "origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "spec": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "generate_alias"
+            },
+            "origin": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "list_generate_providers"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "list_vault_items"
+            },
+            "query": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "refresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "session_revoke"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "adhoc_routes": {
+              "items": {
+                "$ref": "#/$defs/AdhocRouteSpec"
+              },
+              "type": "array"
+            },
+            "cap_ids": {
+              "items": {
+                "$ref": "#/$defs/CapId"
+              },
+              "type": "array"
+            },
+            "capture_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "command": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "env_refs": {
+              "items": {
+                "$ref": "#/$defs/EnvRefSpec"
+              },
+              "type": "array"
+            },
+            "env_var": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "field": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "item_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "$ref": "#/$defs/HttpRunMode"
+            },
+            "op": {
+              "const": "run_open"
+            },
+            "stdin": {
+              "type": "boolean"
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "cap_ids",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "run_begin"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "op": {
+              "const": "run_close"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "match_query": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "browser_fill"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "origin",
+            "purpose",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "inject_prepare"
+            },
+            "output_path": {
+              "$ref": "#/$defs/InjectTarget"
+            },
+            "refs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "refs",
+            "output_path",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "credential_helper"
+            },
+            "path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "protocol": {
+              "type": "string"
+            },
+            "username": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "protocol",
+            "host",
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentResponse": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/DecisionCodeWire"
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentResponsePayload"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "code"
+      ],
+      "type": "object"
+    },
+    "AgentResponsePayload": {
+      "oneOf": [
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/CatalogEntry"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "catalog"
+            }
+          },
+          "required": [
+            "entries",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "active_leases": {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ca_cert_pem": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "forward_proxy_addr": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "status"
+            },
+            "last_sync_unix": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "locked": {
+              "type": "boolean"
+            },
+            "reverse_proxy_addr": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ssh_agent_socket": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "locked",
+            "active_leases",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "expires_at": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "approval_pending"
+            },
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "expires_at",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "lease_granted"
+            },
+            "lease": {
+              "$ref": "#/$defs/LeaseSummary"
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "lease",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "leases"
+            },
+            "leases": {
+              "items": {
+                "$ref": "#/$defs/LeaseSummary"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "leases",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cap_id": {
+              "$ref": "#/$defs/CapId"
+            },
+            "expires_at": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "reauth_started"
+            }
+          },
+          "required": [
+            "cap_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/OriginItemSummary"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "origin_logins"
+            },
+            "origin": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "origin",
+            "items",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "captures": {
+              "items": {
+                "$ref": "#/$defs/CaptureSummary"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "captures"
+            }
+          },
+          "required": [
+            "captures",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capture_id": {
+              "type": "string"
+            },
+            "dropped": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "capture_dropped"
+            }
+          },
+          "required": [
+            "capture_id",
+            "dropped",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "backend": {
+              "type": "string"
+            },
+            "dropped": {
+              "type": "boolean"
+            },
+            "field_name": {
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/VaultItemSummary"
+            },
+            "kind": {
+              "const": "capture_saved"
+            }
+          },
+          "required": [
+            "item",
+            "field_name",
+            "backend",
+            "dropped",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "backend": {
+              "type": "string"
+            },
+            "browser_fill_enabled": {
+              "type": "boolean"
+            },
+            "capture": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CaptureSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "email": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "fill_fields": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "generation_id": {
+              "type": "string"
+            },
+            "item": {
+              "$ref": "#/$defs/VaultItemSummary"
+            },
+            "kind": {
+              "const": "login_generated"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "password_bits": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "password_mode": {
+              "type": "string"
+            },
+            "resumed": {
+              "type": "boolean"
+            },
+            "username": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "item",
+            "origin",
+            "username",
+            "fill_fields",
+            "backend",
+            "browser_fill_enabled",
+            "password_mode",
+            "password_bits",
+            "generation_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capture": {
+              "$ref": "#/$defs/CaptureSummary"
+            },
+            "entropy_bits": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "secret_generated"
+            },
+            "mode": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "capture",
+            "mode",
+            "entropy_bits",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "address": {
+              "type": "string"
+            },
+            "external": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "alias_generated"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "address",
+            "provider",
+            "external",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "generate_providers"
+            },
+            "min_passphrase_words": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_password_bits": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_password_length": {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_secret_bytes": {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "presets": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "providers": {
+              "items": {
+                "$ref": "#/$defs/AliasProviderSummary"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "providers",
+            "min_password_bits",
+            "min_password_length",
+            "min_passphrase_words",
+            "min_secret_bytes",
+            "presets",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/VaultItemListEntry"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "vault_items"
+            }
+          },
+          "required": [
+            "items",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "session_revoked"
+            },
+            "revoked": {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "revoked",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "run_active"
+            },
+            "run_id": {
+              "type": "string"
+            },
+            "tainted_pid": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "run_id",
+            "tainted_pid",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "run_closed"
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "browser_fill_status"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/BrowserFillState"
+            }
+          },
+          "required": [
+            "request_id",
+            "state",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ca_cert_pem": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "exec_env": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RedactedExecEnv"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "run_opened"
+            },
+            "lease_ids": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "mode": {
+              "$ref": "#/$defs/HttpRunMode"
+            },
+            "proxy_url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "run_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run_id",
+            "mode",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "inject_resolved"
+            },
+            "scrub_values": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "values": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "values",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "credential_resolved"
+            },
+            "secret": {
+              "type": "string"
+            },
+            "username": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "secret",
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AliasProviderSummary": {
+      "properties": {
+        "allowed_domains": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "approval_tier": {
+          "$ref": "#/$defs/ApprovalTier"
+        },
+        "default": {
+          "type": "boolean"
+        },
+        "external": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "status_detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "external",
+        "default",
+        "approval_tier",
+        "ready"
+      ],
+      "type": "object"
+    },
+    "ApprovalTier": {
+      "enum": [
+        "auto",
+        "signed_approval",
+        "deny"
+      ]
+    },
+    "AuthScheme": {
+      "maxLength": 64,
+      "pattern": "^[a-z0-9_-]+(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "BrowserFillState": {
+      "enum": [
+        "pending",
+        "filled",
+        "submitted",
+        "signed_in",
+        "needs_2fa",
+        "captcha",
+        "refused"
+      ]
+    },
+    "ByteEncoding": {
+      "enum": [
+        "hex",
+        "base64url"
+      ]
+    },
+    "CapId": {
+      "maxLength": 128,
+      "pattern": "^[a-z0-9_-]+(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "CapVerb": {
+      "enum": [
+        "discover",
+        "http",
+        "exec",
+        "ssh",
+        "browser_fill",
+        "browser_passkey",
+        "browser_capture",
+        "browser_session",
+        "generate",
+        "reveal"
+      ]
+    },
+    "CaptureSummary": {
+      "properties": {
+        "byte_len": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capture_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "type": "string"
+        },
+        "remaining_ttl_secs": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining_uses": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "capture_id",
+        "origin",
+        "byte_len",
+        "expires_at",
+        "remaining_ttl_secs",
+        "remaining_uses"
+      ],
+      "type": "object"
+    },
+    "CatalogEntry": {
+      "properties": {
+        "approval_tier": {
+          "$ref": "#/$defs/ApprovalTier"
+        },
+        "auth_scheme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_max_uses": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_ttl_secs": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/CapId"
+        },
+        "methods": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/PendingState"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verb": {
+          "$ref": "#/$defs/CapVerb"
+        }
+      },
+      "required": [
+        "id",
+        "verb",
+        "description",
+        "methods",
+        "approval_tier",
+        "state",
+        "default_ttl_secs"
+      ],
+      "type": "object"
+    },
+    "DecisionCode": {
+      "$ref": "#/$defs/DecisionCodeWire"
+    },
+    "DecisionCodeEmitted": {
+      "enum": [
+        "ok",
+        "no_capability",
+        "needs_approval",
+        "denied",
+        "path_denied",
+        "origin_mismatch",
+        "expired",
+        "reauth_required",
+        "lease_revoked",
+        "broker_down",
+        "forbidden"
+      ]
+    },
+    "DecisionCodeWire": {
+      "type": "string"
+    },
+    "EmailSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "value",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "provider"
+            },
+            "provider": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EnvRefSpec": {
+      "properties": {
+        "env_var": {
+          "type": "string"
+        },
+        "secret_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "env_var",
+        "secret_ref"
+      ],
+      "type": "object"
+    },
+    "HttpRunMode": {
+      "enum": [
+        "auto",
+        "base_url",
+        "forward_proxy"
+      ]
+    },
+    "InjectTarget": {
+      "oneOf": [
+        {
+          "const": "-"
+        },
+        {
+          "pattern": "^/[^\\x00-\\x1f\\x7f-\\x9f]*$",
+          "type": "string"
+        }
+      ]
+    },
+    "LeaseSummary": {
+      "properties": {
+        "approved_by_key_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cap_id": {
+          "$ref": "#/$defs/CapId"
+        },
+        "lease_id": {
+          "type": "string"
+        },
+        "remaining_ttl_secs": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remaining_uses": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "verb": {
+          "$ref": "#/$defs/CapVerb"
+        }
+      },
+      "required": [
+        "lease_id",
+        "cap_id",
+        "verb",
+        "thread_id",
+        "remaining_ttl_secs"
+      ],
+      "type": "object"
+    },
+    "LoginIdentifierSlot": {
+      "enum": [
+        "username",
+        "email"
+      ]
+    },
+    "OriginItemSummary": {
+      "properties": {
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "has_passkey": {
+          "type": "boolean"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "match_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "passkey_credential_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "passkeys": {
+          "items": {
+            "$ref": "#/$defs/OriginPasskeySummary"
+          },
+          "type": "array"
+        },
+        "requires_approval": {
+          "type": "boolean"
+        },
+        "revision_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "saved_host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "item_id",
+        "name",
+        "origin",
+        "fields",
+        "has_passkey",
+        "requires_approval"
+      ],
+      "type": "object"
+    },
+    "OriginPasskeySummary": {
+      "properties": {
+        "credential_id": {
+          "type": "string"
+        },
+        "rp_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "credential_id",
+        "rp_id"
+      ],
+      "type": "object"
+    },
+    "PassphraseCapitalize": {
+      "enum": [
+        "none",
+        "title",
+        "random"
+      ]
+    },
+    "PassphraseSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "capitalize": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PassphraseCapitalize"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "include_number": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "separator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "words": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "PasswordPreset": {
+      "enum": [
+        "default",
+        "strong",
+        "alnum",
+        "legacy16",
+        "passphrase"
+      ]
+    },
+    "PasswordSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "preset"
+            },
+            "preset": {
+              "$ref": "#/$defs/PasswordPreset"
+            }
+          },
+          "required": [
+            "preset",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "avoid_ambiguous": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "digits": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exclude": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "length": {
+              "anyOf": [
+                {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lowercase": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_digits": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_lowercase": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_symbols": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_uppercase": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "const": "random"
+            },
+            "symbol_set": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "symbols": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "uppercase": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capitalize": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PassphraseCapitalize"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "include_number": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "const": "passphrase"
+            },
+            "separator": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "words": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PendingState": {
+      "enum": [
+        "active",
+        "pending_onboarding"
+      ]
+    },
+    "RandomPasswordSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "avoid_ambiguous": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "digits": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exclude": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "length": {
+          "anyOf": [
+            {
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lowercase": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_digits": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_lowercase": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_symbols": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "min_uppercase": {
+          "anyOf": [
+            {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "symbol_set": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "symbols": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uppercase": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "RedactedCredential": {
+      "properties": {
+        "secret": {
+          "type": "string"
+        },
+        "username": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "secret"
+      ],
+      "type": "object"
+    },
+    "RedactedExecEnv": {
+      "properties": {
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "scrub_values": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stdin_secret": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "env",
+        "scrub_values"
+      ],
+      "type": "object"
+    },
+    "RedactedInjectValues": {
+      "properties": {
+        "scrub_values": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "values": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "values"
+      ],
+      "type": "object"
+    },
+    "RunOpenedPayload": {
+      "properties": {
+        "ca_cert_pem": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "exec_env": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RedactedExecEnv"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lease_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/HttpRunMode"
+        },
+        "proxy_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "run_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "SecretPreset": {
+      "enum": [
+        "default",
+        "strong",
+        "alnum",
+        "legacy16",
+        "passphrase",
+        "token"
+      ]
+    },
+    "SecretSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bytes": {
+              "anyOf": [
+                {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "encoding": {
+              "$ref": "#/$defs/ByteEncoding"
+            },
+            "mode": {
+              "const": "bytes"
+            }
+          },
+          "required": [
+            "encoding",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "preset"
+            },
+            "preset": {
+              "$ref": "#/$defs/SecretPreset"
+            }
+          },
+          "required": [
+            "preset",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "avoid_ambiguous": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "digits": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "exclude": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "length": {
+              "anyOf": [
+                {
+                  "maximum": 65535,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lowercase": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_digits": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_lowercase": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_symbols": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "min_uppercase": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "const": "random"
+            },
+            "symbol_set": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "symbols": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "uppercase": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capitalize": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PassphraseCapitalize"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "include_number": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "const": "passphrase"
+            },
+            "separator": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "words": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UsernameSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "value",
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "digits": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_len": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "const": "words"
+            },
+            "separator": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "words": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "length": {
+              "anyOf": [
+                {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mode": {
+              "const": "handle"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "VaultItemKind": {
+      "enum": [
+        "login",
+        "secure_note",
+        "secret"
+      ]
+    },
+    "VaultItemListEntry": {
+      "properties": {
+        "approval_tier": {
+          "$ref": "#/$defs/ApprovalTier"
+        },
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hosts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/VaultItemKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "revision_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "item_id",
+        "name",
+        "kind",
+        "approval_tier"
+      ],
+      "type": "object"
+    },
+    "VaultItemSummary": {
+      "properties": {
+        "browser_fillable": {
+          "type": "boolean"
+        },
+        "field_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/VaultItemKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "uris": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "browser_fillable"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://latch.dev/schemas/v1/agent-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/AgentEnvelope"
+    },
+    {
+      "$ref": "#/$defs/AgentResponse"
+    }
+  ]
+}

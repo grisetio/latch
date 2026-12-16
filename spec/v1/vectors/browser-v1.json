@@ -1,0 +1,596 @@
+{
+  "frames": {
+    "valid": [
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "origin.list",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "fill.resolve",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo",
+          "form_action_origin": "https://workstation.example",
+          "item_id": "demo",
+          "fields": [
+            "username"
+          ],
+          "purpose": "sign in",
+          "tab_id": "t",
+          "nonce": "n"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "passkey.sign",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo",
+          "rp_id": "workstation.example",
+          "item_id": "demo",
+          "challenge_b64url": "AQID",
+          "user_verification": "preferred",
+          "purpose": "sign in",
+          "nonce": "n"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "session.read_cookies",
+          "domain": "workstation.example",
+          "allowed_cookie_names": [
+            "demo"
+          ]
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "capture.check",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "capture.submit",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo",
+          "tab_id": "t",
+          "value": "TEST_ONLY"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "host.hello",
+          "host_name": "workstation.example",
+          "capabilities": [
+            "browser_fill"
+          ]
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "login.report",
+          "request_id": "req-1",
+          "state": "needs_2fa"
+        }
+      },
+      {
+        "definition": "BrowserServerMessage",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "browser.preflight",
+          "request_id": "req-1",
+          "origin": "https://workstation.example"
+        }
+      },
+      {
+        "definition": "BrowserServerMessage",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "browser.go",
+          "request_id": "req-1",
+          "origin": "https://workstation.example",
+          "tab_id": "t",
+          "item_id": "demo",
+          "values": {
+            "username": "alice"
+          },
+          "scrub_values": [
+            "alice"
+          ]
+        }
+      },
+      {
+        "definition": "BrowserServerMessage",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "browser.cancel",
+          "request_id": "req-1",
+          "reason": "cancelled"
+        }
+      },
+      {
+        "definition": "BrowserServerMessage",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "session.read_cookies",
+          "domain": "workstation.example",
+          "allowed_cookie_names": [
+            "demo"
+          ]
+        }
+      },
+      {
+        "definition": "ListForOriginResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "items": []
+        }
+      },
+      {
+        "definition": "FillFailureResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "ResolveFillResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "item_id": "demo",
+          "origin": "https://workstation.example",
+          "values": {
+            "username": "alice"
+          },
+          "scrub_values": [
+            "alice"
+          ]
+        }
+      },
+      {
+        "definition": "ResolveFillResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "SignPasskeyResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "credential_id_b64url": "AQ",
+          "rp_id": "workstation.example",
+          "client_data_json_b64url": "e30",
+          "authenticator_data_b64url": "AQ",
+          "signature_der_b64url": "AQ",
+          "user_handle_b64url": "AQ",
+          "sign_count": 0
+        }
+      },
+      {
+        "definition": "SignPasskeyResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "CookieReadResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "domain": "workstation.example",
+          "cookies": []
+        }
+      },
+      {
+        "definition": "CookieReadResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "CaptureCheckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "max_bytes": 4096,
+          "min_bytes": 1,
+          "ttl_secs": 60,
+          "available_slots": 2
+        }
+      },
+      {
+        "definition": "CaptureCheckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "CaptureSecretResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "capture_id": "cap-1",
+          "origin": "https://workstation.example",
+          "byte_len": 9,
+          "expires_at": 1793318500
+        }
+      },
+      {
+        "definition": "CaptureSecretResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "BrowserHostHelloResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "host_id": "host-1"
+        }
+      },
+      {
+        "definition": "BrowserHostHelloResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      },
+      {
+        "definition": "BrowserAckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true
+        }
+      },
+      {
+        "definition": "BrowserAckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "code": "origin_mismatch",
+          "message": "origin mismatch"
+        }
+      }
+    ],
+    "invalid": [
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "list_for_origin",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "resolve_fill",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo",
+          "form_action_origin": "https://workstation.example",
+          "item_id": "demo",
+          "fields": [
+            "username"
+          ],
+          "purpose": "sign in",
+          "tab_id": "t",
+          "nonce": "n"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "resolve_passkey",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo",
+          "rp_id": "workstation.example",
+          "item_id": "demo",
+          "challenge_b64url": "AQID",
+          "user_verification": "preferred",
+          "purpose": "sign in",
+          "nonce": "n"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "read_domain_cookies",
+          "domain": "workstation.example",
+          "allowed_cookie_names": [
+            "demo"
+          ]
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "capture_check",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "capture_secret",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo",
+          "tab_id": "t",
+          "value": "TEST_ONLY"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "host_hello",
+          "host_name": "workstation.example",
+          "capabilities": [
+            "browser_fill"
+          ]
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "login_report",
+          "request_id": "req-1",
+          "state": "needs_2fa"
+        }
+      },
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "browser.preflight",
+          "request_id": "req-1",
+          "origin": "https://workstation.example"
+        }
+      },
+      {
+        "definition": "BrowserServerMessage",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "origin.list",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo"
+        }
+      },
+      {
+        "definition": "BrowserServerMessage",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "op": "browser.go",
+          "request_id": "req-1",
+          "origin": "https://workstation.example",
+          "tab_id": "t",
+          "item_id": "demo",
+          "values": null,
+          "scrub_values": [
+            "alice"
+          ]
+        }
+      },
+      {
+        "definition": "ResolveFillResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "item_id": "demo",
+          "origin": "https://workstation.example",
+          "values": {
+            "username": "alice"
+          },
+          "scrub_values": [
+            "alice"
+          ]
+        }
+      },
+      {
+        "definition": "SignPasskeyResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "credential_id_b64url": "AQ",
+          "rp_id": "workstation.example",
+          "client_data_json_b64url": "e30",
+          "authenticator_data_b64url": "AQ",
+          "signature_der_b64url": "AQ",
+          "user_handle_b64url": "AQ",
+          "sign_count": 0
+        }
+      },
+      {
+        "definition": "CookieReadResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "domain": "workstation.example",
+          "cookies": []
+        }
+      },
+      {
+        "definition": "CaptureCheckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "max_bytes": 4096,
+          "min_bytes": 1,
+          "ttl_secs": 60,
+          "available_slots": 2
+        }
+      },
+      {
+        "definition": "CaptureSecretResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "capture_id": "cap-1",
+          "origin": "https://workstation.example",
+          "byte_len": 9,
+          "expires_at": 1793318500
+        }
+      },
+      {
+        "definition": "BrowserHostHelloResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false,
+          "host_id": "host-1"
+        }
+      },
+      {
+        "definition": "BrowserAckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": false
+        }
+      },
+      {
+        "definition": "ResolveFillResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": true,
+          "code": "denied",
+          "message": "denied"
+        }
+      },
+      {
+        "definition": "BrowserAckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b",
+          "ok": "true"
+        }
+      },
+      {
+        "definition": "BrowserAckResponse",
+        "frame": {
+          "v": 1,
+          "id": "b"
+        }
+      }
+    ],
+    "schema_invalid": [
+      {
+        "definition": "BrowserRequest",
+        "frame": {
+          "v": 2,
+          "id": "b",
+          "op": "origin.list",
+          "origin": "https://workstation.example",
+          "frame_origin": "https://workstation.example",
+          "session_id": "demo"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+# Minimal local-only Latch broker configuration.
+# Uses an encrypted local SQLite vault and binds only agent.sock and admin.sock.
+
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "/run/user/1000/latch/agent.sock"
+admin_socket = "/run/user/1000/latch/admin.sock"
+vault_db_path = "/var/lib/latch/vault.db"
+audit_log_path = "/var/lib/latch/audit.jsonl"
+audit_head_path = "/var/lib/latch/audit.head"
+keys_dirs = ["/etc/latch/keys/alice"]
+user = "alice"
+hostname = "workstation"
+
+[[capabilities]]
+id = "example.cli"
+verb = "exec"
+description = "Inject example API token into one child process environment"
+approval_tier = "signed_approval"
+default_ttl_secs = 300
+default_max_uses = 5
+vault_item_id = "example-cli-token"
+env_var = "EXAMPLE_API_TOKEN"

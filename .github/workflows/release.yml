@@ -1,0 +1,169 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build Rust release binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --release --workspace --locked --target "${TARGET}" \
+            --bin latch \
+            --bin latchd \
+            --bin git-credential-latch \
+            --bin docker-credential-latch \
+            --bin latch-browser-host \
+            --bin latch-approve-fido2 \
+            --bin latch-conformance
+      - name: Build macOS Secure Enclave approver
+        if: matrix.target == 'aarch64-apple-darwin'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          swiftc -O native/latch-se-approver/main.swift -o "target/${TARGET}/release/latch-se-approver"
+      - name: Package release archive and checksum
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="latch-${TAG}-${TARGET}"
+          ARCHIVE="${STAGE}.tar.gz"
+          rm -rf "${STAGE}" dist
+          mkdir -p "${STAGE}/bin" dist
+
+          for bin in \
+            latch \
+            latchd \
+            git-credential-latch \
+            docker-credential-latch \
+            latch-browser-host \
+            latch-approve-fido2 \
+            latch-conformance; do
+            install -m 755 "target/${TARGET}/release/${bin}" "${STAGE}/bin/${bin}"
+          done
+
+          if [ "${TARGET}" = "aarch64-apple-darwin" ]; then
+            install -m 755 "target/${TARGET}/release/latch-se-approver" "${STAGE}/bin/latch-se-approver"
+          fi
+
+          install -m 644 LICENSE README.md THIRD_PARTY_NOTICES.md "${STAGE}/"
+          mkdir -p "${STAGE}/schemas/v1" "${STAGE}/spec/v1/vectors"
+          install -m 644 schemas/v1/*.schema.json "${STAGE}/schemas/v1/"
+          install -m 644 spec/v1/vectors/*.json "${STAGE}/spec/v1/vectors/"
+
+          tar -czf "dist/${ARCHIVE}" "${STAGE}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            else
+              shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            fi
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Merge and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sort -k2,2 *.tar.gz.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Render Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          SHA_DARWIN_ARM64="$(awk '{print $1}' "dist/latch-${TAG}-aarch64-apple-darwin.tar.gz.sha256")"
+          SHA_LINUX_X64="$(awk '{print $1}' "dist/latch-${TAG}-x86_64-unknown-linux-gnu.tar.gz.sha256")"
+          SHA_LINUX_ARM64="$(awk '{print $1}' "dist/latch-${TAG}-aarch64-unknown-linux-gnu.tar.gz.sha256")"
+
+          cat > dist/latch.rb <<EOF
+          class Latch < Formula
+            desc "Standalone open-source agentic secret broker"
+            homepage "https://github.com/${REPO}"
+            version "${VERSION}"
+            license "MIT"
+
+            depends_on "libfido2"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/${TAG}/latch-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_DARWIN_ARM64}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/${REPO}/releases/download/${TAG}/latch-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+
+              on_arm do
+                url "https://github.com/${REPO}/releases/download/${TAG}/latch-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_ARM64}"
+              end
+            end
+
+            def install
+              bin.install Dir["bin/*"]
+              doc.install "README.md", "THIRD_PARTY_NOTICES.md"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/latch --version")
+            end
+          end
+          EOF
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dist/*

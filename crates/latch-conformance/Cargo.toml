@@ -1,0 +1,31 @@
+[package]
+name = "latch-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+description = "Latch v1 schema generator, portable test vectors, and live protocol checks"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+hex.workspace = true
+latch-platform.workspace = true
+latch-policy.workspace = true
+latch-protocol.workspace = true
+latch-vault.workspace = true
+p256.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+latch-daemon.workspace = true
+latch-helpers = { version = "0.1.0", path = "../latch-helpers" }

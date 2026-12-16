@@ -1,0 +1,242 @@
+{
+  "$defs": {
+    "VaultExecAnswer": {
+      "$ref": "#/$defs/VaultExecResponse",
+      "oneOf": [
+        {
+          "properties": {
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "value"
+          ]
+        },
+        {
+          "properties": {
+            "items": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "items"
+          ]
+        },
+        {
+          "properties": {
+            "error": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "error"
+          ]
+        }
+      ]
+    },
+    "VaultExecError": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "VaultExecListItem": {
+      "properties": {
+        "browser_fillable": {
+          "type": "boolean"
+        },
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/VaultItemKind",
+          "default": "secret"
+        },
+        "name": {
+          "type": "string"
+        },
+        "revision_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uris": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "VaultExecOp": {
+      "oneOf": [
+        {
+          "properties": {
+            "op": {
+              "const": "list"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "item": {
+              "type": "string"
+            },
+            "op": {
+              "const": "resolve"
+            }
+          },
+          "required": [
+            "item",
+            "field",
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "VaultExecRequest": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/VaultExecOp"
+        },
+        {
+          "properties": {
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "VaultExecResponse": {
+      "properties": {
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VaultExecError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "item_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "items": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/VaultExecListItem"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VaultExecValueKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "VaultExecValueKind": {
+      "enum": [
+        "secret",
+        "totp_seed",
+        "totp_code"
+      ]
+    },
+    "VaultItemKind": {
+      "enum": [
+        "login",
+        "secure_note",
+        "secret"
+      ]
+    }
+  },
+  "$id": "https://latch.dev/schemas/v1/vault-exec-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/VaultExecRequest"
+    },
+    {
+      "$ref": "#/$defs/VaultExecAnswer"
+    }
+  ]
+}

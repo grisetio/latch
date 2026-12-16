@@ -1,0 +1,1571 @@
+{
+  "$defs": {
+    "BrowserAckResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/BrowserAckSuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "BrowserAckSuccess": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "BrowserFillState": {
+      "enum": [
+        "pending",
+        "filled",
+        "submitted",
+        "signed_in",
+        "needs_2fa",
+        "captcha",
+        "refused"
+      ]
+    },
+    "BrowserHostHelloRequest": {
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "host_name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "host_name"
+      ],
+      "type": "object"
+    },
+    "BrowserHostHelloResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/BrowserHostHelloSuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "BrowserHostHelloSuccess": {
+      "properties": {
+        "host_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "host_id"
+      ],
+      "type": "object"
+    },
+    "BrowserLoginReportRequest": {
+      "properties": {
+        "candidates": {
+          "items": {
+            "$ref": "#/$defs/BrowserTabCandidate"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/BrowserFillState"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "request_id",
+        "state"
+      ],
+      "type": "object"
+    },
+    "BrowserRequest": {
+      "oneOf": [
+        {
+          "properties": {
+            "fields": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "frame_origin": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "origin.list"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "rp_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "origin",
+            "frame_origin",
+            "session_id",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fields": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "form_action_origin": {
+              "type": "string"
+            },
+            "frame_origin": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "item_id": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "op": {
+              "const": "fill.resolve"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "tab_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "origin",
+            "frame_origin",
+            "form_action_origin",
+            "item_id",
+            "fields",
+            "purpose",
+            "session_id",
+            "tab_id",
+            "nonce",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allow_credential_ids_b64url": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "challenge_b64url": {
+              "type": "string"
+            },
+            "frame_origin": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "item_id": {
+              "type": "string"
+            },
+            "nonce": {
+              "type": "string"
+            },
+            "op": {
+              "const": "passkey.sign"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "purpose": {
+              "type": "string"
+            },
+            "rp_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "user_verification": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            },
+            "vault_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "origin",
+            "frame_origin",
+            "rp_id",
+            "item_id",
+            "challenge_b64url",
+            "purpose",
+            "session_id",
+            "nonce",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allowed_cookie_names": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "session.read_cookies"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "domain",
+            "allowed_cookie_names",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "frame_origin": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "capture.check"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "origin",
+            "frame_origin",
+            "session_id",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "frame_origin": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "label": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "const": "capture.submit"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "tab_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "origin",
+            "frame_origin",
+            "session_id",
+            "tab_id",
+            "value",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capabilities": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "host_name": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "host.hello"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "host_name",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "candidates": {
+              "items": {
+                "$ref": "#/$defs/BrowserTabCandidate"
+              },
+              "type": "array"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "login.report"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/BrowserFillState"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "request_id",
+            "state",
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BrowserServerMessage": {
+      "oneOf": [
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "browser.preflight"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "request_id",
+            "origin",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "item_id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "browser.go"
+            },
+            "origin": {
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "scrub_values": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "tab_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            },
+            "values": {
+              "$ref": "#/$defs/ResolvedFillValues"
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "request_id",
+            "origin",
+            "tab_id",
+            "item_id",
+            "values",
+            "scrub_values",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "browser.cancel"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "request_id",
+            "reason",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allowed_cookie_names": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "session.read_cookies"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "v",
+            "id",
+            "domain",
+            "allowed_cookie_names",
+            "op"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BrowserTabCandidate": {
+      "properties": {
+        "origin": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "tab_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tab_id",
+        "status",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "CaptureCheckRequest": {
+      "properties": {
+        "frame_origin": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "origin",
+        "frame_origin",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "CaptureCheckResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CaptureCheckSuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "CaptureCheckSuccess": {
+      "properties": {
+        "available_slots": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "max_bytes": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_bytes": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "const": true
+        },
+        "ttl_secs": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "max_bytes",
+        "min_bytes",
+        "ttl_secs",
+        "available_slots"
+      ],
+      "type": "object"
+    },
+    "CaptureSecretRequest": {
+      "properties": {
+        "frame_origin": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "tab_id": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "origin",
+        "frame_origin",
+        "session_id",
+        "tab_id",
+        "value"
+      ],
+      "type": "object"
+    },
+    "CaptureSecretResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CaptureSecretSuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "CaptureSecretSuccess": {
+      "properties": {
+        "byte_len": {
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capture_id": {
+          "type": "string"
+        },
+        "expires_at": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "origin": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "capture_id",
+        "origin",
+        "byte_len",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "CookieReadRequest": {
+      "properties": {
+        "allowed_cookie_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "domain",
+        "allowed_cookie_names"
+      ],
+      "type": "object"
+    },
+    "CookieReadResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/CookieReadSuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "CookieReadSuccess": {
+      "properties": {
+        "cookies": {
+          "items": {
+            "$ref": "#/$defs/DomainCookie"
+          },
+          "type": "array"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "earliest_expires_at": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "domain",
+        "cookies"
+      ],
+      "type": "object"
+    },
+    "DomainCookie": {
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "http_only": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "secure": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value",
+        "domain",
+        "path",
+        "secure",
+        "http_only"
+      ],
+      "type": "object"
+    },
+    "FillFailureCode": {
+      "enum": [
+        "origin_mismatch",
+        "not_found",
+        "locked",
+        "needs_approval",
+        "denied",
+        "forbidden",
+        "no_totp",
+        "broker_error"
+      ]
+    },
+    "FillFailureResponse": {
+      "properties": {
+        "candidates": {
+          "items": {
+            "$ref": "#/$defs/ItemCandidate"
+          },
+          "type": "array"
+        },
+        "code": {
+          "$ref": "#/$defs/FillFailureCode"
+        },
+        "id": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ItemCandidate": {
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "item_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ListForOriginRequest": {
+      "properties": {
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "frame_origin": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "rp_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "origin",
+        "frame_origin",
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "ListForOriginResponse": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/OriginItemSummary"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "const": true
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "items"
+      ],
+      "type": "object"
+    },
+    "OriginItemSummary": {
+      "properties": {
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "has_passkey": {
+          "type": "boolean"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "match_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "passkey_credential_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "passkeys": {
+          "items": {
+            "$ref": "#/$defs/OriginPasskeySummary"
+          },
+          "type": "array"
+        },
+        "requires_approval": {
+          "type": "boolean"
+        },
+        "revision_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "saved_host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "item_id",
+        "name",
+        "origin",
+        "fields",
+        "has_passkey",
+        "requires_approval"
+      ],
+      "type": "object"
+    },
+    "OriginPasskeySummary": {
+      "properties": {
+        "credential_id": {
+          "type": "string"
+        },
+        "rp_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "credential_id",
+        "rp_id"
+      ],
+      "type": "object"
+    },
+    "ResolveFillRequest": {
+      "properties": {
+        "fields": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "form_action_origin": {
+          "type": "string"
+        },
+        "frame_origin": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "tab_id": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wait_timeout_secs": {
+          "anyOf": [
+            {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "origin",
+        "frame_origin",
+        "form_action_origin",
+        "item_id",
+        "fields",
+        "purpose",
+        "session_id",
+        "tab_id",
+        "nonce"
+      ],
+      "type": "object"
+    },
+    "ResolveFillResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ResolveFillSuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "ResolveFillSuccess": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "origin": {
+          "type": "string"
+        },
+        "scrub_values": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "v": {
+          "const": 1
+        },
+        "values": {
+          "$ref": "#/$defs/ResolvedFillValues"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "item_id",
+        "origin",
+        "values",
+        "scrub_values"
+      ],
+      "type": "object"
+    },
+    "ResolvedFillValues": {
+      "properties": {
+        "custom": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "totp": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "username": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "SignPasskeyRequest": {
+      "properties": {
+        "allow_credential_ids_b64url": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "challenge_b64url": {
+          "type": "string"
+        },
+        "frame_origin": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "nonce": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "rp_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "user_verification": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        },
+        "vault_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wait_timeout_secs": {
+          "anyOf": [
+            {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "origin",
+        "frame_origin",
+        "rp_id",
+        "item_id",
+        "challenge_b64url",
+        "purpose",
+        "session_id",
+        "nonce"
+      ],
+      "type": "object"
+    },
+    "SignPasskeyResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SignPasskeySuccess"
+        },
+        {
+          "$ref": "#/$defs/FillFailureResponse"
+        }
+      ]
+    },
+    "SignPasskeySuccess": {
+      "properties": {
+        "authenticator_data_b64url": {
+          "type": "string"
+        },
+        "client_data_json_b64url": {
+          "type": "string"
+        },
+        "credential_id_b64url": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "const": true
+        },
+        "rp_id": {
+          "type": "string"
+        },
+        "sign_count": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signature_der_b64url": {
+          "type": "string"
+        },
+        "user_handle_b64url": {
+          "type": "string"
+        },
+        "v": {
+          "const": 1
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "ok",
+        "credential_id_b64url",
+        "rp_id",
+        "client_data_json_b64url",
+        "authenticator_data_b64url",
+        "signature_der_b64url",
+        "user_handle_b64url",
+        "sign_count"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://latch.dev/schemas/v1/browser-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/BrowserRequest"
+    },
+    {
+      "$ref": "#/$defs/BrowserServerMessage"
+    },
+    {
+      "$ref": "#/$defs/ListForOriginResponse"
+    },
+    {
+      "$ref": "#/$defs/ResolveFillResponse"
+    },
+    {
+      "$ref": "#/$defs/SignPasskeyResponse"
+    },
+    {
+      "$ref": "#/$defs/CookieReadResponse"
+    },
+    {
+      "$ref": "#/$defs/CaptureCheckResponse"
+    },
+    {
+      "$ref": "#/$defs/CaptureSecretResponse"
+    },
+    {
+      "$ref": "#/$defs/BrowserHostHelloResponse"
+    },
+    {
+      "$ref": "#/$defs/BrowserAckResponse"
+    }
+  ]
+}

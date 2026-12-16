@@ -1,0 +1,141 @@
+{
+  "valid": [
+    {
+      "input": "latch://demo/password",
+      "vault": null,
+      "item": "demo",
+      "field": "password",
+      "canonical": "latch://demo/password"
+    },
+    {
+      "input": "latch://work/CI%2fCD%20key/field:api%25",
+      "vault": "work",
+      "item": "CI/CD key",
+      "field": "field:api%",
+      "canonical": "latch://work/CI%2FCD key/field:api%25"
+    },
+    {
+      "input": "deadbolt://work%2Fteam/100%25/api%20key",
+      "vault": "work/team",
+      "item": "100%",
+      "field": "field:api key",
+      "canonical": "deadbolt://work%2Fteam/100%25/field:api key"
+    },
+    {
+      "input": "deadbolt://demo/otp",
+      "vault": null,
+      "item": "demo",
+      "field": "totp",
+      "canonical": "deadbolt://demo/totp"
+    },
+    {
+      "input": "latch://caf%C3%A9/username",
+      "vault": null,
+      "item": "café",
+      "field": "username",
+      "canonical": "latch://café/username"
+    },
+    {
+      "input": "deadbolt://demo/field:key%2fname",
+      "vault": null,
+      "item": "demo",
+      "field": "field:key/name",
+      "canonical": "deadbolt://demo/field:key%2Fname"
+    }
+  ],
+  "invalid": [
+    "other://a/b",
+    "latch://a",
+    "latch://a//password",
+    "deadbolt://a/b/c/d",
+    "latch://a/key",
+    "latch://a/field:",
+    "latch://a%FF/password",
+    "latch://a%/password",
+    "latch://a%00/password",
+    "latch://a/field:latch.hidden",
+    "deadbolt://a/Latch.private",
+    "deadbolt://a/field:%6catch.private"
+  ],
+  "items": [
+    [
+      "a1b2c3d4-01",
+      "Service"
+    ],
+    [
+      "a1b2dead-02",
+      "Beta"
+    ],
+    [
+      "service-one",
+      "Alias"
+    ],
+    [
+      "abcde000-03",
+      "Beta"
+    ],
+    [
+      "account-title",
+      "a1b2c"
+    ],
+    [
+      "exact",
+      "Other"
+    ],
+    [
+      "title",
+      "exact"
+    ]
+  ],
+  "queries": [
+    {
+      "query": "exact",
+      "expected": "exact"
+    },
+    {
+      "query": "SERVICE-",
+      "expected": "service-one"
+    },
+    {
+      "query": "servic",
+      "expected": "not_found"
+    },
+    {
+      "query": "a1b",
+      "expected": "not_found"
+    },
+    {
+      "query": "a1b2",
+      "expected": [
+        "a1b2c3d4-01",
+        "a1b2dead-02"
+      ]
+    },
+    {
+      "query": "a1b2c",
+      "expected": [
+        "a1b2c3d4-01",
+        "account-title"
+      ]
+    },
+    {
+      "query": "ABCD",
+      "expected": "abcde000-03"
+    },
+    {
+      "query": " SERVICE ",
+      "expected": "a1b2c3d4-01"
+    },
+    {
+      "query": "beta",
+      "expected": [
+        "a1b2dead-02",
+        "abcde000-03"
+      ]
+    },
+    {
+      "query": " ",
+      "expected": "invalid"
+    }
+  ]
+}

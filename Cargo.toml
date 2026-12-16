@@ -1,0 +1,114 @@
+[workspace]
+members = [
+    "crates/latch-protocol",
+    "crates/latch-crypto",
+    "crates/latch-bitwarden",
+    "crates/latch-vault",
+    "crates/latch-policy",
+    "crates/latch-platform",
+    "crates/latch-proxy",
+    "crates/latch-ssh",
+    "crates/latch-daemon",
+    "crates/latch-backup",
+    "crates/latch-cli",
+    "crates/latch-helpers",
+    "crates/latch-conformance",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+homepage = "https://github.com/grisetio/latch"
+repository = "https://github.com/grisetio/latch"
+publish = false
+
+[workspace.dependencies]
+latch-protocol = { version = "0.1.0", path = "crates/latch-protocol" }
+latch-crypto = { version = "0.1.0", path = "crates/latch-crypto" }
+latch-bitwarden = { version = "0.1.0", path = "crates/latch-bitwarden" }
+latch-vault = { version = "0.1.0", path = "crates/latch-vault" }
+latch-policy = { version = "0.1.0", path = "crates/latch-policy" }
+latch-platform = { version = "0.1.0", path = "crates/latch-platform" }
+latch-proxy = { version = "0.1.0", path = "crates/latch-proxy" }
+latch-ssh = { version = "0.1.0", path = "crates/latch-ssh" }
+latch-daemon = { version = "0.1.0", path = "crates/latch-daemon" }
+latch-backup = { version = "0.1.0", path = "crates/latch-backup" }
+
+aes = "0.8"
+aes-gcm = "0.10"
+argon2 = "0.5"
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ciborium = "0.2"
+clap = { version = "4", features = ["derive", "env"] }
+coset = "0.4"
+ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
+fips204 = "0.5"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+getrandom = "0.2"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+percent-encoding = "2"
+psl = "2"
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rsa = { version = "0.9", features = ["sha1", "sha2"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+toml = "0.8"
+tracing = "0.1"
+url = "2"
+webpki-roots = "1"
+xaes-256-gcm = "0.1"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "allow"
+
+[workspace.lints.rustdoc]
+missing_crate_level_docs = "allow"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+string_slice = "deny"
+wildcard_enum_match_arm = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+missing_docs_in_private_items = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+
+[profile.dev]
+debug = "line-tables-only"

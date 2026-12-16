@@ -1,0 +1,35 @@
+# Live `exec` vault provider configuration (`vault-exec-v1`).
+# Before every run, latchd verifies that `command` is an absolute path to a regular, executable
+# file owned by root or the daemon UID, not group- or world-writable, and reached only through
+# trusted non-writable ancestor directories.
+# Install examples/exec-vault-helper.sh to /usr/local/lib/latch/exec-vault-helper.sh (mode 0755)
+# before starting latchd with this configuration.
+#
+# Live vaults are resolved on demand through URI references rather than static local DB bindings:
+#   latch run --env API_KEY=latch://ops/demo-service/field:api_key --wait -- ./tool
+#   latch run --broker \
+#     --route 'demo=https://api.example.com/v1,bearer=latch://ops/demo-service/field:api_key,env=DEMO_API_KEY,base-env=DEMO_BASE_URL,method=GET,method=POST' \
+#     --wait -- ./tool
+
+config_version = 2
+
+[vault]
+backend = "local"
+
+[[vaults]]
+kind = "exec"
+id = "ops"
+command = "/usr/local/lib/latch/exec-vault-helper.sh"
+args = []
+default = true
+
+[daemon]
+agent_socket = "/run/user/1000/latch/agent.sock"
+admin_socket = "/run/user/1000/latch/admin.sock"
+reverse_proxy_addr = "127.0.0.1:8788"
+vault_db_path = "/var/lib/latch/vault.db"
+audit_log_path = "/var/lib/latch/audit.jsonl"
+audit_head_path = "/var/lib/latch/audit.head"
+keys_dirs = ["/etc/latch/keys/alice"]
+user = "alice"
+hostname = "workstation"
