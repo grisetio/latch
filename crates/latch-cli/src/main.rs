@@ -758,7 +758,7 @@ enum VaultCommands {
         #[arg(long, value_name = "REQUEST_ID", conflicts_with_all = ["approval_token", "dry_run"])]
         request_id: Option<String>,
         /// Single-use admin approval token for this exact deletion (from `wait_admin_approval` on admin.sock).
-        #[arg(long, value_name = "TOKEN")]
+        #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
         approval_token: Option<String>,
     },
 }
@@ -3760,6 +3760,14 @@ keys_dirs = ["/acme-cfg/keys"]
                 .is_err()
         );
         assert!(parse_vault_delete(&[DELETE_ITEM, "--request-id", "r1", "--dry-run"]).is_err());
+
+        // Base64url approval tokens can begin with `-` (~1/64 chance).
+        let VaultCommands::Delete { approval_token, .. } =
+            parse_vault_delete(&[DELETE_ITEM, "--approval-token", "-b_hyphen_token"])?
+        else {
+            return Err("expected `vault delete`".into());
+        };
+        assert_eq!(approval_token.as_deref(), Some("-b_hyphen_token"));
 
         // Bare `--wait` takes the default; `--wait SECS` would swallow the item ID.
         let VaultCommands::Delete { wait, .. } = parse_vault_delete(&[DELETE_ITEM, "--wait"])?
