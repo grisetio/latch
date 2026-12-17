@@ -45,19 +45,19 @@ async fn start(cfg: DaemonConfig) -> TestResult<DaemonHandle> {
 }
 
 type Wire = BufReader<UnixStream>;
-async fn send(stream: &mut Wire, request: Value) -> TestResult {
+pub(super) async fn send(stream: &mut Wire, request: Value) -> TestResult {
     stream
         .get_mut()
         .write_all(encode_ndjson_line(&request)?.as_bytes())
         .await?;
     Ok(())
 }
-async fn read(stream: &mut Wire) -> TestResult<Value> {
+pub(super) async fn read(stream: &mut Wire) -> TestResult<Value> {
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut line)).await??;
     Ok(decode_ndjson_line(&line)?)
 }
-async fn exchange(stream: &mut Wire, request: Value) -> TestResult<Value> {
+pub(super) async fn exchange(stream: &mut Wire, request: Value) -> TestResult<Value> {
     send(stream, request).await?;
     read(stream).await
 }
@@ -1415,7 +1415,12 @@ async fn pending_payload_is_canonical_and_completion_precedes_first_poll() -> Te
             CapabilityApprovalPayload::from_canonical_bytes(&canonical)?.to_canonical_bytes()?,
             canonical
         );
-        let wait = state.wait_for_approval(&request_id, 300);
+        let wait = state.wait_for_approval(
+            latch_daemon::state::ApprovalPlane::Admin,
+            latch_platform::current_uid(),
+            &request_id,
+            300,
+        );
         if expire {
             state
                 .pending_approvals

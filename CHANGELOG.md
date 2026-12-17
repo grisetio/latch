@@ -4,6 +4,26 @@ All notable changes to Latch are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.1.x` pre-1.0 alpha).
 
+## [Unreleased]
+
+### Added
+
+- **Remote vault item deletion (`latch vault delete <ITEM_ID>`):**
+  - Added `admin.sock`-only deletion for Bitwarden and Vaultwarden vaults with `--permanent`, `--retire-denied`, `--dry-run`, `--wait`, `--request-id`, `--approval-token`, and `--json`.
+  - Soft deletion moves an in-scope personal Login or Secure Note inside `allowed_folder_ids` to Trash under hardware-signed `latch.admin.vault_trash` (`methods: ["trash"]`). Passing `--permanent` requires `latch.admin.vault_purge` (`methods: ["permanent_delete"]`).
+  - Added daemon-owned preflight and target synthesis, strict sync re-validation after approval, reconciliation of sealed crash-recovery intents, local mirror eviction, and `_latch_oauth_overlay` eviction on permanent purge.
+
+### Changed
+
+- **Backup restore floor (`latch-backup`):** Excluded tombstones for static capabilities with `approval_tier = "deny"` from the default `min_items` count while honoring explicit `[backup].min_items` overrides verbatim.
+
+### Security
+
+- Bound admin approval tokens to `caller_uid` and enforced plane and UID checks in `WaitApproval` before consuming one-time tokens.
+- Added item tracking to `ReferencePolicy::Inject` and `ReferencePolicy::Credential` so runtime invalidation covers injected templates and leases for credential helpers when a vault item changes or is deleted.
+- Acquired the `vault_writes` lock during local `secret delete` to serialize mutations to the local store with vault writes.
+- Required checked, durable appends to the audit ledger (`try_append_audit`) before remote vault deletion so mutations fail closed if the ledger cannot record intent.
+
 ## [0.1.0]
 
 Initial open-source release of Latch implementing the Latch Standard (v1).

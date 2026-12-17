@@ -161,6 +161,18 @@ pub struct SyncCipher {
     pub login: Option<CipherLogin>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub fields: Vec<CipherField>,
+    /// Master password re-prompt flag (`0` none, `1` password).
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reprompt: u8,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub attachments: Vec<SyncAttachment>,
+}
+
+/// Attachment reference on a synced cipher; only the id is needed to account for it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAttachment {
+    pub id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

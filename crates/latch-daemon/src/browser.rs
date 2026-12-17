@@ -543,7 +543,13 @@ impl DaemonState {
                     .max(1),
             ),
         };
-        let mut resolved = match timeout_at(deadline, self.browser_resolve_fill(uid, &fill)).await {
+        let mut revoked = self.watch_fill(fill.vault_id.as_deref(), &item.item_id)?;
+        let resolution = tokio::select! {
+            biased;
+            _ = revoked.changed() => return refused("denied"),
+            result = timeout_at(deadline, self.browser_resolve_fill(uid, &fill)) => result,
+        };
+        let mut resolved = match resolution {
             Ok(ResolveFillResponse::Ok(r)) => r,
             Ok(ResolveFillResponse::Err(e)) if e.code == FillFailureCode::NeedsApproval => {
                 if let Some(id) = e.request_id {
@@ -571,17 +577,27 @@ impl DaemonState {
             values: resolved.values.clone(),
             scrub_values: std::mem::take(&mut resolved.scrub_values),
         };
-        let Some(mut report) = ceremony.report(go, &id, deadline, false).await else {
+        let first = tokio::select! {
+            biased;
+            _ = revoked.changed() => return refused("denied"),
+            result = ceremony.report(go, &id, deadline, false) => result,
+        };
+        let Some(mut report) = first else {
             return refused("expired");
         };
         while !report.state.is_terminal() {
             if req.wait.is_none() && report.state != State::Pending {
                 break;
             }
-            let Ok(Some(next)) = timeout_at(deadline, ceremony.rx.recv()).await else {
-                break;
-            };
-            report = next;
+            tokio::select! {
+                biased;
+                _ = revoked.changed() => return refused("denied"),
+                _ = tokio::time::sleep_until(deadline) => break,
+                next = ceremony.rx.recv() => match next {
+                    Some(next) => report = next,
+                    None => break,
+                },
+            }
         }
         ceremony.finished = report.state.is_terminal();
         Ok(AgentResponsePayload::BrowserFillStatus {

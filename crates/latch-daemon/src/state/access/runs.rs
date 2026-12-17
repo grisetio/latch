@@ -93,6 +93,9 @@ impl<'a> Control<'a> {
     }
     fn release(&mut self) {
         if let Some((id, _, _)) = self.run.take() {
+            if let Ok(mut applied) = self.state.applied_policy.lock() {
+                applied.runs.remove(&id);
+            }
             self.state.run_registry.revoke_run(&id);
             self.state.taint_table.unregister(&id);
             if let Ok(mut scopes) = self.state.route_scopes.lock() {
@@ -163,6 +166,10 @@ impl<'a> Control<'a> {
         source: Release,
     ) -> ResultPayload {
         let (uid, session) = (caller.uid, caller.session);
+        let generation = self
+            .state
+            .access_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let released = match source {
             Release::Capture(id) => {
                 self.state
@@ -207,11 +214,12 @@ impl<'a> Control<'a> {
                             true,
                         )
                         .map_err(|e| (e.decision_code(), e.to_string()))?,
+                    None,
                 )
             }
         };
-        let exec_env = match released {
-            ExecRelease::Ready(exec_env) => exec_env,
+        let (exec_env, cap_id) = match released {
+            ExecRelease::Ready(exec_env, cap_id) => (exec_env, cap_id),
             ExecRelease::Pending {
                 request_id,
                 expires_at,
@@ -225,6 +233,28 @@ impl<'a> Control<'a> {
         let broker_down = |_| capture_error("broker unavailable");
         let run_id = hex::encode(random_bytes::<16>().map_err(broker_down)?);
         let token = Zeroizing::new(hex::encode(random_bytes::<32>().map_err(broker_down)?));
+        let table = self
+            .state
+            .cap_table
+            .lock()
+            .map_err(|_| capture_error("capability table poisoned"))?;
+        if generation
+            != self
+                .state
+                .access_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+            || cap_id.as_ref().is_some_and(|id| !table.is_dynamic_rule(id))
+        {
+            return Err(capture_denied("run revoked during release"));
+        }
+        if let Some(id) = cap_id {
+            self.state
+                .applied_policy
+                .lock()
+                .map_err(|_| capture_error("policy lock poisoned"))?
+                .runs
+                .insert(run_id.clone(), HashSet::from([id]));
+        }
         self.state.run_registry.register_run(RunProxyGrant {
             run_id: run_id.clone(),
             run_token_sha256: Sha256::digest(token.as_bytes()).into(),
@@ -258,6 +288,24 @@ pub(in crate::state) struct RouteScope {
 }
 
 impl DaemonState {
+    // All publication and revocation runs under the capability table lock.
+    pub(in crate::state) fn revoke_affected_runs(
+        &self,
+        policy: &mut AppliedDynamicPolicy,
+        removed: &HashSet<CapId>,
+        revoked: &HashSet<CapId>,
+    ) {
+        let mut scopes = self.route_scopes.lock().unwrap_or_else(|e| e.into_inner());
+        policy.runs.retain(|run, caps| {
+            if caps.is_disjoint(removed) && caps.is_disjoint(revoked) {
+                return true;
+            }
+            self.run_registry.revoke_run(run);
+            scopes.retain(|_, scope| scope.run != *run);
+            false
+        });
+    }
+
     pub(in crate::state) fn authorize_route(
         &self,
         table: &mut CapTable,
@@ -1160,11 +1208,13 @@ impl Access<'_> {
         let mut table = self.state.cap_table.lock().map_err(unavailable)?;
         self.live()?;
         let active = table.active_leases();
+        let mut run_caps = HashSet::new();
         for id in lease_ids {
             let lease = active
                 .iter()
                 .find(|l| &l.lease_id == id)
                 .ok_or_else(|| deny("run lease revoked"))?;
+            run_caps.insert(lease.cap_id.clone());
             let rule = table.check_rule(&lease.cap_id, lease.verb)?;
             if lease.thread_id != self.caller.session
                 || (rule.approval_tier == ApprovalTier::SignedApproval
@@ -1190,6 +1240,7 @@ impl Access<'_> {
                 return Err(deny("environment lease changed during approval"));
             }
         }
+        let mut policy = self.state.applied_policy.lock().map_err(unavailable)?;
         let mut route_scopes = self.state.route_scopes.lock().map_err(unavailable)?;
         let mut authorized = Vec::with_capacity(debits.len());
         for debit in debits {
@@ -1209,9 +1260,11 @@ impl Access<'_> {
             }
             authorized.push(auth);
         }
+        policy.runs.insert(grant.run_id.clone(), run_caps);
         route_scopes.extend(scopes);
         self.state.run_registry.register_run(grant);
         drop(route_scopes);
+        drop(policy);
         drop(table);
         for auth in authorized {
             self.audit(&auth, "exec", None);

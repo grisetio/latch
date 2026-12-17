@@ -49,4 +49,10 @@ pub enum BitwardenError {
         "synced cipher {item_id} would overwrite an item of another provider in store vault {vault_id}"
     )]
     MirrorConflict { vault_id: String, item_id: String },
+    #[error("invalid Bitwarden cipher id `{0}`")]
+    InvalidCipherId(String),
+    #[error("Bitwarden cipher `{0}` was not found")]
+    CipherNotFound(String),
+    #[error("malformed Bitwarden sync response: {0}")]
+    MalformedSyncResponse(String),
 }

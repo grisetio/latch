@@ -1,15 +1,15 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Form, Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use latch_bitwarden::{
     BitwardenClient, BitwardenError, CipherField, CipherLogin, CipherLoginUri, ClientConfig,
     CreateCipherRequest, CreatePersonalCipherRequest, DecryptedField, DecryptedLogin, DecryptedUri,
-    PreloginRequest, PreloginResponse, SyncCipher, SyncCollection, SyncFolder, SyncOptions,
-    SyncOrganization, SyncProfile, SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem,
-    load_cached_item,
+    PreloginRequest, PreloginResponse, SyncAttachment, SyncCipher, SyncCollection, SyncFolder,
+    SyncOptions, SyncOrganization, SyncProfile, SyncResponse, TokenResponse, UpdateCipherRequest,
+    VaultItem, decrypt_sync, load_cached_item, validate_cipher_id,
 };
 use latch_crypto::bitwarden::{
     RsaCipherType, SymmetricKey, encrypt_type2, encrypt_v2_data_envelope, wrap_rsa_key,
@@ -39,7 +39,43 @@ struct MockState {
     sync_response: SyncResponse,
     ciphers_by_id: HashMap<String, SyncCipher>,
     observed_auth_headers: Vec<(Option<String>, Option<String>, Option<String>)>,
+    /// When set, `/api/sync` returns this JSON verbatim instead of `sync_response`.
+    raw_sync: Option<serde_json::Value>,
+    deletion: DeletionMock,
 }
+
+/// How the mock answers a delete for a cipher it does not hold.
+#[derive(Clone, Copy, Debug)]
+enum MissingCipherReply {
+    /// Bitwarden server: `404 Not Found`.
+    Bitwarden404,
+    /// Vaultwarden: `400` with `{"message":"Cipher doesn't exist","object":"error"}`.
+    Vaultwarden400,
+}
+
+struct DeletionMock {
+    missing_reply: MissingCipherReply,
+    /// Ciphers the caller may read but not delete; answered with a permissions `400`.
+    forbidden_ids: HashSet<String>,
+    success_status: StatusCode,
+    success_body: String,
+    requests: usize,
+}
+
+impl Default for DeletionMock {
+    fn default() -> Self {
+        Self {
+            missing_reply: MissingCipherReply::Bitwarden404,
+            forbidden_ids: HashSet::new(),
+            success_status: StatusCode::OK,
+            success_body: String::new(),
+            requests: 0,
+        }
+    }
+}
+
+const VAULTWARDEN_CIPHER_MISSING: &str = r#"{"message":"Cipher doesn't exist","validationErrors":{"":["Cipher doesn't exist"]},"errorModel":{"message":"Cipher doesn't exist","object":"error"},"error":"","error_description":"","exceptionMessage":null,"exceptionStackTrace":null,"innerExceptionMessage":null,"object":"error"}"#;
+const BITWARDEN_DELETE_FORBIDDEN: &str = r#"{"message":"You do not have permissions to delete this.","validationErrors":null,"exceptionMessage":null,"exceptionStackTrace":null,"innerExceptionMessage":null,"object":"error"}"#;
 
 async fn handle_prelogin(
     State(_state): State<Arc<Mutex<MockState>>>,
@@ -121,7 +157,7 @@ async fn handle_token(
 async fn handle_sync(
     State(state): State<Arc<Mutex<MockState>>>,
     headers: HeaderMap,
-) -> Result<Json<SyncResponse>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let guard = state.lock().await;
     let auth = headers
         .get("authorization")
@@ -130,7 +166,85 @@ async fn handle_sync(
     if auth != format!("Bearer {}", guard.expected_bearer) {
         return Err((StatusCode::UNAUTHORIZED, "bad bearer".to_owned()));
     }
-    Ok(Json(guard.sync_response.clone()))
+    if let Some(raw) = &guard.raw_sync {
+        return Ok(Json(raw.clone()));
+    }
+    serde_json::to_value(&guard.sync_response)
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Shared gate for both delete routes: bearer check, request count, permission and missing
+/// cipher replies. Returns the index of the cipher in the sync response when deletion may proceed.
+fn delete_gate(
+    guard: &mut MockState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<usize, (StatusCode, String)> {
+    guard.deletion.requests += 1;
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", guard.expected_bearer) {
+        return Err((StatusCode::UNAUTHORIZED, "bad bearer".to_owned()));
+    }
+    let Some(index) = guard.sync_response.ciphers.iter().position(|c| c.id == id) else {
+        return Err(match guard.deletion.missing_reply {
+            MissingCipherReply::Bitwarden404 => (StatusCode::NOT_FOUND, String::new()),
+            MissingCipherReply::Vaultwarden400 => (
+                StatusCode::BAD_REQUEST,
+                VAULTWARDEN_CIPHER_MISSING.to_owned(),
+            ),
+        });
+    };
+    if guard.deletion.forbidden_ids.contains(id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            BITWARDEN_DELETE_FORBIDDEN.to_owned(),
+        ));
+    }
+    Ok(index)
+}
+
+/// `PUT /api/ciphers/{id}/delete`: moves the cipher to the trash, keeping its folder.
+async fn handle_soft_delete_cipher(
+    State(state): State<Arc<Mutex<MockState>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> (StatusCode, String) {
+    let mut guard = state.lock().await;
+    let index = match delete_gate(&mut guard, &headers, &id) {
+        Ok(index) => index,
+        Err(reply) => return reply,
+    };
+    if let Some(cipher) = guard.sync_response.ciphers.get_mut(index) {
+        cipher.deleted_date = Some("2026-12-17T10:00:00Z".to_owned());
+        cipher.revision_date = "2026-12-17T10:00:00Z".to_owned();
+    }
+    (
+        guard.deletion.success_status,
+        guard.deletion.success_body.clone(),
+    )
+}
+
+/// `DELETE /api/ciphers/{id}`: removes the cipher and its attachments for good.
+async fn handle_delete_cipher(
+    State(state): State<Arc<Mutex<MockState>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> (StatusCode, String) {
+    let mut guard = state.lock().await;
+    let index = match delete_gate(&mut guard, &headers, &id) {
+        Ok(index) => index,
+        Err(reply) => return reply,
+    };
+    guard.sync_response.ciphers.remove(index);
+    guard.ciphers_by_id.remove(&id);
+    (
+        guard.deletion.success_status,
+        guard.deletion.success_body.clone(),
+    )
 }
 
 async fn handle_create_cipher(
@@ -164,6 +278,8 @@ async fn handle_create_cipher(
         notes: req.notes,
         login: req.login,
         fields: req.fields,
+        reprompt: 0,
+        attachments: Vec::new(),
     };
     guard.ciphers_by_id.insert(id, created.clone());
     Ok(Json(created))
@@ -218,6 +334,8 @@ async fn handle_create_personal_cipher(
         notes: req.notes,
         login,
         fields: req.fields,
+        reprompt: 0,
+        attachments: Vec::new(),
     };
     guard.ciphers_by_id.insert(id, created.clone());
     guard.sync_response.ciphers.push(created.clone());
@@ -261,6 +379,8 @@ async fn handle_update_cipher(
         notes: req.notes,
         login: req.login,
         fields: req.fields,
+        reprompt: 0,
+        attachments: Vec::new(),
     };
     guard.ciphers_by_id.insert(id, updated.clone());
     Ok(Json(updated))
@@ -344,6 +464,8 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
             value: Some(org_v1_key.encrypt(b"true")?),
             field_type: 0,
         }],
+        reprompt: 0,
+        attachments: Vec::new(),
     };
 
     // Cipher 2: v2 Type 7 COSE `data` envelope inside allowed collection `col-agents`
@@ -378,6 +500,8 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         notes: None,
         login: None,
         fields: Vec::new(),
+        reprompt: 0,
+        attachments: Vec::new(),
     };
 
     // Cipher 3: OUT OF SCOPE personal/private collection — must NEVER be synced to agent store!
@@ -401,6 +525,8 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
             fido2_credentials: Vec::new(),
         }),
         fields: Vec::new(),
+        reprompt: 0,
+        attachments: Vec::new(),
     };
 
     let sync_response = SyncResponse {
@@ -451,6 +577,8 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         sync_response,
         ciphers_by_id: HashMap::new(),
         observed_auth_headers: Vec::new(),
+        raw_sync: None,
+        deletion: DeletionMock::default(),
     }));
 
     let app = Router::new()
@@ -776,6 +904,8 @@ fn personal_cipher(
         notes: Some(user_key.encrypt(b"personal notes")?),
         login,
         fields,
+        reprompt: 0,
+        attachments: Vec::new(),
     })
 }
 
@@ -832,6 +962,8 @@ async fn personal_logins_sync_only_when_opted_in_and_never_other_personal_types(
             fido2_credentials: Vec::new(),
         }),
         fields: Vec::new(),
+        reprompt: 0,
+        attachments: Vec::new(),
     };
     let ciphers = vec![
         org_login,
@@ -897,6 +1029,8 @@ async fn personal_logins_sync_only_when_opted_in_and_never_other_personal_types(
         sync_response,
         ciphers_by_id: HashMap::new(),
         observed_auth_headers: Vec::new(),
+        raw_sync: None,
+        deletion: DeletionMock::default(),
     }));
     let app = Router::new()
         .route("/identity/accounts/prelogin", post(handle_prelogin))
@@ -1036,6 +1170,8 @@ async fn personal_v1_login_create_round_trips_and_v2_user_key_is_refused() -> Te
         sync_response,
         ciphers_by_id: HashMap::new(),
         observed_auth_headers: Vec::new(),
+        raw_sync: None,
+        deletion: DeletionMock::default(),
     }));
     let app = Router::new()
         .route("/identity/connect/token", post(handle_token))
@@ -1150,5 +1286,384 @@ async fn personal_v1_login_create_round_trips_and_v2_user_key_is_refused() -> Te
 
     let _ = shutdown_tx.send(());
     let _ = server.await;
+    Ok(())
+}
+
+#[test]
+fn validate_cipher_id_accepts_server_ids_and_rejects_path_injection() {
+    for ok in [
+        "3f1c2a7e-9b4d-4e1f-8a6b-0c2d3e4f5a6b",
+        "3F1C2A7E-9B4D-4E1F-8A6B-0C2D3E4F5A6B",
+        "cipher-created-1",
+        "item_1",
+        "c-1",
+    ] {
+        assert!(validate_cipher_id(ok).is_ok(), "{ok}");
+    }
+    let too_long = "a".repeat(129);
+    for bad in [
+        "",
+        "../x",
+        "..",
+        ".",
+        "a/b",
+        "a\\b",
+        "a?b",
+        "a#b",
+        "%2f",
+        "a%2Fb",
+        "a b",
+        " a",
+        "a ",
+        "a\tb",
+        "a\nb",
+        "a\u{0}b",
+        "a\u{7f}b",
+        "a.b",
+        "é",
+        too_long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                validate_cipher_id(bad),
+                Err(BitwardenError::InvalidCipherId(_))
+            ),
+            "{bad:?} must be rejected"
+        );
+    }
+    assert!(validate_cipher_id(&"a".repeat(128)).is_ok());
+    // The echoed id is escaped so control characters cannot reach logs raw.
+    let shown = validate_cipher_id("a\nb").map_err(|e| e.to_string());
+    assert_eq!(shown, Err("invalid Bitwarden cipher id `a\\nb`".to_owned()));
+}
+
+#[test]
+fn sync_cipher_parses_reprompt_and_attachments() -> TestResult {
+    let bare: SyncCipher = serde_json::from_value(serde_json::json!({"id": "c1", "type": 1}))?;
+    assert_eq!(bare.reprompt, 0);
+    assert!(bare.attachments.is_empty());
+
+    let null_fields: SyncCipher = serde_json::from_value(serde_json::json!({
+        "id": "c2", "type": 1, "reprompt": null, "attachments": null
+    }))?;
+    assert_eq!(null_fields.reprompt, 0);
+    assert!(null_fields.attachments.is_empty());
+
+    let full: SyncCipher = serde_json::from_value(serde_json::json!({
+        "id": "c3",
+        "type": 2,
+        "reprompt": 1,
+        "attachments": [
+            {"id": "att-1", "fileName": "2.a|b|c", "size": "12", "url": "https://x.invalid"},
+            {"id": "att-2"}
+        ]
+    }))?;
+    assert_eq!(full.reprompt, 1);
+    assert_eq!(
+        full.attachments
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["att-1", "att-2"]
+    );
+    Ok(())
+}
+
+struct DeletionHarness {
+    state: Arc<Mutex<MockState>>,
+    client: BitwardenClient,
+    user_key: SymmetricKey,
+    options: SyncOptions,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn deletion_harness() -> Result<DeletionHarness, Box<dyn std::error::Error>> {
+    let user_key = SymmetricKey::generate_v1()?;
+    let folder_id = "folder-latch";
+    let mut ciphers = Vec::new();
+    for id in ["del-soft", "del-hard", "keep", "locked"] {
+        let mut cipher = personal_cipher(
+            &user_key,
+            id,
+            1,
+            Some(("https://login.example.com", None)),
+            &[],
+        )?;
+        cipher.folder_id = Some(folder_id.to_owned());
+        ciphers.push(cipher);
+    }
+    if let Some(soft) = ciphers.first_mut() {
+        soft.reprompt = 1;
+        soft.attachments = vec![SyncAttachment {
+            id: "att-soft".to_owned(),
+        }];
+    }
+    if let Some(hard) = ciphers.get_mut(1) {
+        hard.attachments = vec![
+            SyncAttachment {
+                id: "att-hard-1".to_owned(),
+            },
+            SyncAttachment {
+                id: "att-hard-2".to_owned(),
+            },
+        ];
+    }
+    let sync_response = SyncResponse {
+        profile: SyncProfile {
+            id: "user-del".to_owned(),
+            email: "del@example.com".to_owned(),
+            key: String::new(),
+            private_key: None,
+            organizations: Vec::new(),
+        },
+        folders: vec![SyncFolder {
+            id: folder_id.to_owned(),
+            name: user_key.encrypt(b"latch")?,
+            revision_date: "2026-12-14T08:00:00Z".to_owned(),
+        }],
+        collections: Vec::new(),
+        ciphers,
+    };
+    let state = Arc::new(Mutex::new(MockState {
+        email: "del@example.com".to_owned(),
+        expected_password_hash: String::new(),
+        api_client_id: "user.del".to_owned(),
+        api_client_secret: "del-api-secret".to_owned(),
+        expected_bearer: "del-bearer".to_owned(),
+        sync_response,
+        ciphers_by_id: HashMap::new(),
+        observed_auth_headers: Vec::new(),
+        raw_sync: None,
+        deletion: DeletionMock {
+            forbidden_ids: HashSet::from(["locked".to_owned()]),
+            ..DeletionMock::default()
+        },
+    }));
+    let app = Router::new()
+        .route("/identity/connect/token", post(handle_token))
+        .route("/api/sync", get(handle_sync))
+        .route("/api/ciphers/{id}", delete(handle_delete_cipher))
+        .route("/api/ciphers/{id}/delete", put(handle_soft_delete_cipher))
+        .with_state(Arc::clone(&state));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    let mut client = BitwardenClient::new(ClientConfig::new(format!("http://{addr}"), "dev-del"))?;
+    client
+        .login_api_key("user.del", &SecretString::from("del-api-secret"))
+        .await?;
+    Ok(DeletionHarness {
+        state,
+        client,
+        user_key,
+        options: SyncOptions {
+            allowed_collection_ids: HashSet::new(),
+            allowed_folder_ids: HashSet::from([folder_id.to_owned()]),
+            include_personal_logins: false,
+        },
+        shutdown,
+        server,
+    })
+}
+
+fn sync_cipher<'a>(sync: &'a SyncResponse, id: &str) -> Option<&'a SyncCipher> {
+    sync.ciphers.iter().find(|c| c.id == id)
+}
+
+#[tokio::test]
+async fn soft_and_permanent_delete_update_sync_and_prune_the_mirror() -> TestResult {
+    let h = deletion_harness().await?;
+    let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+
+    let initial = h.client.sync_strict().await?;
+    let soft_before = sync_cipher(&initial, "del-soft").ok_or("missing del-soft")?;
+    assert_eq!(soft_before.reprompt, 1);
+    assert_eq!(soft_before.attachments.len(), 1);
+    assert_eq!(
+        sync_cipher(&initial, "del-hard").map(|c| c.attachments.len()),
+        Some(2)
+    );
+    let report = BitwardenClient::apply_sync_response_with_user_key(
+        &initial,
+        &h.user_key,
+        &store,
+        &h.options,
+    )?;
+    assert_eq!(report.items_synced, 4);
+    assert!(load_cached_item(&store, "del-soft")?.is_some());
+
+    // Soft delete: 200 with an empty body, cipher stays in sync with deletedDate and its folder.
+    h.client.soft_delete_cipher("del-soft").await?;
+    let after_soft = h.client.sync_strict().await?;
+    let trashed = sync_cipher(&after_soft, "del-soft").ok_or("soft-deleted cipher vanished")?;
+    assert!(trashed.deleted_date.is_some());
+    assert_eq!(trashed.folder_id.as_deref(), Some("folder-latch"));
+    assert_eq!(trashed.attachments.len(), 1);
+
+    let decrypted = decrypt_sync(&after_soft, &h.user_key, &h.options)?;
+    assert!(decrypted.items.iter().all(|item| item.id != "del-soft"));
+    assert_eq!(decrypted.report.items_skipped_deleted, 1);
+    assert_eq!(decrypted.report.items_synced, 3);
+
+    let report = BitwardenClient::apply_sync_response_with_user_key(
+        &after_soft,
+        &h.user_key,
+        &store,
+        &h.options,
+    )?;
+    assert_eq!(report.items_skipped_deleted, 1);
+    assert_eq!(report.items_pruned, 1);
+    assert!(load_cached_item(&store, "del-soft")?.is_none());
+    assert!(load_cached_item(&store, "keep")?.is_some());
+
+    // Permanent delete: the cipher and its attachments disappear from sync.
+    h.client.delete_cipher_permanent("del-hard").await?;
+    let after_hard = h.client.sync_strict().await?;
+    assert!(sync_cipher(&after_hard, "del-hard").is_none());
+    let report = BitwardenClient::apply_sync_response_with_user_key(
+        &after_hard,
+        &h.user_key,
+        &store,
+        &h.options,
+    )?;
+    assert_eq!(report.items_pruned, 1);
+    assert!(load_cached_item(&store, "del-hard")?.is_none());
+    assert!(load_cached_item(&store, "keep")?.is_some());
+
+    // A soft-deleted cipher can still be purged for good.
+    h.client.delete_cipher_permanent("del-soft").await?;
+    assert!(sync_cipher(&h.client.sync_strict().await?, "del-soft").is_none());
+
+    // 204 No Content is also success.
+    h.state.lock().await.deletion.success_status = StatusCode::NO_CONTENT;
+    h.client.soft_delete_cipher("keep").await?;
+    let trashed = h.client.sync_strict().await?;
+    assert!(sync_cipher(&trashed, "keep").is_some_and(|c| c.deleted_date.is_some()));
+
+    let _ = h.shutdown.send(());
+    let _ = h.server.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_errors_map_missing_ciphers_and_keep_other_failures_distinct() -> TestResult {
+    let h = deletion_harness().await?;
+
+    for reply in [
+        MissingCipherReply::Bitwarden404,
+        MissingCipherReply::Vaultwarden400,
+    ] {
+        h.state.lock().await.deletion.missing_reply = reply;
+        let soft = h.client.soft_delete_cipher("ghost").await;
+        assert!(
+            matches!(&soft, Err(BitwardenError::CipherNotFound(id)) if id == "ghost"),
+            "{reply:?}: {soft:?}"
+        );
+        let hard = h.client.delete_cipher_permanent("ghost").await;
+        assert!(
+            matches!(&hard, Err(BitwardenError::CipherNotFound(id)) if id == "ghost"),
+            "{reply:?}: {hard:?}"
+        );
+
+        // A permissions 400 never reads as "not found", whatever the server flavor.
+        for result in [
+            h.client.soft_delete_cipher("locked").await,
+            h.client.delete_cipher_permanent("locked").await,
+        ] {
+            assert!(
+                matches!(
+                    &result,
+                    Err(BitwardenError::ApiStatus { status: 400, body })
+                        if body.contains("You do not have permissions to delete this.")
+                ),
+                "{reply:?}: expected ApiStatus 400, got {result:?}"
+            );
+        }
+    }
+    let locked = h.client.sync_strict().await?;
+    assert!(sync_cipher(&locked, "locked").is_some_and(|c| c.deleted_date.is_none()));
+
+    // A 2xx reply with an unexpected body is not treated as a clean success.
+    h.state.lock().await.deletion.success_body = "{}".to_owned();
+    let odd = h.client.soft_delete_cipher("keep").await;
+    assert!(
+        matches!(odd, Err(BitwardenError::ApiStatus { status: 200, .. })),
+        "{odd:?}"
+    );
+    h.state.lock().await.deletion.success_body = " \n".to_owned();
+    h.client.delete_cipher_permanent("keep").await?;
+
+    // Invalid ids are refused before any request leaves the client.
+    let sent_before = h.state.lock().await.deletion.requests;
+    for bad in ["../x", "a/b", "a?b", "a#b", "%2f", "a b", "a\u{1}b", ""] {
+        assert!(
+            matches!(
+                h.client.soft_delete_cipher(bad).await,
+                Err(BitwardenError::InvalidCipherId(_))
+            ),
+            "{bad:?}"
+        );
+        assert!(
+            matches!(
+                h.client.delete_cipher_permanent(bad).await,
+                Err(BitwardenError::InvalidCipherId(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(h.state.lock().await.deletion.requests, sent_before);
+
+    // Deleting without a bearer token fails locally as Unauthenticated.
+    let anonymous = BitwardenClient::new(ClientConfig::new("http://127.0.0.1:9", "dev-anon"))?;
+    assert!(matches!(
+        anonymous.soft_delete_cipher("keep").await,
+        Err(BitwardenError::Unauthenticated)
+    ));
+
+    let _ = h.shutdown.send(());
+    let _ = h.server.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_strict_refuses_missing_or_null_ciphers_that_fetch_sync_tolerates() -> TestResult {
+    let h = deletion_harness().await?;
+    let profile = serde_json::json!({
+        "id": "user-del", "email": "del@example.com", "key": "2.a|b|c"
+    });
+    for raw in [
+        serde_json::json!({ "profile": profile.clone(), "folders": [] }),
+        serde_json::json!({ "profile": profile.clone(), "ciphers": null }),
+        serde_json::json!({ "profile": profile.clone(), "ciphers": {} }),
+    ] {
+        h.state.lock().await.raw_sync = Some(raw.clone());
+        let strict = h.client.sync_strict().await;
+        assert!(
+            matches!(strict, Err(BitwardenError::MalformedSyncResponse(_))),
+            "{raw}: {strict:?}"
+        );
+    }
+    // The lenient path still reads `"ciphers": null` as an empty vault.
+    h.state.lock().await.raw_sync = Some(serde_json::json!({
+        "profile": profile.clone(), "ciphers": null
+    }));
+    assert!(h.client.fetch_sync().await?.ciphers.is_empty());
+
+    // An explicitly empty array is a valid, empty vault for the strict path too.
+    h.state.lock().await.raw_sync = Some(serde_json::json!({
+        "profile": profile, "ciphers": []
+    }));
+    assert!(h.client.sync_strict().await?.ciphers.is_empty());
+
+    let _ = h.shutdown.send(());
+    let _ = h.server.await;
     Ok(())
 }

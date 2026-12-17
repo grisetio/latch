@@ -275,6 +275,30 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
+    /// Fetches `GET /api/sync` and refuses a response whose `ciphers` field is missing, `null`,
+    /// or not an array. Deletion preflight and reconciliation use this so a truncated or
+    /// incompatible response is never mistaken for an empty vault; `fetch_sync` stays lenient.
+    pub async fn sync_strict(&self) -> Result<SyncResponse, BitwardenError> {
+        let url = format!("{}/api/sync", self.config.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .headers(self.bearer_headers()?)
+            .send()
+            .await?;
+        let value: serde_json::Value = parse_json_response(resp).await?;
+        if value
+            .get("ciphers")
+            .and_then(serde_json::Value::as_array)
+            .is_none()
+        {
+            return Err(BitwardenError::MalformedSyncResponse(
+                "sync response missing ciphers array".to_owned(),
+            ));
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+
     /// Authenticates with `grant_type=client_credentials` using a fresh local bearer token and
     /// fetches `GET /api/sync` without mutating `self` or requiring a master password.
     pub async fn fetch_sync_with_client_credentials(
@@ -404,6 +428,7 @@ impl BitwardenClient {
         expected_revision_date: &str,
         item: &VaultItem,
     ) -> Result<SyncCipher, BitwardenError> {
+        validate_cipher_id(&item.id)?;
         let payload = V2CipherDataPayload {
             name: item.name.clone(),
             notes: item.notes.clone(),
@@ -455,6 +480,33 @@ impl BitwardenClient {
             });
         }
         parse_json_response(resp).await
+    }
+
+    /// Moves a cipher to the trash via `PUT /api/ciphers/{id}/delete`. The server keeps the
+    /// cipher (with its folder) and sets `deletedDate`, so it can still be restored.
+    pub async fn soft_delete_cipher(&self, cipher_id: &str) -> Result<(), BitwardenError> {
+        validate_cipher_id(cipher_id)?;
+        let url = format!("{}/api/ciphers/{cipher_id}/delete", self.config.base_url);
+        let resp = self
+            .http
+            .put(&url)
+            .headers(self.bearer_headers()?)
+            .send()
+            .await?;
+        parse_empty_response(resp, cipher_id).await
+    }
+
+    /// Permanently deletes a cipher and its attachments via `DELETE /api/ciphers/{id}`.
+    pub async fn delete_cipher_permanent(&self, cipher_id: &str) -> Result<(), BitwardenError> {
+        validate_cipher_id(cipher_id)?;
+        let url = format!("{}/api/ciphers/{cipher_id}", self.config.base_url);
+        let resp = self
+            .http
+            .delete(&url)
+            .headers(self.bearer_headers()?)
+            .send()
+            .await?;
+        parse_empty_response(resp, cipher_id).await
     }
 
     /// Creates a personal folder via `POST /api/folders` with `name` encrypted by the user key.
@@ -1117,6 +1169,77 @@ pub fn is_browser_fillable(cipher_type: u8, fields: &[DecryptedField]) -> bool {
     cipher_type == CIPHER_TYPE_LOGIN
 }
 
+/// Longest cipher id accepted before it is interpolated into a request path.
+const MAX_CIPHER_ID_LEN: usize = 128;
+
+/// Accepts only ids that are safe as a single URL path segment: 1 to 128 ASCII letters, digits,
+/// `-` or `_`. Bitwarden and Vaultwarden ids are UUIDs, so this never rejects a server id, while
+/// `/`, `.`, `?`, `#`, `%`, whitespace and control characters can never reach a request URL.
+pub fn validate_cipher_id(cipher_id: &str) -> Result<(), BitwardenError> {
+    let valid = !cipher_id.is_empty()
+        && cipher_id.len() <= MAX_CIPHER_ID_LEN
+        && cipher_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid {
+        return Ok(());
+    }
+    // Escape and bound the echoed id so a hostile value cannot inject into logs or messages.
+    let shown: String = cipher_id
+        .chars()
+        .take(MAX_CIPHER_ID_LEN)
+        .flat_map(char::escape_default)
+        .collect();
+    Err(BitwardenError::InvalidCipherId(shown))
+}
+
+/// Interprets the reply to a cipher delete. Success is `200` or `204` with an empty body. A
+/// Bitwarden `404` or a Vaultwarden `400 {"message":"Cipher doesn't exist"}` means the cipher is
+/// gone; every other status, including other `400` errors, stays `ApiStatus`.
+async fn parse_empty_response(
+    resp: reqwest::Response,
+    cipher_id: &str,
+) -> Result<(), BitwardenError> {
+    let status = resp.status();
+    let bytes = resp.bytes().await?;
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    match status {
+        reqwest::StatusCode::OK | reqwest::StatusCode::NO_CONTENT if body.trim().is_empty() => {
+            Ok(())
+        }
+        reqwest::StatusCode::NOT_FOUND => Err(BitwardenError::CipherNotFound(cipher_id.to_owned())),
+        reqwest::StatusCode::BAD_REQUEST if is_vaultwarden_cipher_missing(&body) => {
+            Err(BitwardenError::CipherNotFound(cipher_id.to_owned()))
+        }
+        _ => Err(BitwardenError::ApiStatus {
+            status: status.as_u16(),
+            body,
+        }),
+    }
+}
+
+/// True when a `400` error body carries Vaultwarden's "Cipher doesn't exist" message, either at
+/// the top level or inside its `errorModel`.
+fn is_vaultwarden_cipher_missing(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let message_of = |v: &serde_json::Value| {
+        ["message", "Message"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(serde_json::Value::as_str))
+            .map(str::to_ascii_lowercase)
+    };
+    let nested = ["errorModel", "ErrorModel"]
+        .iter()
+        .find_map(|k| value.get(*k))
+        .and_then(message_of);
+    [message_of(&value), nested]
+        .into_iter()
+        .flatten()
+        .any(|m| m.contains("cipher doesn't exist"))
+}
+
 async fn parse_json_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T, BitwardenError> {
@@ -1151,6 +1274,8 @@ mod tests {
             notes: None,
             login: None,
             fields: Vec::new(),
+            reprompt: 0,
+            attachments: Vec::new(),
         }
     }
 
@@ -1267,6 +1392,8 @@ mod tests {
             notes: Some(key.encrypt(format!("{id}-notes").as_bytes())?),
             login,
             fields: Vec::new(),
+            reprompt: 0,
+            attachments: Vec::new(),
         })
     }
 

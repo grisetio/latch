@@ -8,7 +8,7 @@ pub mod models;
 
 pub use client::{
     BitwardenClient, ClientConfig, DecryptedSync, SyncOptions, SyncResult, UserKey, decrypt_sync,
-    is_browser_fillable, load_cached_item,
+    is_browser_fillable, load_cached_item, validate_cipher_id,
 };
 pub use error::BitwardenError;
 pub use kind::{
@@ -24,6 +24,6 @@ pub use models::{
     CreateFolderRequest, CreatePersonalCipherRequest, DecryptedField, DecryptedLogin,
     DecryptedPasskey, DecryptedUri, Fido2CredentialRequest, FolderMigrationEntry,
     FolderMigrationReport, KdfType, LoginRequest, PreloginRequest, PreloginResponse,
-    SecureNoteRequest, SyncCipher, SyncCollection, SyncFolder, SyncOrganization, SyncProfile,
-    SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem,
+    SecureNoteRequest, SyncAttachment, SyncCipher, SyncCollection, SyncFolder, SyncOrganization,
+    SyncProfile, SyncReport, SyncResponse, TokenResponse, UpdateCipherRequest, VaultItem,
 };

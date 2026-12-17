@@ -1,9 +1,11 @@
 //! Shared `latchd` runtime state, vault/capability/proxy/SSH binding, and approval coordinator.
 
 pub(crate) mod access;
+mod bitwarden;
 mod oauth;
 mod passkey;
 mod storage;
+pub(crate) mod vault_delete;
 use crate::DaemonError;
 use crate::alias_providers::{
     DDG_BASE, duckduckgo_exchange_otp, duckduckgo_request_otp, validate_ddg_otp,
@@ -282,7 +284,7 @@ pub(crate) enum CaptureAction<'a> {
 /// A secret released to one child process, or the approval it still waits on. `run_open`
 /// binds a ready release to a run grant; it never travels on the wire by itself.
 pub(crate) enum ExecRelease {
-    Ready(RedactedExecEnv),
+    Ready(RedactedExecEnv, Option<CapId>),
     Pending { request_id: String, expires_at: i64 },
 }
 
@@ -643,6 +645,12 @@ struct CachedBitwardenAutoSyncCreds {
     user_key_b64: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPlane {
+    Agent,
+    Admin,
+}
+
 #[derive(Clone, Debug)]
 pub enum PendingApprovalKind {
     CapabilityLease,
@@ -695,6 +703,7 @@ fn bound(mut req: LeaseRequest, binding: Option<Binding>) -> LeaseRequest {
 pub struct PendingApproval {
     pub request_id: String,
     pub kind: PendingApprovalKind,
+    delete_snapshot: Option<vault_delete::Snapshot>,
     pub cap_id: CapId,
     pub verb: CapVerb,
     pub session_id: String,
@@ -735,6 +744,8 @@ struct HandoverBundle {
 }
 
 struct AdminApprovalTokenRow {
+    caller_uid: u32,
+    delete_snapshot: Option<vault_delete::Snapshot>,
     token_hash: [u8; 32],
     action: DestructiveAction,
     target: String,
@@ -770,6 +781,7 @@ pub struct DaemonState {
     pub audit: Mutex<AuditLedger>,
     pub pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pending_totp: Mutex<Vec<Weak<PendingTotp>>>,
+    pending_fills: Mutex<HashMap<String, watch::Sender<()>>>,
     admin_approval_tokens: Mutex<Vec<AdminApprovalTokenRow>>,
     pub taint_table: Arc<latch_platform::TaintTable>,
     pub run_registry: Arc<latch_proxy::RunProxyRegistry>,
@@ -845,6 +857,7 @@ impl DaemonState {
             audit: Mutex::new(audit),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_totp: Mutex::new(Vec::new()),
+            pending_fills: Mutex::default(),
             admin_approval_tokens: Mutex::new(Vec::new()),
             taint_table: Arc::default(),
             run_registry: Arc::default(),
@@ -875,13 +888,47 @@ impl DaemonState {
         Ok(state)
     }
 
-    fn invalidate_access(&self) {
+    // Dropping the sender cancels every outstanding fill for this item, even
+    // when the browser is already waiting for a login report from the host.
+    pub(crate) fn watch_fill(
+        &self,
+        vault: Option<&str>,
+        id: &str,
+    ) -> CaptureResult<watch::Receiver<()>> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| capture_error("config lock poisoned"))?;
+        let key = bound_item_id(binding_vault(&cfg, vault), id);
+        let mut fills = self
+            .pending_fills
+            .lock()
+            .map_err(|_| capture_error("browser fill lock poisoned"))?;
+        fills.retain(|_, tx| tx.receiver_count() > 0);
+        Ok(fills
+            .entry(key)
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe())
+    }
+
+    fn invalidate_access(&self, deleted: Option<(&str, &str)>) {
         self.access_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Ok(mut cache) = self.oauth2_auth_code_exchangers.lock() {
-            cache.clear();
+        if let Ok(mut fills) = self.pending_fills.lock() {
+            if let Some((vault, id)) = deleted {
+                fills.remove(&bound_item_id(vault, id));
+            } else {
+                fills.clear();
+            }
         }
-        if let Ok(mut scopes) = self.route_scopes.lock() {
+        if let Ok(mut cache) = self.oauth2_auth_code_exchangers.lock() {
+            cache.retain(|key, _| {
+                deleted.is_some_and(|(vault, id)| key.vault != vault || key.item_id != id)
+            });
+        }
+        if deleted.is_none()
+            && let Ok(mut scopes) = self.route_scopes.lock()
+        {
             scopes.clear();
         }
     }
@@ -1070,7 +1117,7 @@ impl DaemonState {
         if let Ok(mut g) = self.vault_store.lock() {
             *g = None;
         }
-        self.invalidate_access();
+        self.invalidate_access(None);
         let wiped = self
             .cap_table
             .lock()
@@ -1081,10 +1128,14 @@ impl DaemonState {
                 }
                 if let Ok(mut applied) = self.applied_policy.lock() {
                     applied.references.clear();
+                    applied.runs.clear();
                 }
                 self.run_registry.clear();
                 self.cancel_totp(|_| true);
-                self.cancel_pending(|p| matches!(p.kind, PendingApprovalKind::CapabilityLease));
+                self.cancel_pending(|p| {
+                    matches!(p.kind, PendingApprovalKind::CapabilityLease)
+                        || p.delete_snapshot.is_some()
+                });
                 wiped
             })
             .unwrap_or(0);
@@ -1578,7 +1629,10 @@ impl DaemonState {
                 return Ok((request, step));
             };
             let resolution = match wait_timeout_secs {
-                Some(timeout) => self.wait_for_approval(&request_id, timeout).await,
+                Some(timeout) => {
+                    self.wait_for_approval(ApprovalPlane::Agent, uid, &request_id, timeout)
+                        .await
+                }
                 None => PendingResolution::Pending,
             };
             match resolution {
@@ -1616,7 +1670,7 @@ impl DaemonState {
             command,
         };
         match self.authorize_capture(caller, id, action).await?.1 {
-            CaptureStep::Exec(exec) => Ok(ExecRelease::Ready(exec)),
+            CaptureStep::Exec(exec) => Ok(ExecRelease::Ready(exec, None)),
             CaptureStep::Prompt {
                 request_id,
                 expires_at,
@@ -1658,55 +1712,17 @@ impl DaemonState {
         }
     }
 
-    fn folder_credentials(
-        &self,
-        bw: &BitwardenConfig,
-    ) -> CaptureResult<CachedBitwardenAutoSyncCreds> {
-        let cached = self
-            .load_cached_auto_sync_creds()
-            .map_err(|_| capture_error("cannot load Bitwarden sync credentials"))?
-            .ok_or_else(|| {
-                capture_denied("create requires sealed Bitwarden auto-sync credentials")
-            })?;
-        if normalize_bitwarden_base_url(&cached.server_url)
-            != normalize_bitwarden_base_url(&bw.base_url)
-        {
-            return Err(capture_denied(
-                "sealed credentials do not match the configured Bitwarden server",
-            ));
-        }
-        Ok(cached)
-    }
-
     async fn fetch_folder(
         &self,
         bw: &BitwardenConfig,
         folder_id: &str,
     ) -> CaptureResult<CaptureFolder> {
         let folder_id = folder_id.to_owned();
-        let cached = self.folder_credentials(bw)?;
-        let raw = Zeroizing::new(
-            STANDARD
-                .decode(&cached.user_key_b64)
-                .map_err(|_| capture_error("invalid sealed key"))?,
-        );
-        let user_key =
-            UserKey::from_bytes(&raw).map_err(|_| capture_error("invalid sealed key"))?;
-        let mut client_cfg = ClientConfig::new(&bw.base_url, &bw.device_identifier);
-        client_cfg.kdf_policy = bw.kdf_policy();
-        let mut client = BitwardenClient::new(client_cfg)
-            .map_err(|_| capture_error("invalid Bitwarden server configuration"))?;
-        client
-            .login_api_key(
-                &cached.client_id,
-                &SecretString::from(cached.client_secret.as_str()),
-            )
-            .await
-            .map_err(|_| capture_error("Bitwarden login failed"))?;
-        let sync = client
-            .fetch_sync()
-            .await
-            .map_err(|_| capture_error("Bitwarden sync failed"))?;
+        let bitwarden::WriteSession {
+            client,
+            user_key,
+            sync,
+        } = self.bitwarden_write_session(bw).await?;
         let store = VaultStore::open_in_memory(
             VaultMasterKey::generate()
                 .map_err(|_| capture_error("cannot generate snapshot key"))?,
@@ -1952,7 +1968,7 @@ impl DaemonState {
                         "add the capture folder to bitwarden.allowed_folder_ids to sync Secure Notes",
                     ));
                 }
-                self.folder_credentials(bw)?;
+                self.write_credentials(bw)?;
                 Some((bw, folder_id))
             }
         };
@@ -2122,7 +2138,7 @@ impl DaemonState {
         let sync_opts = bw_cfg.sync_options();
 
         let _write = self.vault_writes.lock().await;
-        let sync = client.fetch_sync().await?;
+        let sync = client.sync_strict().await?;
         let sync_result = {
             let guard = self
                 .vault_store
@@ -2161,14 +2177,18 @@ impl DaemonState {
             res
         };
 
-        self.finish_bitwarden_sync(sync_result.report)
+        self.finish_bitwarden_sync(sync_result.report, &sync, &bw_cfg.base_url)
     }
 
     fn finish_bitwarden_sync(
         &self,
         report: latch_bitwarden::SyncReport,
+        sync: &SyncResponse,
+        base_url: &str,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
         self.rebuild_runtime_bindings()?;
+        self.reconcile_deletions(sync, base_url)
+            .map_err(|(_, message)| DaemonError::Config(message))?;
         *self
             .last_sync_unix
             .lock()
@@ -2269,7 +2289,9 @@ impl DaemonState {
         &self,
         cached: &CachedBitwardenAutoSyncCreds,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
-        let (base_url, device_id, kdf_policy, sync_opts) = {
+        // Never apply a snapshot fetched before a concurrent create or delete.
+        let _write = self.vault_writes.lock().await;
+        let bw = {
             let cfg = self
                 .config
                 .read()
@@ -2289,29 +2311,13 @@ impl DaemonState {
                     "stored bitwarden auto-sync credentials belong to `{cached_url}` but bitwarden.base_url is now `{live_url}`; refusing auto-sync, run a fresh credentialed `latch vault sync`"
                 )));
             }
-            (
-                bw.base_url.clone(),
-                bw.device_identifier.clone(),
-                bw.kdf_policy(),
-                bw.sync_options(),
-            )
+            bw.clone()
         };
-
-        let mut uk_raw = STANDARD
-            .decode(&cached.user_key_b64)
-            .map_err(|_| DaemonError::Config("invalid cached user_key encoding".to_owned()))?;
-        let user_key = UserKey::from_bytes(&uk_raw)?;
-        uk_raw.zeroize();
-
-        let mut client_cfg = ClientConfig::new(base_url, device_id);
-        client_cfg.kdf_policy = kdf_policy;
-        let client = BitwardenClient::new(client_cfg)?;
-
-        // A pre-create snapshot must never be applied after a create commits.
-        let _write = self.vault_writes.lock().await;
-        let sync = client
-            .fetch_sync_with_client_credentials(&cached.client_id, &cached.client_secret)
-            .await?;
+        let bitwarden::WriteSession { sync, user_key, .. } =
+            bitwarden::WriteSession::open(&bw, cached)
+                .await
+                .map_err(|(_, message)| DaemonError::Config(message))?;
+        let sync_opts = bw.sync_options();
         let report = {
             let guard = self
                 .vault_store
@@ -2327,7 +2333,7 @@ impl DaemonState {
                 )
             })?
         };
-        self.finish_bitwarden_sync(report)
+        self.finish_bitwarden_sync(report, &sync, &bw.base_url)
     }
 
     /// Runs a rate-limited Bitwarden sync using sealed `UserKey` + API key (no master password).
@@ -2409,36 +2415,6 @@ impl DaemonState {
                 "vault is locked; unlock latchd first".to_owned(),
             ));
         }
-        let cached = self
-            .load_cached_auto_sync_creds()
-            .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?
-            .ok_or_else(|| {
-                (
-                    DecisionCode::Denied,
-                    "no sealed Bitwarden API key and UserKey in vault.sqlite; run `latch vault sync --api-client-id <id> --prompt` first".to_owned(),
-                )
-            })?;
-        let cached_url = normalize_bitwarden_base_url(&cached.server_url);
-        let live_url = normalize_bitwarden_base_url(&bw_cfg.base_url);
-        if !cached_url.is_empty() && cached_url != live_url {
-            return Err((
-                DecisionCode::Denied,
-                format!(
-                    "sealed bitwarden credentials belong to `{cached_url}` but bitwarden.base_url is now `{live_url}`; run a fresh credentialed `latch vault sync`"
-                ),
-            ));
-        }
-
-        let mut uk_raw = STANDARD.decode(&cached.user_key_b64).map_err(|_| {
-            (
-                DecisionCode::BrokerDown,
-                "invalid sealed user_key encoding".to_owned(),
-            )
-        })?;
-        let user_key = UserKey::from_bytes(&uk_raw);
-        uk_raw.zeroize();
-        let user_key = user_key.map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
-
         let bw_err = |e: BitwardenError| {
             let refused = matches!(
                 e,
@@ -2453,17 +2429,12 @@ impl DaemonState {
             };
             (code, e.to_string())
         };
-        let mut client_cfg = ClientConfig::new(&bw_cfg.base_url, &bw_cfg.device_identifier);
-        client_cfg.kdf_policy = bw_cfg.kdf_policy();
-        let mut client = BitwardenClient::new(client_cfg).map_err(bw_err)?;
-        let _ = client
-            .login_api_key(
-                &cached.client_id,
-                &SecretString::from(cached.client_secret.as_str()),
-            )
-            .await
-            .map_err(bw_err)?;
-        let sync = client.fetch_sync().await.map_err(bw_err)?;
+        let _write = self.vault_writes.lock().await;
+        let bitwarden::WriteSession {
+            client,
+            user_key,
+            sync,
+        } = self.bitwarden_write_session(&bw_cfg).await?;
         let allowed: HashSet<String> = bw_cfg.allowed_collection_ids.iter().cloned().collect();
         let report = client
             .migrate_collections_to_folder(&sync, &user_key, &allowed, folder_name)
@@ -3229,7 +3200,7 @@ impl DaemonState {
         }
         if let Some(rules) = rules {
             self.run_registry.clear();
-            self.invalidate_access();
+            self.invalidate_access(None);
             if let Ok(mut issued) = self.issued.lock() {
                 issued.retain(|_, entry| entry.static_token.is_none());
             }
@@ -3292,6 +3263,7 @@ impl DaemonState {
             }
         }
         if !removed.is_empty() || !revoke.is_empty() {
+            self.revoke_affected_runs(&mut previous, &removed, &revoke);
             previous.references.retain(|id, _| !removed.contains(id));
             table.retain_dynamic_rules(|id, _| !removed.contains(id));
             table.revoke_leases_for_caps(|id| removed.contains(id) || revoke.contains(id));
@@ -3327,9 +3299,16 @@ impl DaemonState {
     }
 
     pub fn append_audit(&self, event: AuditEvent) {
-        if let Ok(mut ledger) = self.audit.lock() {
-            let _ = ledger.append(event);
-        }
+        let _ = self.try_append_audit(event);
+    }
+
+    pub fn try_append_audit(&self, event: AuditEvent) -> Result<(), (DecisionCode, String)> {
+        self.audit
+            .lock()
+            .map_err(|_| capture_error("audit lock poisoned"))?
+            .append(event)
+            .map_err(|_| capture_error("failed to persist audit event"))?;
+        Ok(())
     }
 
     /// Handles an agent capability request:
@@ -3587,6 +3566,7 @@ impl DaemonState {
                 PendingApproval {
                     request_id: request_id.clone(),
                     kind: PendingApprovalKind::CapabilityLease,
+                    delete_snapshot: None,
                     cap_id: cap_id.clone(),
                     verb,
                     session_id: session_id.to_owned(),
@@ -3725,6 +3705,8 @@ impl DaemonState {
                     .map_err(|_| ("denied", "admin approval token lock poisoned".to_owned()))?;
                 tokens.retain(|t| !t.consumed && t.expires_at_unix > now);
                 tokens.push(AdminApprovalTokenRow {
+                    caller_uid,
+                    delete_snapshot: entry.delete_snapshot.clone(),
                     token_hash,
                     action,
                     target: target.clone(),
@@ -3930,6 +3912,8 @@ impl DaemonState {
 
     pub async fn wait_for_approval(
         &self,
+        plane: ApprovalPlane,
+        caller_uid: u32,
         request_id: &str,
         timeout_secs: u64,
     ) -> PendingResolution {
@@ -3946,6 +3930,15 @@ impl DaemonState {
                         "unknown approval request `{request_id}`"
                     ));
                 };
+                let owner = match p.kind {
+                    PendingApprovalKind::CapabilityLease => ApprovalPlane::Agent,
+                    PendingApprovalKind::AdminAction { .. } => ApprovalPlane::Admin,
+                };
+                if owner != plane || p.caller_uid != caller_uid {
+                    return PendingResolution::Denied(
+                        "approval belongs to another caller or socket".into(),
+                    );
+                }
                 match &mut p.resolution {
                     PendingResolution::Pending => {
                         let remaining_ms = p
@@ -4183,7 +4176,7 @@ impl DaemonState {
         let result = self.run_vault_exec(&mut op).await;
         let decision = match &result {
             Ok(ExecRelease::Pending { .. }) => DecisionCode::NeedsApproval,
-            Ok(ExecRelease::Ready(_)) => DecisionCode::Ok,
+            Ok(ExecRelease::Ready(..)) => DecisionCode::Ok,
             Err((code, _)) => *code,
         };
         self.append_audit(AuditEvent {
@@ -4235,11 +4228,14 @@ impl DaemonState {
                             latch_vault::ResolvePurpose::Run,
                         )
                         .await?;
-                    return Ok(ExecRelease::Ready(single_exec_value(
-                        op.req.env_var,
-                        value.as_str().into(),
-                        field != "username",
-                    )));
+                    return Ok(ExecRelease::Ready(
+                        single_exec_value(
+                            op.req.env_var,
+                            value.as_str().into(),
+                            field != "username",
+                        ),
+                        Some(op.cap_id.clone()),
+                    ));
                 }
                 VaultExecStep::Refresh => {
                     self.refresh_browser_cache(Duration::from_secs(6)).await;
@@ -4273,7 +4269,15 @@ impl DaemonState {
                         }
                     };
                     let resolution = match op.req.wait_timeout_secs {
-                        Some(timeout) => self.wait_for_approval(&request_id, timeout).await,
+                        Some(timeout) => {
+                            self.wait_for_approval(
+                                ApprovalPlane::Agent,
+                                op.uid,
+                                &request_id,
+                                timeout,
+                            )
+                            .await
+                        }
                         None => PendingResolution::Pending,
                     };
                     match resolution {
@@ -4300,7 +4304,9 @@ impl DaemonState {
                     tokio::time::sleep(wait).await;
                     phase = VaultExecPhase::TotpReady(pending);
                 }
-                VaultExecStep::Complete(exec) => return Ok(ExecRelease::Ready(exec)),
+                VaultExecStep::Complete(exec) => {
+                    return Ok(ExecRelease::Ready(exec, Some(op.cap_id.clone())));
+                }
             }
         }
     }
@@ -5137,6 +5143,44 @@ impl DaemonState {
                             }
                         }
                     }
+                    if let Some(config) = &selected.totp {
+                        if let Some(wait) = totp_wait(config, unix_seconds()) {
+                            let mut revoked = self
+                                .watch_fill(Some(&vault), req.item_id)
+                                .map_err(|(_, message)| broker_error(req.id, &message))?;
+                            tokio::select! {
+                                _ = revoked.changed() => return Err(fill_err(req.id, FillFailureCode::Denied, None, "TOTP fill revoked")),
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                            let slot = self
+                                .vault_store
+                                .lock()
+                                .map_err(|_| broker_error(req.id, "vault lock poisoned"))?;
+                            let store = slot
+                                .as_ref()
+                                .and_then(|store| store.lock().ok())
+                                .ok_or_else(|| vault_locked(req.id))?;
+                            if store
+                                .get_neutral_item(&vault, req.item_id)
+                                .map_err(|_| broker_error(req.id, "cannot recheck TOTP item"))?
+                                .is_none()
+                            {
+                                return Err(fill_err(
+                                    req.id,
+                                    FillFailureCode::Denied,
+                                    None,
+                                    "TOTP item removed",
+                                ));
+                            }
+                        }
+                        selected.response.values.totp =
+                            Some(config.generate_at(unix_seconds()).map_err(|_| {
+                                broker_error(req.id, "failed generating TOTP code")
+                            })?);
+                    }
+                    live.check(self).map_err(|(_, message)| {
+                        fill_err(req.id, FillFailureCode::Denied, None, &message)
+                    })?;
                     return Ok((*selected, event));
                 }
                 BrowserStep::Refresh => {
@@ -5186,7 +5230,15 @@ impl DaemonState {
                         }
                     };
                     let resolution = match req.wait_timeout_secs {
-                        Some(secs) => self.wait_for_approval(&request_id, secs).await,
+                        Some(secs) => {
+                            self.wait_for_approval(
+                                ApprovalPlane::Agent,
+                                req.caller_uid,
+                                &request_id,
+                                secs,
+                            )
+                            .await
+                        }
                         None => PendingResolution::Pending,
                     };
                     match resolution {
@@ -5245,12 +5297,7 @@ impl DaemonState {
             form: &req.form_action_origin,
         };
         let result = self.resolve_browser_request(request).await;
-        let (
-            SelectedFill {
-                mut response, totp, ..
-            },
-            audit,
-        ) = match result {
+        let (SelectedFill { mut response, .. }, audit) = match result {
             Ok(success) => success,
             Err(mut err) => {
                 if err.code == FillFailureCode::NoTotp
@@ -5289,21 +5336,6 @@ impl DaemonState {
                 return ResolveFillResponse::Err(err);
             }
         };
-        if let Some(config) = totp {
-            if let Some(wait) = totp_wait(&config, unix_seconds()) {
-                tokio::time::sleep(wait).await;
-                if self.is_locked() {
-                    return ResolveFillResponse::Err(vault_locked(&req.id));
-                }
-            }
-            let Ok(code) = config.generate_at(unix_seconds()) else {
-                return ResolveFillResponse::Err(broker_error(
-                    &req.id,
-                    "failed generating TOTP code",
-                ));
-            };
-            response.values.totp = Some(code);
-        }
         let values = &response.values;
         response
             .scrub_values
@@ -5550,7 +5582,7 @@ impl DaemonState {
         if cfg.effective_vault_backend() == VaultBackend::Bitwarden {
             return Err((
                 DecisionCode::Denied,
-                "forbidden: local secret mutations are disabled on bitwarden backend".to_owned(),
+                "local secret mutations are disabled on Bitwarden. Use `latch vault delete <ITEM_ID>`".to_owned(),
             ));
         }
 
@@ -5606,6 +5638,7 @@ impl DaemonState {
             resolved
         };
 
+        self.invalidate_access(Some((LEGACY_STORE_VAULT, &target_id)));
         self.rebuild_runtime_bindings()
             .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
 
@@ -5670,6 +5703,21 @@ impl DaemonState {
         action: DestructiveAction,
         target: String,
     ) -> Result<(String, i64), (DecisionCode, String)> {
+        if action.requires_daemon_target() {
+            return Err(capture_denied(
+                "use AdminRequest::VaultDelete for this action",
+            ));
+        }
+        self.begin_admin_approval(caller_uid, action, target, None)
+    }
+
+    fn begin_admin_approval(
+        self: &Arc<Self>,
+        caller_uid: u32,
+        action: DestructiveAction,
+        target: String,
+        delete_snapshot: Option<vault_delete::Snapshot>,
+    ) -> CaptureResult<(String, i64)> {
         if target.trim().is_empty() {
             return Err((
                 DecisionCode::Denied,
@@ -5702,7 +5750,7 @@ impl DaemonState {
             id: cap_id.clone(),
             verb: "admin".to_owned(),
             target: target.clone(),
-            methods: Vec::new(),
+            methods: action.approval_methods(),
             lease_ttl_secs: 120,
             max_uses: 1,
         };
@@ -5743,6 +5791,7 @@ impl DaemonState {
                 request_id.clone(),
                 PendingApproval {
                     request_id: request_id.clone(),
+                    delete_snapshot,
                     kind: PendingApprovalKind::AdminAction {
                         action,
                         target: target.clone(),
@@ -5756,7 +5805,7 @@ impl DaemonState {
                     lease_ttl_secs: 120,
                     max_uses: Some(1),
                     target_scope: Some(target.clone()),
-                    methods: Vec::new(),
+                    methods: action.approval_methods(),
                     binding: None,
                     resolution: PendingResolution::Pending,
                     guidance: None,
@@ -5788,10 +5837,14 @@ impl DaemonState {
 
     pub async fn wait_for_admin_approval(
         &self,
+        caller_uid: u32,
         request_id: &str,
         timeout_secs: u64,
     ) -> Result<(String, String), (DecisionCode, String)> {
-        match self.wait_for_approval(request_id, timeout_secs).await {
+        match self
+            .wait_for_approval(ApprovalPlane::Admin, caller_uid, request_id, timeout_secs)
+            .await
+        {
             PendingResolution::AdminApproved {
                 approval_token: Some(tok),
                 approving_key_id,
@@ -5823,6 +5876,23 @@ impl DaemonState {
         expected_action: DestructiveAction,
         expected_target: &str,
     ) -> Result<String, (DecisionCode, String)> {
+        self.consume_bound_admin_approval(
+            caller_uid,
+            approval_token,
+            expected_action,
+            expected_target,
+            None,
+        )
+    }
+
+    fn consume_bound_admin_approval(
+        &self,
+        caller_uid: u32,
+        approval_token: &str,
+        expected_action: DestructiveAction,
+        expected_target: &str,
+        snapshot: Option<&vault_delete::Snapshot>,
+    ) -> CaptureResult<String> {
         if approval_token.is_empty() {
             return Err((
                 DecisionCode::Denied,
@@ -5871,7 +5941,11 @@ impl DaemonState {
                     "admin approval token has expired".to_owned(),
                 ));
             }
-            if row.action != expected_action || row.target != expected_target {
+            if row.caller_uid != caller_uid
+                || row.action != expected_action
+                || row.target != expected_target
+                || row.delete_snapshot.as_ref() != snapshot
+            {
                 return Err((
                     DecisionCode::Denied,
                     "admin approval token does not match requested action or target".to_owned(),
@@ -6166,6 +6240,8 @@ struct AppliedDynamicPolicy {
     generation: [u8; 32],
     providers: [u8; 32],
     references: HashMap<CapId, access::ReferencePolicy>,
+    // Published grants can outlive the leases spent on env fields.
+    runs: HashMap<String, HashSet<CapId>>,
 }
 
 // Compare the same fields when reconciling leases and when continuing a
@@ -6193,6 +6269,7 @@ impl AppliedDynamicPolicy {
             generation: Sha256::digest(bytes).into(),
             providers: Sha256::digest(providers).into(),
             references: HashMap::new(),
+            runs: HashMap::new(),
         })
     }
 }
@@ -6978,7 +7055,10 @@ impl DaemonState {
         else {
             return Ok(false);
         };
-        match self.wait_for_approval(request_id, timeout).await {
+        match self
+            .wait_for_approval(ApprovalPlane::Agent, caller.uid, request_id, timeout)
+            .await
+        {
             PendingResolution::Approved {
                 lease_token: Some(token),
                 ..

@@ -104,8 +104,12 @@ pub(super) enum ReferencePolicy {
         items: Vec<(String, String)>,
         origin: Option<String>,
     },
-    Inject,
-    Credential,
+    Inject {
+        items: Vec<(String, String)>,
+    },
+    Credential {
+        items: Vec<(String, String)>,
+    },
 }
 
 impl ReferencePolicy {
@@ -125,11 +129,11 @@ impl ReferencePolicy {
                 origin: Some(_), ..
             } => cfg.daemon.default_adhoc_route_tier,
             Self::Run { origin: None, .. } => cfg.daemon.default_vault_exec_tier,
-            Self::Inject => match cfg.daemon.default_inject_file_tier {
+            Self::Inject { .. } => match cfg.daemon.default_inject_file_tier {
                 ApprovalTier::Auto | ApprovalTier::SignedApproval => ApprovalTier::SignedApproval,
                 ApprovalTier::Deny => ApprovalTier::Deny,
             },
-            Self::Credential => cfg.daemon.default_credential_helper_tier,
+            Self::Credential { .. } => cfg.daemon.default_credential_helper_tier,
         }
     }
 
@@ -139,7 +143,14 @@ impl ReferencePolicy {
         rows: &HashMap<(&str, &str), &VaultItem>,
     ) -> ApprovalTier {
         let mut tier = self.floor(cfg);
-        if let Self::Run { items, origin } = self {
+        if let Self::Inject { items } | Self::Credential { items } = self {
+            if items
+                .iter()
+                .any(|(vault, id)| !rows.contains_key(&(vault.as_str(), id.as_str())))
+            {
+                return ApprovalTier::Deny;
+            }
+        } else if let Self::Run { items, origin } = self {
             for (vault, id) in items {
                 if service(cfg, vault, id) {
                     return ApprovalTier::Deny;
@@ -390,7 +401,11 @@ impl<'a> Access<'a> {
                 let Some(wait) = self.caller.wait_timeout_secs else {
                     return Err(Failure::Pending(request_id, expires_at));
                 };
-                match self.state.wait_for_approval(&request_id, wait).await {
+                match self
+                    .state
+                    .wait_for_approval(ApprovalPlane::Agent, self.caller.uid, &request_id, wait)
+                    .await
+                {
                     PendingResolution::Approved {
                         lease,
                         lease_token: Some(token),
@@ -441,7 +456,7 @@ impl<'a> Access<'a> {
         items: &[(String, String, String)],
         policy: ReferencePolicy,
     ) -> AccessResult<()> {
-        let inject = matches!(policy, ReferencePolicy::Inject);
+        let inject = matches!(policy, ReferencePolicy::Inject { .. });
         let tier = policy.floor(&self.cfg);
         let prefix = if inject {
             "latch.inject."
@@ -543,8 +558,27 @@ impl<'a> Access<'a> {
             .map(PreparedField::identity)
             .collect::<Vec<_>>();
         items.sort();
-        self.reveal("inject", target, &items, ReferencePolicy::Inject)
-            .await?;
+        let mirrored = items
+            .iter()
+            .filter(|(vault, _, _)| {
+                registry.get(vault).is_some_and(|provider| {
+                    provider.capabilities().storage_mode == latch_vault::VaultStorageMode::Mirrored
+                })
+            })
+            .map(|(vault, id, _)| {
+                (
+                    canonical_store_vault(&self.cfg, vault).to_owned(),
+                    id.clone(),
+                )
+            })
+            .collect();
+        self.reveal(
+            "inject",
+            target,
+            &items,
+            ReferencePolicy::Inject { items: mirrored },
+        )
+        .await?;
         for field in fields.values_mut() {
             field.fetch_live(&registry, ResolvePurpose::Inject).await?;
         }
@@ -650,7 +684,12 @@ impl<'a> Access<'a> {
             "credential_helper",
             target,
             std::slice::from_ref(&id),
-            ReferencePolicy::Credential,
+            ReferencePolicy::Credential {
+                items: vec![(
+                    canonical_store_vault(&self.cfg, &id.0).to_owned(),
+                    id.1.clone(),
+                )],
+            },
         )
         .await?;
         self.remember(&format!("credential:{}", id.1), &secret)?;

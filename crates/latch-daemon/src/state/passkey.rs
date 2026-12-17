@@ -67,7 +67,10 @@ impl DaemonState {
                 }
                 RequestOutcome::Pending { request_id, .. } => {
                     let result = match req.wait_timeout_secs {
-                        Some(wait) => self.wait_for_approval(&request_id, wait).await,
+                        Some(wait) => {
+                            self.wait_for_approval(ApprovalPlane::Agent, uid, &request_id, wait)
+                                .await
+                        }
                         None => PendingResolution::Pending,
                     };
                     match result {
