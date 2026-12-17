@@ -50,9 +50,10 @@ pub use rpc::{
     BackupMaterial, BitwardenSyncCredentials, CaptureSummary, DecisionCode, DestructiveAction,
     EnvRefSpec, HandoverBackupTargetSummary, HandoverManifest, HttpRunMode, InjectTarget,
     InjectTargetError, MigratedCipherSummary, ProtocolError, RedactedCredential, RedactedExecEnv,
-    RedactedInjectValues, RunOpenedPayload, UnlockMaterial, VaultItemKind, VaultItemListEntry,
-    VaultItemSummary, decode_ndjson_line, decode_ndjson_line_with_limit, encode_ndjson_line,
-    encode_ndjson_line_with_limit, format_latch_error,
+    RedactedInjectValues, RunOpenedPayload, UnlockMaterial, VaultDeleteOutcome, VaultDeletePlan,
+    VaultDeleteResult, VaultItemKind, VaultItemListEntry, VaultItemSummary, decode_ndjson_line,
+    decode_ndjson_line_with_limit, encode_ndjson_line, encode_ndjson_line_with_limit,
+    format_latch_error,
 };
 pub use vault_exec::{
     VAULT_EXEC_PROTOCOL_VERSION, VaultExecError, VaultExecListItem, VaultExecOp, VaultExecRequest,

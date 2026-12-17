@@ -403,7 +403,7 @@ Validation invariants:
 - `nonce` and `host.machineId` decode to exactly `32` bytes via unpadded base64url.
 - `issuedAt >= 0`, `expiresAt > issuedAt`, and `expiresAt - issuedAt <= 300`.
 - `brokerKeyId` and every entry in `keyIds` are valid 22-character key IDs; `keyIds` is non-empty, strictly ascending, and deduplicated.
-- `capability.verb` accepts any of the 10 `CapVerb` values as well as `"admin"` for destructive administrative operations (profile destruction, backup purge or prune, and handover export).
+- `capability.verb` accepts any of the 10 `CapVerb` values as well as `"admin"` for destructive administrative operations on `admin.sock`: profile destruction (`latch.admin.destroy_profile`), backup purge (`latch.admin.purge_backups`), backup prune (`latch.admin.prune_backups`), handover export (`latch.admin.handover_export`), soft deletion of a remote vault item to Trash (`latch.admin.vault_trash` with `methods: ["trash"]`), and permanent deletion of a remote vault item (`latch.admin.vault_purge` with `methods: ["permanent_delete"]`). These operations reuse the existing `approval-v1` and `audit-v1` wire schemas without breaking changes, and `agent-v1` never exposes them.
 - `capability.leaseTtlSecs >= 1`, `capability.maxUses >= 1`, and `capability.methods` contains no empty strings.
 - Decoding re-serializes the parsed struct and requires byte-for-byte equality with the input bytes.
 
@@ -517,7 +517,7 @@ Vault providers separate secret storage from policy through closed dispatch (`Va
 
 - **`Mirrored` (`local`, `bitwarden`):** Decrypted items are stored in Latch's local XAES-256-GCM SQLite store using neutral v2 AAD authentication (`aad_version = 2`, authenticating `vault_id`, `kind`, `browser_fillable`, and opaque `provider_meta` bytes). No two mirrored providers may share one store vault.
   - `local`: Built-in encrypted SQLite vault with no external dependencies.
-  - `bitwarden`: Native Bitwarden and Vaultwarden v1/v2 sync client with provider-scoped collection and folder allowlists.
+  - `bitwarden`: Native Bitwarden and Vaultwarden v1/v2 sync client with provider-scoped collection and folder allowlists, plus `admin.sock`-only remote deletion (`vault_delete`) scoped to personal Login and Secure Note items inside `allowed_folder_ids`.
 - **`Live` (`deadbolt`, `exec`):** Queried on demand without copying values into Latch's SQLite store. Bulk export (`list_items`, `get_item`) and broker-side writes are refused with `unsupported`.
   - `deadbolt`: Live adapter over a local Deadbolt daemon socket (`daemon.sock`).
   - `exec`: Live adapter over an administrator-configured helper program speaking `vault-exec-v1`.

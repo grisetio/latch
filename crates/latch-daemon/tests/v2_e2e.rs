@@ -15,6 +15,7 @@ use latch_crypto::kdf::{
 };
 use latch_crypto::store::{VaultMasterKey, VaultStore};
 use latch_daemon::elevation::build_capability_approval_payload;
+use latch_daemon::state::ApprovalPlane;
 use latch_daemon::{
     AuthScheme, BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonHandle, DaemonSection,
     ElevationSocketRequest, ElevationSocketResult, LatchDaemon, VaultBackend, VaultConfig,
@@ -492,7 +493,15 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
     };
 
     // Wait for mock relay to sign and deliver the hardware approval
-    let _ = daemon.state().wait_for_approval(&req_id, 10).await;
+    let _ = daemon
+        .state()
+        .wait_for_approval(
+            ApprovalPlane::Agent,
+            latch_platform::current_uid(),
+            &req_id,
+            10,
+        )
+        .await;
 
     // Verify approval payload: host.name has `[work]` profile label and target has `via samsonite.com`!
     {
@@ -709,7 +718,15 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         fill_as(sock, "sess-a", login, "item-a", &["username"], 0x61).await?,
         "first fill",
     )?;
-    let _ = daemon.state().wait_for_approval(&req_id, 10).await;
+    let _ = daemon
+        .state()
+        .wait_for_approval(
+            ApprovalPlane::Agent,
+            latch_platform::current_uid(),
+            &req_id,
+            10,
+        )
+        .await;
     {
         let obs = observed.lock().await;
         assert_eq!(obs.len(), 1);
@@ -766,7 +783,10 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
     .collect();
     assert_eq!(fresh_ids.len(), 5);
     for id in [&other_origin, &other_item, &other_session, &other_nonce] {
-        let _ = daemon.state().wait_for_approval(id, 10).await;
+        let _ = daemon
+            .state()
+            .wait_for_approval(ApprovalPlane::Agent, latch_platform::current_uid(), id, 10)
+            .await;
     }
     assert_eq!(observed.lock().await.len(), 5);
 
@@ -796,7 +816,15 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         "101st fill",
     )?;
     assert!(!fresh_ids.contains(&renewal));
-    let _ = daemon.state().wait_for_approval(&renewal, 10).await;
+    let _ = daemon
+        .state()
+        .wait_for_approval(
+            ApprovalPlane::Agent,
+            latch_platform::current_uid(),
+            &renewal,
+            10,
+        )
+        .await;
     {
         let obs = observed.lock().await;
         assert_eq!(obs.len(), 6);
@@ -821,7 +849,15 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         .await?,
         "static fill",
     )?;
-    let _ = daemon.state().wait_for_approval(&static_req, 10).await;
+    let _ = daemon
+        .state()
+        .wait_for_approval(
+            ApprovalPlane::Agent,
+            latch_platform::current_uid(),
+            &static_req,
+            10,
+        )
+        .await;
     {
         let obs = observed.lock().await;
         let last = obs.last().ok_or("missing static payload")?;
@@ -1078,6 +1114,8 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
     {
         let mut g = bw_state.lock().await;
         g.sync_response.ciphers.push(SyncCipher {
+            reprompt: 0,
+            attachments: Vec::new(),
             id: "bw-samsonite-new".to_owned(),
             cipher_type: 1,
             revision_date: "2026-12-11T05:00:00Z".to_owned(),
@@ -1856,7 +1894,15 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
             return Err(format!("expected NeedsApproval, got Ok({ok:?})").into());
         }
     };
-    let _ = daemon.state().wait_for_approval(&req_id, 10).await;
+    let _ = daemon
+        .state()
+        .wait_for_approval(
+            ApprovalPlane::Agent,
+            latch_platform::current_uid(),
+            &req_id,
+            10,
+        )
+        .await;
     {
         let obs = observed.lock().await;
         let last = obs.last().ok_or("missing observed payload")?;
@@ -2205,6 +2251,8 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
                     },
                 ],
                 ciphers: vec![SyncCipher {
+                    reprompt: 0,
+                    attachments: Vec::new(),
                     id: cipher_id.to_owned(),
                     cipher_type: 1,
                     revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -4035,6 +4083,8 @@ fn personal_sync_cipher(
         None => Vec::new(),
     };
     Ok(SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: id.to_owned(),
         cipher_type,
         revision_date: "2026-12-11T09:00:00Z".to_owned(),
@@ -4091,6 +4141,8 @@ async fn bitwarden_personal_logins_opt_in_sync_auto_sync_and_origin_matching() -
     )?;
 
     let org_login = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "org-agents".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T08:00:00Z".to_owned(),
@@ -4500,6 +4552,8 @@ fn org_v1_cipher(
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
     Ok(SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: item.id.to_owned(),
         cipher_type: item.cipher_type,
         revision_date: "2026-12-11T10:00:00Z".to_owned(),
@@ -6336,7 +6390,9 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
     )?;
     set_default(ApprovalTier::Deny)?;
     assert!(matches!(
-        state.wait_for_approval(&pending, 1).await,
+        state
+            .wait_for_approval(ApprovalPlane::Agent, 42, &pending, 1)
+            .await,
         latch_daemon::state::PendingResolution::Expired
     ));
     assert!(
@@ -6372,7 +6428,9 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
     state.store_vault_item(&make("auto", &[(tier, "deny")]))?;
     assert_eq!(active_tier()?, None);
     assert!(matches!(
-        state.wait_for_approval(&pending, 1).await,
+        state
+            .wait_for_approval(ApprovalPlane::Agent, 42, &pending, 1)
+            .await,
         latch_daemon::state::PendingResolution::Expired
     ));
     for id in ["latch.capture.save.item", "latch.capture.exec.item"] {
@@ -6388,3 +6446,6 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
 
 #[path = "v2_e2e/standard.rs"]
 mod standard;
+
+#[path = "v2_e2e/vault_delete.rs"]
+mod vault_delete;

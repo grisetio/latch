@@ -938,6 +938,69 @@ pub struct VaultItemListEntry {
     pub vault_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultDeleteOutcome {
+    Trashed,
+    PermanentlyDeleted,
+    AlreadyTrashed,
+    AlreadyDeletedRemotely,
+    Reconciled,
+}
+
+/// Value-free preview returned by `AdminRequest::VaultDelete` with `dry_run: true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultDeletePlan {
+    pub item_id: String,
+    pub vault_id: String,
+    pub name: String,
+    // AdminResponsePayload uses `kind` as its tag in the same JSON object.
+    #[serde(rename = "item_kind")]
+    pub kind: VaultItemKind,
+    pub cipher_type: u8,
+    pub folder_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    pub revision_date: String,
+    pub already_trashed: bool,
+    pub attachment_count: usize,
+    pub has_oauth_overlay: bool,
+    pub permanent: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_bindings: Vec<String>,
+    pub projected_item_count: usize,
+    pub backup_min_items: usize,
+    pub approval_cap_id: String,
+    pub approval_target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Value-free result returned by `AdminRequest::VaultDelete` on completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultDeleteResult {
+    pub item_id: String,
+    pub vault_id: String,
+    pub name: String,
+    // AdminResponsePayload uses `kind` as its tag in the same JSON object.
+    #[serde(rename = "item_kind")]
+    pub kind: VaultItemKind,
+    pub folder_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
+    pub permanent: bool,
+    pub outcome: VaultDeleteOutcome,
+    pub mutated: bool,
+    pub local_mirror_evicted: bool,
+    pub oauth_overlay_evicted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_bindings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approving_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Destructive or high-impact administrative actions gated by Tier 3 hardware-signed approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -946,6 +1009,8 @@ pub enum DestructiveAction {
     PurgeBackups,
     PruneBackups,
     HandoverExport,
+    TrashVaultItem,
+    PurgeVaultItem,
 }
 
 impl DestructiveAction {
@@ -955,6 +1020,8 @@ impl DestructiveAction {
             Self::PurgeBackups => "latch.admin.purge_backups",
             Self::PruneBackups => "latch.admin.prune_backups",
             Self::HandoverExport => "latch.admin.handover_export",
+            Self::TrashVaultItem => "latch.admin.vault_trash",
+            Self::PurgeVaultItem => "latch.admin.vault_purge",
         }
     }
 
@@ -964,6 +1031,27 @@ impl DestructiveAction {
             Self::PurgeBackups => "purge_backups",
             Self::PruneBackups => "prune_backups",
             Self::HandoverExport => "handover_export",
+            Self::TrashVaultItem => "trash_vault_item",
+            Self::PurgeVaultItem => "purge_vault_item",
+        }
+    }
+
+    /// Returns true when the daemon itself must compute the signed approval target from
+    /// authoritative state rather than accepting a caller-supplied target in
+    /// `AdminRequest::RequestAdminApproval`.
+    pub const fn requires_daemon_target(self) -> bool {
+        matches!(self, Self::TrashVaultItem | Self::PurgeVaultItem)
+    }
+
+    /// Approval `methods` list for this destructive action (empty for legacy actions).
+    pub fn approval_methods(self) -> Vec<String> {
+        match self {
+            Self::TrashVaultItem => vec!["trash".to_owned()],
+            Self::PurgeVaultItem => vec!["permanent_delete".to_owned()],
+            Self::DestroyProfile
+            | Self::PurgeBackups
+            | Self::PruneBackups
+            | Self::HandoverExport => Vec::new(),
         }
     }
 }
@@ -1131,6 +1219,21 @@ pub enum AdminRequest {
     SecretDelete {
         id_or_name: String,
     },
+    VaultDelete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<String>,
+        item_id: String,
+        #[serde(default)]
+        permanent: bool,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default)]
+        retire_denied: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_timeout_secs: Option<u64>,
+    },
     MigrateCollectionsToFolder {
         folder_name: String,
     },
@@ -1269,6 +1372,24 @@ impl fmt::Debug for AdminRequest {
                 .debug_struct("SecretDelete")
                 .field("id_or_name", id_or_name)
                 .finish(),
+            Self::VaultDelete {
+                vault_id,
+                item_id,
+                permanent,
+                dry_run,
+                retire_denied,
+                approval_token,
+                wait_timeout_secs,
+            } => f
+                .debug_struct("VaultDelete")
+                .field("vault_id", vault_id)
+                .field("item_id", item_id)
+                .field("permanent", permanent)
+                .field("dry_run", dry_run)
+                .field("retire_denied", retire_denied)
+                .field("has_approval_token", &approval_token.is_some())
+                .field("wait_timeout_secs", wait_timeout_secs)
+                .finish(),
             Self::MigrateCollectionsToFolder { folder_name } => f
                 .debug_struct("MigrateCollectionsToFolder")
                 .field("folder_name", folder_name)
@@ -1326,6 +1447,8 @@ pub enum AdminResponsePayload {
     SecretDeleted {
         item_id: String,
     },
+    VaultDeletePlan(VaultDeletePlan),
+    VaultDeleted(VaultDeleteResult),
     MigratedToFolder {
         folder_id: String,
         folder_name: String,
@@ -1373,6 +1496,8 @@ impl fmt::Debug for AdminResponsePayload {
                 .debug_struct("SecretDeleted")
                 .field("item_id", item_id)
                 .finish(),
+            Self::VaultDeletePlan(plan) => f.debug_tuple("VaultDeletePlan").field(plan).finish(),
+            Self::VaultDeleted(result) => f.debug_tuple("VaultDeleted").field(result).finish(),
             Self::MigratedToFolder {
                 folder_id,
                 folder_name,

@@ -195,6 +195,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 1: v1 browser_fillable login + TOTP + passkey
     let cipher_console = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-console".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -237,6 +239,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 2: v1 NON-browser_fillable item for same origin (must be rejected on browser.sock)
     let cipher_nonfillable = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-nonfillable".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -277,6 +281,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
     let (api_key, api_data) =
         encrypt_v2_data_envelope(&org_v2, b"bw-api-token", &serde_json::to_vec(&api_v2_json)?)?;
     let cipher_api = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-api-token".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -311,6 +317,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
         &serde_json::to_vec(&t2_v2_json)?,
     )?;
     let cipher_tier2 = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-tier2-token".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -328,6 +336,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 5: OCI RSA key
     let cipher_oci = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-oci-key".to_owned(),
         cipher_type: 2,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -345,6 +355,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 6: AWS credentials
     let cipher_aws = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-aws-creds".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -368,6 +380,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 7: GitHub App RSA private key
     let cipher_gh = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-gh-app".to_owned(),
         cipher_type: 2,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -385,6 +399,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 8: Tailscale OAuth client_id + client_secret
     let cipher_ts = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-ts-oauth".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -408,6 +424,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 9: Hybrid PQ SSH key (`ssh-mldsa44-ed25519`)
     let cipher_ssh = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-ssh-pq".to_owned(),
         cipher_type: 2,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),
@@ -425,6 +443,8 @@ async fn spawn_mock_bitwarden() -> Result<MockBwArtifacts, Box<dyn std::error::E
 
     // Cipher 10: Out-of-scope personal secret (MUST NOT BE SYNCED!)
     let cipher_private = SyncCipher {
+        reprompt: 0,
+        attachments: Vec::new(),
         id: "bw-personal-out-of-scope".to_owned(),
         cipher_type: 1,
         revision_date: "2026-12-11T00:00:00Z".to_owned(),

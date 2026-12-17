@@ -19,10 +19,11 @@ use latch_daemon::{BackupKeyMode, DaemonConfig, VaultBackend};
 use latch_platform::paths::{ProfilePaths, resolve_client_socket};
 use latch_policy::AuditLedger;
 use latch_protocol::{
-    AdminRequest, AdminResponsePayload, AgentRequest, AgentResponse, AgentResponsePayload,
-    ApprovalTier, BackupMaterial, BitwardenSyncCredentials, BrowserFillState, CapId, CapVerb,
-    CaptureSummary, DEFAULT_SESSION_ENV_VARS, DecisionCode, HttpRunMode, OriginItemSummary,
-    UnlockMaterial, VaultItemKind, VaultItemListEntry, format_latch_error,
+    AdminRequest, AdminResponse, AdminResponsePayload, AgentRequest, AgentResponse,
+    AgentResponsePayload, ApprovalTier, BackupMaterial, BitwardenSyncCredentials, BrowserFillState,
+    CapId, CapVerb, CaptureSummary, DEFAULT_SESSION_ENV_VARS, DecisionCode, HttpRunMode,
+    OriginItemSummary, UnlockMaterial, VaultDeleteOutcome, VaultDeletePlan, VaultDeleteResult,
+    VaultItemKind, VaultItemListEntry, format_latch_error,
 };
 use profile::{DEFAULT_PROFILE, ProfileCreateArgs};
 use std::collections::BTreeMap;
@@ -725,6 +726,40 @@ enum VaultCommands {
     /// re-encrypted inside latchd with the sealed UserKey (non-destructive, idempotent, value-free output).
     MigrateToFolder {
         folder_name: String,
+    },
+    /// Move one Bitwarden item to Trash (or purge it with `--permanent`) after a hardware-signed
+    /// approval bound to the exact item. Output is value-free; `--dry-run` previews the plan.
+    Delete {
+        /// Exact Bitwarden cipher ID (from `latch items`); names are never resolved.
+        #[arg(value_name = "ITEM_ID")]
+        item_id: String,
+        /// Vault that owns ITEM_ID, when several vaults hold the same item ID.
+        #[arg(long, value_name = "VAULT_ID")]
+        vault: Option<String>,
+        /// Purge the item instead of moving it to Trash (works on already-trashed items).
+        #[arg(long)]
+        permanent: bool,
+        /// Allow deleting an item whose only configured bindings are `approval_tier = "deny"` static capabilities.
+        #[arg(long)]
+        retire_denied: bool,
+        /// Print the value-free deletion plan and exact approval target; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Wait inline up to SECS for the hardware approval (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "300",
+            value_name = "SECS"
+        )]
+        wait: Option<u64>,
+        /// Pending admin approval request ID to wait on and consume in-process without printing a raw token.
+        #[arg(long, value_name = "REQUEST_ID", conflicts_with_all = ["approval_token", "dry_run"])]
+        request_id: Option<String>,
+        /// Single-use admin approval token for this exact deletion (from `wait_admin_approval` on admin.sock).
+        #[arg(long, value_name = "TOKEN")]
+        approval_token: Option<String>,
     },
 }
 
@@ -1645,6 +1680,79 @@ fn dispatch(cmd: Commands, ctx: &DispatchContext<'_>) -> u8 {
                 }
                 VaultCommands::MigrateToFolder { folder_name } => {
                     AdminRequest::MigrateCollectionsToFolder { folder_name }
+                }
+                VaultCommands::Delete {
+                    item_id,
+                    vault,
+                    permanent,
+                    retire_denied,
+                    dry_run,
+                    wait,
+                    request_id,
+                    approval_token,
+                } => {
+                    let rerun =
+                        vault_delete_rerun(&item_id, vault.as_deref(), permanent, retire_denied);
+                    let (resolved_token, wait_timeout_secs) = if let Some(rid) = request_id {
+                        let timeout_secs = wait.unwrap_or(120).clamp(1, MAX_WAIT_SECS);
+                        let wait_resp = match send_admin_request(
+                            admin_sock,
+                            AdminRequest::WaitAdminApproval {
+                                request_id: rid,
+                                timeout_secs,
+                            },
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => return fail_broker_down(&e.to_string()),
+                        };
+                        match (wait_resp.code, wait_resp.payload) {
+                            (
+                                DecisionCode::Ok,
+                                Some(AdminResponsePayload::AdminApprovalGranted {
+                                    approval_token,
+                                    ..
+                                }),
+                            ) => (Some(approval_token), None),
+                            (DecisionCode::Ok, _) => {
+                                eprintln!(
+                                    "latch: unexpected reply while waiting for admin approval"
+                                );
+                                return EXIT_ERROR;
+                            }
+                            (code, _) => {
+                                if json_mode {
+                                    print_json(&AdminResponse {
+                                        v: wait_resp.v,
+                                        id: wait_resp.id,
+                                        ok: wait_resp.ok,
+                                        code: wait_resp.code,
+                                        message: wait_resp.message.clone(),
+                                        details: wait_resp.details,
+                                        payload: None,
+                                    });
+                                }
+                                return admin_decision_exit_code(
+                                    code,
+                                    wait_resp.message.as_deref().map(terminal_safe).as_deref(),
+                                );
+                            }
+                        }
+                    } else {
+                        (approval_token, wait.map(|s| s.clamp(1, MAX_WAIT_SECS)))
+                    };
+                    let req = AdminRequest::VaultDelete {
+                        vault_id: vault,
+                        item_id,
+                        permanent,
+                        dry_run,
+                        retire_denied,
+                        approval_token: resolved_token,
+                        wait_timeout_secs,
+                    };
+                    return match send_admin_request(admin_sock, req) {
+                        Ok(resp) => report_vault_delete(&resp, json_mode, &rerun),
+                        Err(e) => fail_broker_down(&e.to_string()),
+                    };
                 }
             };
             let resp = match send_admin_request(admin_sock, req) {
@@ -2617,6 +2725,197 @@ fn report_action_refusal(resp: &AgentResponse, json_mode: bool, retry: &str) -> 
     EXIT_DENIED
 }
 
+/// The command that re-requests this deletion, quoted in approval guidance.
+fn vault_delete_rerun(
+    item_id: &str,
+    vault: Option<&str>,
+    permanent: bool,
+    retire_denied: bool,
+) -> String {
+    let mut cmd = format!("latch vault delete {}", terminal_safe(item_id));
+    if let Some(vault) = vault {
+        cmd.push_str(" --vault ");
+        cmd.push_str(&terminal_safe(vault));
+    }
+    if permanent {
+        cmd.push_str(" --permanent");
+    }
+    if retire_denied {
+        cmd.push_str(" --retire-denied");
+    }
+    cmd
+}
+
+/// Prints a `latch vault delete` reply: the plan, the receipt, or approval guidance on
+/// stderr (exit 4). Every other refusal keeps the standard `latch:` line and exit code.
+fn report_vault_delete(resp: &AdminResponse, json_mode: bool, rerun: &str) -> u8 {
+    if json_mode {
+        print_json(resp);
+    }
+    let print = |lines: Vec<String>| {
+        if !json_mode {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+    };
+    match (resp.code, &resp.payload) {
+        (DecisionCode::Ok, Some(AdminResponsePayload::VaultDeletePlan(plan))) => {
+            print(format_vault_delete_plan(plan));
+            EXIT_OK
+        }
+        (DecisionCode::Ok, Some(AdminResponsePayload::VaultDeleted(result))) => {
+            print(format_vault_delete_result(result));
+            EXIT_OK
+        }
+        (
+            DecisionCode::NeedsApproval,
+            Some(AdminResponsePayload::AdminApprovalPending {
+                request_id,
+                expires_at,
+            }),
+        ) => {
+            let request_id = terminal_safe(request_id);
+            print(vec![format!(
+                "needs_approval request_id={request_id} expires_at={expires_at}"
+            )]);
+            eprintln!(
+                "{}",
+                format_vault_delete_approval(resp.message.as_deref(), &request_id, rerun)
+            );
+            EXIT_DENIED
+        }
+        (DecisionCode::Ok, _) => {
+            eprintln!("latch: unexpected reply to vault delete (no plan or receipt)");
+            EXIT_ERROR
+        }
+        (code, _) => {
+            admin_decision_exit_code(code, resp.message.as_deref().map(terminal_safe).as_deref())
+        }
+    }
+}
+
+/// `latch: needs_approval (...; request_id=...)` plus both ways to finish the deletion.
+fn format_vault_delete_approval(message: Option<&str>, request_id: &str, rerun: &str) -> String {
+    let detail = message.map(terminal_safe).unwrap_or_default();
+    let next = format!(
+        "approve it with `latch approve {request_id}` and finish with \
+         `{rerun} --request-id {request_id}`; or run `{rerun} --wait` to approve a fresh request inline"
+    );
+    format_latch_error(
+        DecisionCode::NeedsApproval,
+        detail.trim(),
+        Some(request_id),
+        Some(&next),
+    )
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+/// `Name (folder-id)`, or the bare folder ID when the folder has no decrypted name.
+fn vault_delete_folder(name: Option<&str>, id: &str) -> String {
+    let id = if id.is_empty() { "-" } else { id };
+    match name.map(terminal_safe) {
+        Some(name) if !name.trim().is_empty() => format!("{} ({})", name.trim(), terminal_safe(id)),
+        _ => terminal_safe(id),
+    }
+}
+
+const fn vault_delete_outcome(outcome: VaultDeleteOutcome) -> &'static str {
+    match outcome {
+        VaultDeleteOutcome::Trashed => "trashed",
+        VaultDeleteOutcome::PermanentlyDeleted => "permanently_deleted",
+        VaultDeleteOutcome::AlreadyTrashed => "already_trashed",
+        VaultDeleteOutcome::AlreadyDeletedRemotely => "already_deleted_remotely",
+        VaultDeleteOutcome::Reconciled => "reconciled",
+    }
+}
+
+fn push_list(lines: &mut Vec<String>, label: &str, values: &[String]) {
+    if !values.is_empty() {
+        let values: Vec<String> = values.iter().map(|v| terminal_safe(v)).collect();
+        lines.push(format!("{label}: {}", values.join(", ")));
+    }
+}
+
+/// Value-free `key: value` lines for a `--dry-run` plan. Vault text is made terminal-safe.
+fn format_vault_delete_plan(plan: &VaultDeletePlan) -> Vec<String> {
+    let mut lines = vec![
+        "vault delete plan (dry run; nothing changed)".to_owned(),
+        format!(
+            "action: {}",
+            if plan.permanent {
+                "permanent delete"
+            } else {
+                "trash"
+            }
+        ),
+        format!("name: {}", terminal_safe(&plan.name)),
+        format!("item_id: {}", terminal_safe(&plan.item_id)),
+        format!("vault: {}", terminal_safe(&plan.vault_id)),
+        format!("kind: {}", plan.kind.as_str()),
+        format!(
+            "folder: {}",
+            vault_delete_folder(plan.folder_name.as_deref(), &plan.folder_id)
+        ),
+        format!("revision_date: {}", terminal_safe(&plan.revision_date)),
+        format!("already_trashed: {}", yes_no(plan.already_trashed)),
+        format!("attachments: {}", plan.attachment_count),
+        format!("oauth_overlay: {}", yes_no(plan.has_oauth_overlay)),
+    ];
+    push_list(&mut lines, "denied_bindings", &plan.denied_bindings);
+    lines.push(format!(
+        "projected_items: {} (backup.min_items={})",
+        plan.projected_item_count, plan.backup_min_items
+    ));
+    lines.push(format!(
+        "approval_capability: {}",
+        terminal_safe(&plan.approval_cap_id)
+    ));
+    lines.push(format!(
+        "approval_target: {}",
+        terminal_safe(&plan.approval_target)
+    ));
+    for warning in &plan.warnings {
+        lines.push(format!("warning: {}", terminal_safe(warning)));
+    }
+    lines
+}
+
+/// Value-free `key: value` lines for a completed deletion. Vault text is made terminal-safe.
+fn format_vault_delete_result(result: &VaultDeleteResult) -> Vec<String> {
+    let mut lines = vec![
+        format!("outcome: {}", vault_delete_outcome(result.outcome)),
+        format!("name: {}", terminal_safe(&result.name)),
+        format!("item_id: {}", terminal_safe(&result.item_id)),
+        format!("vault: {}", terminal_safe(&result.vault_id)),
+        format!("kind: {}", result.kind.as_str()),
+        format!(
+            "folder: {}",
+            vault_delete_folder(result.folder_name.as_deref(), &result.folder_id)
+        ),
+        format!("remote_mutated: {}", yes_no(result.mutated)),
+        format!(
+            "local_mirror_evicted: {}",
+            yes_no(result.local_mirror_evicted)
+        ),
+        format!(
+            "oauth_overlay_evicted: {}",
+            yes_no(result.oauth_overlay_evicted)
+        ),
+    ];
+    push_list(&mut lines, "denied_bindings", &result.denied_bindings);
+    if let Some(key_id) = &result.approving_key_id {
+        lines.push(format!("approving_key_id: {}", terminal_safe(key_id)));
+    }
+    for warning in &result.warnings {
+        lines.push(format!("warning: {}", terminal_safe(warning)));
+    }
+    lines
+}
+
 /// One tab-separated, value-free line per capture.
 fn format_capture_summary(capture: &CaptureSummary) -> String {
     let mut line = format!(
@@ -3380,6 +3679,230 @@ keys_dirs = ["/acme-cfg/keys"]
             }
         ));
         Ok(())
+    }
+
+    const DELETE_ITEM: &str = "0b09efa4-14bd-4d73-906c-7b37711e1667";
+
+    fn parse_vault_delete(args: &[&str]) -> Result<VaultCommands, Box<dyn std::error::Error>> {
+        let argv = [&["latch", "vault", "delete"], args].concat();
+        let Commands::Vault { action } = Cli::try_parse_from(argv)?.command else {
+            return Err("expected `vault` subcommand".into());
+        };
+        Ok(action)
+    }
+
+    #[test]
+    fn vault_delete_parses_defaults_and_every_flag() -> TestResult {
+        let VaultCommands::Delete {
+            item_id,
+            vault,
+            permanent,
+            retire_denied,
+            dry_run,
+            wait,
+            request_id,
+            approval_token,
+        } = parse_vault_delete(&[DELETE_ITEM])?
+        else {
+            return Err("expected `vault delete`".into());
+        };
+        assert_eq!(item_id, DELETE_ITEM);
+        assert_eq!(
+            (vault, request_id, approval_token, wait),
+            (None, None, None, None)
+        );
+        assert!(!permanent && !retire_denied && !dry_run);
+
+        let VaultCommands::Delete {
+            item_id,
+            vault,
+            permanent,
+            retire_denied,
+            dry_run,
+            wait,
+            request_id,
+            approval_token,
+        } = parse_vault_delete(&[
+            DELETE_ITEM,
+            "--vault",
+            "bw",
+            "--permanent",
+            "--retire-denied",
+            "--dry-run",
+            "--wait=60",
+            "--approval-token",
+            "tok",
+        ])?
+        else {
+            return Err("expected `vault delete`".into());
+        };
+        assert_eq!(item_id, DELETE_ITEM);
+        assert_eq!(vault.as_deref(), Some("bw"));
+        assert_eq!(request_id, None);
+        assert_eq!(approval_token.as_deref(), Some("tok"));
+        assert_eq!(wait, Some(60));
+        assert!(permanent && retire_denied && dry_run);
+
+        let VaultCommands::Delete {
+            request_id,
+            wait,
+            approval_token,
+            ..
+        } = parse_vault_delete(&[DELETE_ITEM, "--request-id", "req-1", "--wait=30"])?
+        else {
+            return Err("expected `vault delete`".into());
+        };
+        assert_eq!(request_id.as_deref(), Some("req-1"));
+        assert_eq!(wait, Some(30));
+        assert_eq!(approval_token, None);
+        assert!(
+            parse_vault_delete(&[DELETE_ITEM, "--request-id", "r1", "--approval-token", "tok"])
+                .is_err()
+        );
+        assert!(parse_vault_delete(&[DELETE_ITEM, "--request-id", "r1", "--dry-run"]).is_err());
+
+        // Bare `--wait` takes the default; `--wait SECS` would swallow the item ID.
+        let VaultCommands::Delete { wait, .. } = parse_vault_delete(&[DELETE_ITEM, "--wait"])?
+        else {
+            return Err("expected `vault delete`".into());
+        };
+        assert_eq!(wait, Some(MAX_WAIT_SECS));
+        assert!(parse_vault_delete(&["--wait", "60", DELETE_ITEM]).is_err());
+        assert!(parse_vault_delete(&[]).is_err(), "ITEM_ID is required");
+        assert!(parse_vault_delete(&[DELETE_ITEM, "--yes"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn items_delete_stays_a_search_query() -> TestResult {
+        let Commands::Items { query, refresh } =
+            Cli::try_parse_from(["latch", "items", "delete"])?.command
+        else {
+            return Err("expected `items` subcommand".into());
+        };
+        assert_eq!(query.as_deref(), Some("delete"));
+        assert!(!refresh);
+        Ok(())
+    }
+
+    fn delete_plan() -> VaultDeletePlan {
+        VaultDeletePlan {
+            item_id: DELETE_ITEM.to_owned(),
+            vault_id: "default".to_owned(),
+            name: "Prod\nDB\u{202e}".to_owned(),
+            kind: VaultItemKind::Login,
+            cipher_type: 1,
+            folder_id: "folder-1".to_owned(),
+            folder_name: Some("Ops\tKeys".to_owned()),
+            revision_date: "2026-12-11T09:00:00Z".to_owned(),
+            already_trashed: false,
+            attachment_count: 2,
+            has_oauth_overlay: true,
+            permanent: false,
+            denied_bindings: vec!["github.token".to_owned()],
+            projected_item_count: 3,
+            backup_min_items: 4,
+            approval_cap_id: "latch.admin.vault_trash".to_owned(),
+            approval_target: format!("TRASH {DELETE_ITEM} \"Prod DB\" login"),
+            warnings: vec!["below backup.min_items".to_owned()],
+        }
+    }
+
+    #[test]
+    fn vault_delete_plan_and_receipt_lines_are_terminal_safe() {
+        let plan = delete_plan();
+        let lines = format_vault_delete_plan(&plan);
+        for expected in [
+            "action: trash",
+            "name: Prod DB",
+            &format!("item_id: {DELETE_ITEM}"),
+            "kind: login",
+            "folder: Ops Keys (folder-1)",
+            "revision_date: 2026-12-11T09:00:00Z",
+            "already_trashed: no",
+            "attachments: 2",
+            "oauth_overlay: yes",
+            "denied_bindings: github.token",
+            "projected_items: 3 (backup.min_items=4)",
+            "approval_capability: latch.admin.vault_trash",
+            "warning: below backup.min_items",
+        ] {
+            assert!(lines.iter().any(|l| l == expected), "{expected}: {lines:?}");
+        }
+        let purge = format_vault_delete_plan(&VaultDeletePlan {
+            permanent: true,
+            folder_name: None,
+            ..plan
+        });
+        assert!(purge.iter().any(|l| l == "action: permanent delete"));
+        assert!(purge.iter().any(|l| l == "folder: folder-1"));
+
+        let result = VaultDeleteResult {
+            item_id: DELETE_ITEM.to_owned(),
+            vault_id: "default".to_owned(),
+            name: "Prod\nDB".to_owned(),
+            kind: VaultItemKind::SecureNote,
+            folder_id: "folder-1".to_owned(),
+            folder_name: Some("Ops".to_owned()),
+            permanent: false,
+            outcome: VaultDeleteOutcome::AlreadyDeletedRemotely,
+            mutated: false,
+            local_mirror_evicted: true,
+            oauth_overlay_evicted: false,
+            denied_bindings: Vec::new(),
+            approving_key_id: Some("kid-1".to_owned()),
+            warnings: Vec::new(),
+        };
+        let lines = format_vault_delete_result(&result);
+        for expected in [
+            "outcome: already_deleted_remotely",
+            "name: Prod DB",
+            "kind: secure_note",
+            "folder: Ops (folder-1)",
+            "remote_mutated: no",
+            "local_mirror_evicted: yes",
+            "oauth_overlay_evicted: no",
+            "approving_key_id: kid-1",
+        ] {
+            assert!(lines.iter().any(|l| l == expected), "{expected}: {lines:?}");
+        }
+        for line in format_vault_delete_plan(&delete_plan())
+            .iter()
+            .chain(&lines)
+        {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+            assert!(!line.contains('\u{202e}'), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn vault_delete_approval_guidance_names_both_completions() {
+        let rerun = vault_delete_rerun(DELETE_ITEM, Some("bw\n"), true, true);
+        assert_eq!(
+            rerun,
+            format!("latch vault delete {DELETE_ITEM} --vault bw  --permanent --retire-denied")
+        );
+        let rendered = format_vault_delete_approval(
+            Some("hardware approval required for `latch.admin.vault_purge`\n"),
+            "r_1",
+            &rerun,
+        );
+        assert!(
+            rendered.starts_with("latch: needs_approval ("),
+            "{rendered}"
+        );
+        assert!(rendered.contains("request_id=r_1"), "{rendered}");
+        assert!(rendered.contains("latch.admin.vault_purge"), "{rendered}");
+        assert!(rendered.contains("`latch approve r_1`"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("`{rerun} --request-id r_1`")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("`{rerun} --wait`")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\n'), "{rendered}");
     }
 
     #[test]

@@ -2047,3 +2047,566 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
     );
     Ok(())
 }
+
+/// `latch vault delete` against a real in-process latchd whose Bitwarden backend is an
+/// axum mock: the plan, the pending approval, and both completions (token and `--wait`).
+mod vault_delete {
+    use super::*;
+    use axum::extract::{Path as ApiPath, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{delete, get, post, put};
+    use axum::{Form, Json, Router};
+    use latch_bitwarden::{
+        CipherLogin, CipherLoginUri, PreloginResponse, SyncCipher, SyncFolder, SyncProfile,
+        SyncResponse, TokenResponse,
+    };
+    use latch_crypto::bitwarden::{SymmetricKey, encrypt_type2};
+    use latch_crypto::kdf::{
+        KdfPolicy, KdfSpec, derive_master_key_with_policy, stretch_master_key,
+    };
+    use latch_crypto::store::VaultMasterKey;
+    use latch_platform::MemoryUnsealer;
+    use latch_protocol::{
+        AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, BitwardenSyncCredentials,
+        DecisionCode, PROTOCOL_VERSION,
+    };
+    use std::collections::HashMap;
+    use std::process::Output;
+    use tokio::net::{TcpListener, UnixStream};
+
+    const ITEM: &str = "0b09efa4-14bd-4d73-906c-7b37711e1667";
+    const FOLDER: &str = "personal";
+    const EMAIL: &str = "delete@example.com";
+    const MASTER: &str = "synthetic-master";
+    const API_ID: &str = "user.delete";
+    const API_SECRET: &str = "delete-api-secret-value";
+    const BEARER: &str = "delete-bearer";
+    const PASSWORD: &str = "vault-delete-password-31337";
+    const NOTES: &str = "vault-delete-private-notes";
+
+    struct Remote {
+        sync: SyncResponse,
+        /// `(permanent, cipher_id)` per remote mutation.
+        writes: Vec<(bool, String)>,
+    }
+
+    type Shared = Arc<Mutex<Remote>>;
+
+    fn authorized(headers: &HeaderMap) -> bool {
+        headers.get("authorization").and_then(|v| v.to_str().ok())
+            == Some(&format!("Bearer {BEARER}"))
+    }
+
+    async fn mutate(remote: Shared, headers: HeaderMap, id: String, permanent: bool) -> StatusCode {
+        if !authorized(&headers) {
+            return StatusCode::UNAUTHORIZED;
+        }
+        let mut remote = remote.lock().await;
+        remote.writes.push((permanent, id.clone()));
+        let ciphers = &mut remote.sync.ciphers;
+        let Some(index) = ciphers.iter().position(|c| c.id == id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        if permanent {
+            ciphers.remove(index);
+        } else {
+            ciphers[index].deleted_date = Some("2026-12-17T17:03:00Z".into());
+        }
+        StatusCode::NO_CONTENT
+    }
+
+    fn mock_bitwarden(remote: Shared) -> Router {
+        Router::new()
+            .route(
+                "/identity/accounts/prelogin",
+                post(|| async {
+                    Json(PreloginResponse {
+                        kdf: 1,
+                        kdf_iterations: 2,
+                        kdf_memory: Some(4),
+                        kdf_parallelism: Some(1),
+                    })
+                }),
+            )
+            .route(
+                "/identity/connect/token",
+                post(
+                    |State(remote): State<Shared>, Form(form): Form<HashMap<String, String>>| async move {
+                        if form.get("client_id").map(String::as_str) != Some(API_ID)
+                            || form.get("client_secret").map(String::as_str) != Some(API_SECRET)
+                        {
+                            return Err(StatusCode::UNAUTHORIZED);
+                        }
+                        let key = remote.lock().await.sync.profile.key.clone();
+                        Ok(Json(TokenResponse {
+                            access_token: BEARER.to_owned(),
+                            expires_in: 3600,
+                            token_type: "Bearer".to_owned(),
+                            refresh_token: None,
+                            key: Some(key),
+                            private_key: None,
+                            kdf: Some(1),
+                            kdf_iterations: Some(2),
+                            kdf_memory: Some(4),
+                            kdf_parallelism: Some(1),
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/api/sync",
+                get(|State(remote): State<Shared>, headers: HeaderMap| async move {
+                    if !authorized(&headers) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(Json(remote.lock().await.sync.clone()))
+                }),
+            )
+            .route(
+                "/api/ciphers/{id}/delete",
+                put(
+                    |State(remote): State<Shared>, headers, ApiPath(id)| async move {
+                        mutate(remote, headers, id, false).await
+                    },
+                ),
+            )
+            .route(
+                "/api/ciphers/{id}",
+                delete(
+                    |State(remote): State<Shared>, headers, ApiPath(id)| async move {
+                        mutate(remote, headers, id, true).await
+                    },
+                ),
+            )
+            .with_state(remote)
+    }
+
+    fn login_cipher(
+        key: &SymmetricKey,
+        id: &str,
+        name: &str,
+    ) -> Result<SyncCipher, Box<dyn std::error::Error>> {
+        Ok(SyncCipher {
+            reprompt: 0,
+            attachments: Vec::new(),
+            id: id.to_owned(),
+            cipher_type: 1,
+            revision_date: "2026-12-11T09:00:00Z".to_owned(),
+            deleted_date: None,
+            organization_id: None,
+            folder_id: Some(FOLDER.to_owned()),
+            collection_ids: Vec::new(),
+            key: None,
+            data: None,
+            name: Some(key.encrypt(name.as_bytes())?),
+            notes: Some(key.encrypt(NOTES.as_bytes())?),
+            login: Some(CipherLogin {
+                username: Some(key.encrypt(b"ops@example.com")?),
+                password: Some(key.encrypt(PASSWORD.as_bytes())?),
+                totp: None,
+                uris: vec![CipherLoginUri {
+                    uri: Some(key.encrypt(b"https://db.example.com")?),
+                    r#match: None,
+                }],
+                fido2_credentials: Vec::new(),
+            }),
+            fields: Vec::new(),
+        })
+    }
+
+    fn remote_vault() -> Result<Shared, Box<dyn std::error::Error>> {
+        let master_key = derive_master_key_with_policy(
+            MASTER.as_bytes(),
+            EMAIL,
+            KdfSpec::Argon2id {
+                iterations: 2,
+                memory_kib: 4096,
+                parallelism: 1,
+            },
+            KdfPolicy::custom_for_tests(1_000, 1024, 1),
+        )?;
+        let stretched = stretch_master_key(&master_key)?;
+        let key = SymmetricKey::generate_v1()?;
+        let sync = SyncResponse {
+            profile: SyncProfile {
+                id: "vault-delete".to_owned(),
+                email: EMAIL.to_owned(),
+                key: encrypt_type2(
+                    stretched.enc_key(),
+                    stretched.mac_key(),
+                    key.to_secret_bytes().as_slice(),
+                )?,
+                private_key: None,
+                organizations: Vec::new(),
+            },
+            folders: vec![SyncFolder {
+                id: FOLDER.to_owned(),
+                name: key.encrypt(b"Ops\nKeys")?,
+                revision_date: String::new(),
+            }],
+            collections: Vec::new(),
+            ciphers: vec![
+                login_cipher(&key, ITEM, "Prod \u{202e}DB")?,
+                login_cipher(&key, "6f1c2a3b-4d5e-4f60-8172-839405162738", "Other")?,
+            ],
+        };
+        Ok(Arc::new(Mutex::new(Remote {
+            sync,
+            writes: Vec::new(),
+        })))
+    }
+
+    async fn admin_rpc(
+        sock: &Path,
+        request: AdminRequest,
+    ) -> Result<AdminResponse, Box<dyn std::error::Error>> {
+        let line = encode_ndjson_line(&AdminEnvelope {
+            v: PROTOCOL_VERSION,
+            id: "vault-delete-test".to_owned(),
+            request,
+        })?;
+        let mut stream = UnixStream::connect(sock).await?;
+        stream.write_all(line.as_bytes()).await?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).await?;
+        Ok(decode_ndjson_line(&reply)?)
+    }
+
+    /// Runs the real `latch` binary off the runtime so latchd keeps serving meanwhile.
+    async fn latch(admin_sock: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_latch"));
+        cmd.arg("--admin-socket").arg(admin_sock).args(args);
+        Ok(tokio::task::spawn_blocking(move || cmd.output()).await??)
+    }
+
+    fn text(out: &Output) -> (String, String) {
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Asserts exit `code`, that neither stream carries a vault value, and that terminal
+    /// text has no bidi overrides or tabs.
+    fn expect(out: &Output, code: i32) -> (String, String) {
+        let (stdout, stderr) = text(out);
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "stdout={stdout}\nstderr={stderr}"
+        );
+        for value in [PASSWORD, NOTES, "ops@example.com", API_SECRET] {
+            assert!(
+                !stdout.contains(value) && !stderr.contains(value),
+                "{value:?} leaked:\nstdout={stdout:?}\nstderr={stderr:?}"
+            );
+        }
+        // `--json` keeps vault text verbatim for machines; terminal text must be safe.
+        let human = if stdout.starts_with('{') {
+            stderr.clone()
+        } else {
+            format!("{stdout}{stderr}")
+        };
+        assert!(
+            !human.contains('\u{202e}') && !human.contains('\t'),
+            "unsafe terminal text:\nstdout={stdout:?}\nstderr={stderr:?}"
+        );
+        (stdout, stderr)
+    }
+
+    fn has_line(stdout: &str, line: &str) -> bool {
+        stdout.lines().any(|l| l == line)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vault_delete_plan_pending_approval_token_and_wait() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let keys_dir = dir.join("keys");
+        let (sk, kid) = setup_enrolled_key(&keys_dir)?;
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let relay_sock = dir.join("elevation.sock");
+        let _relay = spawn_toggleable_relay(
+            &relay_sock,
+            sk,
+            kid.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&observed),
+        )
+        .await?;
+
+        let remote = remote_vault()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = mock_bitwarden(Arc::clone(&remote));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "approvers": [{"kind": "relay_socket", "name": "relay", "socket": relay_sock}],
+            "daemon": {
+                "agent_socket": dir.join("agent.sock"),
+                "admin_socket": dir.join("admin.sock"),
+                "vault_db_path": dir.join("vault.sqlite"),
+                "audit_log_path": dir.join("audit.jsonl"),
+                "audit_head_path": dir.join("audit.head"),
+                "keys_dirs": [keys_dir],
+                "allow_non_root_keys_dir": true,
+                "allow_debugger_attach": true,
+            },
+            "vault": {"backend": "local"},
+        }))?;
+        let daemon = LatchDaemon::start(
+            cfg,
+            None,
+            Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+            Vec::new(),
+        )
+        .await?;
+        {
+            let mut cfg = daemon.state().config.write().map_err(|_| "config lock")?;
+            cfg.vault = serde_json::from_value(serde_json::json!({"backend": "bitwarden"}))?;
+            cfg.bitwarden = serde_json::from_value(serde_json::json!({
+                "base_url": format!("http://{addr}"),
+                "device_identifier": "vault-delete-cli",
+                "allowed_folder_ids": [FOLDER],
+                "include_personal_logins": true,
+                "email": EMAIL,
+                "test_kdf_policy": true,
+            }))?;
+        }
+        daemon
+            .state()
+            .sync_bitwarden(
+                Some(BitwardenSyncCredentials {
+                    master_password: Some(MASTER.into()),
+                    api_client_id: Some(API_ID.into()),
+                    api_client_secret: Some(API_SECRET.into()),
+                }),
+                true,
+            )
+            .await?;
+        let admin_sock = daemon.admin_socket_path().to_path_buf();
+
+        // Dry run: value-free, terminal-safe plan; nothing pending, nothing written.
+        let (plan, _) = expect(
+            &latch(&admin_sock, &["vault", "delete", ITEM, "--dry-run"]).await?,
+            0,
+        );
+        for line in [
+            "vault delete plan (dry run; nothing changed)",
+            "action: trash",
+            "name: Prod DB",
+            &format!("item_id: {ITEM}"),
+            "kind: login",
+            &format!("folder: Ops Keys ({FOLDER})"),
+            "revision_date: 2026-12-11T09:00:00Z",
+            "already_trashed: no",
+            "attachments: 0",
+            "oauth_overlay: no",
+            "approval_capability: latch.admin.vault_trash",
+        ] {
+            assert!(has_line(&plan, line), "missing {line:?} in:\n{plan}");
+        }
+        assert!(
+            plan.contains(&format!("approval_target: TRASH {ITEM} ")),
+            "{plan}"
+        );
+        assert!(
+            plan.lines().any(|l| l.starts_with("projected_items: ")),
+            "{plan}"
+        );
+
+        let (json, _) = expect(
+            &latch(
+                &admin_sock,
+                &[
+                    "--json",
+                    "vault",
+                    "delete",
+                    ITEM,
+                    "--permanent",
+                    "--dry-run",
+                ],
+            )
+            .await?,
+            0,
+        );
+        let resp: AdminResponse = serde_json::from_str(&json)?;
+        assert_eq!(resp.code, DecisionCode::Ok);
+        let Some(AdminResponsePayload::VaultDeletePlan(plan)) = resp.payload else {
+            return Err(format!("expected a plan: {json}").into());
+        };
+        assert!(plan.permanent && !plan.already_trashed);
+        assert_eq!(plan.item_id, ITEM);
+        assert_eq!(plan.approval_cap_id, "latch.admin.vault_purge");
+        assert!(plan.approval_target.starts_with(&format!("PURGE {ITEM} ")));
+        assert!(
+            observed.lock().await.is_empty(),
+            "dry run asked for approval"
+        );
+        assert!(remote.lock().await.writes.is_empty());
+
+        // Trash, step 1: no wait and no token -> needs_approval, exit 4, nothing written.
+        let (stdout, stderr) = expect(&latch(&admin_sock, &["vault", "delete", ITEM]).await?, 4);
+        let request_id = stdout
+            .trim()
+            .strip_prefix("needs_approval request_id=")
+            .and_then(|rest| rest.split(' ').next())
+            .ok_or_else(|| format!("no request_id in {stdout:?}"))?
+            .to_owned();
+        assert!(stdout.contains(" expires_at="), "{stdout}");
+        assert!(stderr.starts_with("latch: needs_approval ("), "{stderr}");
+        assert!(
+            stderr.contains(&format!("request_id={request_id}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("`latch approve {request_id}`")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("latch.admin.vault_trash"), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "`latch vault delete {ITEM} --request-id {request_id}`"
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("`latch vault delete {ITEM} --wait`")),
+            "{stderr}"
+        );
+        assert!(remote.lock().await.writes.is_empty());
+
+        // Trash, step 2: the approver signs the request; its token completes the deletion.
+        let granted = admin_rpc(
+            &admin_sock,
+            AdminRequest::WaitAdminApproval {
+                request_id,
+                timeout_secs: 10,
+            },
+        )
+        .await?;
+        let Some(AdminResponsePayload::AdminApprovalGranted { approval_token, .. }) =
+            granted.payload
+        else {
+            return Err(format!("approval not granted: {:?}", granted.message).into());
+        };
+        let (stdout, _) = expect(
+            &latch(
+                &admin_sock,
+                &["vault", "delete", ITEM, "--approval-token", &approval_token],
+            )
+            .await?,
+            0,
+        );
+        for line in [
+            "outcome: trashed",
+            "name: Prod DB",
+            &format!("item_id: {ITEM}"),
+            &format!("folder: Ops Keys ({FOLDER})"),
+            "remote_mutated: yes",
+            "local_mirror_evicted: yes",
+            &format!("approving_key_id: {kid}"),
+        ] {
+            assert!(has_line(&stdout, line), "missing {line:?} in:\n{stdout}");
+        }
+        assert_eq!(remote.lock().await.writes, [(false, ITEM.to_owned())]);
+        // The token was single-use.
+        let (_, stderr) = expect(
+            &latch(
+                &admin_sock,
+                &["vault", "delete", ITEM, "--approval-token", &approval_token],
+            )
+            .await?,
+            4,
+        );
+        assert!(stderr.starts_with("latch: "), "{stderr}");
+
+        // Purge, step 1 in JSON mode: the full response on stdout, guidance on stderr, exit 4.
+        let out = latch(
+            &admin_sock,
+            &["--json", "vault", "delete", ITEM, "--permanent"],
+        )
+        .await?;
+        let (json, stderr) = expect(&out, 4);
+        let resp: AdminResponse = serde_json::from_str(&json)?;
+        assert_eq!(resp.code, DecisionCode::NeedsApproval);
+        let Some(AdminResponsePayload::AdminApprovalPending { request_id, .. }) = resp.payload
+        else {
+            return Err(format!("expected a pending approval: {json}").into());
+        };
+        assert!(
+            stderr.contains(&format!("request_id={request_id}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("`latch vault delete {ITEM} --permanent --wait`")),
+            "{stderr}"
+        );
+
+        // Purge, step 2: `--request-id` waits on the existing pending request in-process without
+        // exposing a raw approval token, and finishes the purge.
+        let (stdout, stderr) = expect(
+            &latch(
+                &admin_sock,
+                &[
+                    "vault",
+                    "delete",
+                    ITEM,
+                    "--permanent",
+                    "--request-id",
+                    &request_id,
+                    "--wait=10",
+                ],
+            )
+            .await?,
+            0,
+        );
+        assert!(
+            !stdout.contains("approval_token") && !stderr.contains("approval_token"),
+            "raw approval token leaked into output"
+        );
+        for line in [
+            "outcome: permanently_deleted",
+            &format!("item_id: {ITEM}"),
+            "remote_mutated: yes",
+            &format!("approving_key_id: {kid}"),
+        ] {
+            assert!(has_line(&stdout, line), "missing {line:?} in:\n{stdout}");
+        }
+        assert_eq!(
+            remote.lock().await.writes,
+            [(false, ITEM.to_owned()), (true, ITEM.to_owned())]
+        );
+        let methods: Vec<Vec<String>> = observed
+            .lock()
+            .await
+            .iter()
+            .map(|p| p.capability.methods.clone())
+            .collect();
+        assert_eq!(
+            methods.first().map(Vec::as_slice),
+            Some(&["trash".to_owned()][..])
+        );
+        assert_eq!(
+            methods.last().map(Vec::as_slice),
+            Some(&["permanent_delete".to_owned()][..])
+        );
+
+        // The item is gone from the plan source too; a retry reports it and changes nothing.
+        let (stdout, _) = expect(
+            &latch(
+                &admin_sock,
+                &["--json", "vault", "delete", ITEM, "--dry-run"],
+            )
+            .await?,
+            4,
+        );
+        let resp: AdminResponse = serde_json::from_str(&stdout)?;
+        assert_ne!(resp.code, DecisionCode::Ok);
+        daemon.shutdown().await;
+        Ok(())
+    }
+}

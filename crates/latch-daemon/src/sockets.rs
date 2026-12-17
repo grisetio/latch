@@ -4,7 +4,8 @@
 use crate::DaemonError;
 use crate::config::DYNAMIC_BROWSER_PREFIX;
 use crate::state::{
-    DaemonState, GenerationCaller, LoginOptions, PendingResolution, RequestOutcome, origin_matcher,
+    ApprovalPlane, DaemonState, GenerationCaller, LoginOptions, PendingResolution, RequestOutcome,
+    origin_matcher,
 };
 use chrono::Utc;
 use latch_platform::{PeerIdentity, bind_unix_socket_secure, current_uid, peer_identity};
@@ -605,7 +606,10 @@ async fn handle_agent_line(
         AgentRequest::WaitApproval {
             request_id,
             timeout_secs,
-        } => match state.wait_for_approval(&request_id, timeout_secs).await {
+        } => match state
+            .wait_for_approval(ApprovalPlane::Agent, peer.uid, &request_id, timeout_secs)
+            .await
+        {
             PendingResolution::Approved { lease, lease_token } => AgentResponse {
                 v: 1,
                 id: env.id,
@@ -1200,6 +1204,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             Err((code, msg)) => err_admin(env.id, code, msg),
         },
         AdminRequest::SecretDelete { id_or_name } => {
+            let _write_guard = state.vault_writes.lock().await;
             match state.secret_delete(peer.uid, &id_or_name) {
                 Ok(item_id) => {
                     let mut details = BTreeMap::new();
@@ -1211,6 +1216,49 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                         AdminResponsePayload::SecretDeleted { item_id },
                     )
                 }
+                Err((code, msg)) => err_admin(env.id, code, msg),
+            }
+        }
+        AdminRequest::VaultDelete {
+            vault_id,
+            item_id,
+            permanent,
+            dry_run,
+            retire_denied,
+            approval_token,
+            wait_timeout_secs,
+        } => {
+            let request = crate::state::vault_delete::DeleteRequest {
+                vault_id,
+                item_id,
+                permanent,
+                retire_denied,
+            };
+            let action = request.action();
+            match state
+                .vault_delete(
+                    peer.uid,
+                    request,
+                    dry_run,
+                    approval_token,
+                    wait_timeout_secs,
+                )
+                .await
+            {
+                Ok(AdminResponsePayload::AdminApprovalPending {
+                    request_id,
+                    expires_at,
+                }) => pending_admin(state, env.id, action, request_id, expires_at),
+                Ok(payload) => ok_admin_payload(
+                    env.id,
+                    if dry_run {
+                        "vault deletion plan"
+                    } else {
+                        "vault deletion complete"
+                    },
+                    BTreeMap::new(),
+                    payload,
+                ),
                 Err((code, msg)) => err_admin(env.id, code, msg),
             }
         }
@@ -1229,24 +1277,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         AdminRequest::RequestAdminApproval { action, target } => {
             match state.request_admin_approval(peer.uid, action, target) {
                 Ok((request_id, expires_at)) => {
-                    let mut details = BTreeMap::new();
-                    details.insert("request_id".to_owned(), serde_json::json!(request_id));
-                    details.insert("expires_at".to_owned(), serde_json::json!(expires_at));
-                    AdminResponse {
-                        v: 1,
-                        id: env.id,
-                        ok: true,
-                        code: DecisionCode::NeedsApproval,
-                        message: Some(state.approval_message(
-                            &request_id,
-                            &format!("hardware approval required for `{}`", action.cap_id_str()),
-                        )),
-                        details,
-                        payload: Some(AdminResponsePayload::AdminApprovalPending {
-                            request_id,
-                            expires_at,
-                        }),
-                    }
+                    pending_admin(state, env.id, action, request_id, expires_at)
                 }
                 Err((code, msg)) => err_admin(env.id, code, msg),
             }
@@ -1255,7 +1286,7 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             request_id,
             timeout_secs,
         } => match state
-            .wait_for_admin_approval(&request_id, timeout_secs)
+            .wait_for_admin_approval(peer.uid, &request_id, timeout_secs)
             .await
         {
             Ok((approval_token, approving_key_id)) => {
@@ -1276,6 +1307,13 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
             }
             Err((code, msg)) => err_admin(env.id, code, msg),
         },
+        AdminRequest::ConsumeAdminApproval {
+            expected_action, ..
+        } if expected_action.requires_daemon_target() => err_admin(
+            env.id,
+            DecisionCode::Denied,
+            "use AdminRequest::VaultDelete for this action".into(),
+        ),
         AdminRequest::ConsumeAdminApproval {
             approval_token,
             expected_action,
@@ -1374,6 +1412,33 @@ fn ok_admin(id: String, msg: &str, details: BTreeMap<String, serde_json::Value>)
         message: Some(msg.to_owned()),
         details,
         payload: None,
+    }
+}
+
+fn pending_admin(
+    state: &DaemonState,
+    id: String,
+    action: latch_protocol::DestructiveAction,
+    request_id: String,
+    expires_at: i64,
+) -> AdminResponse {
+    let mut details = BTreeMap::new();
+    details.insert("request_id".to_owned(), serde_json::json!(request_id));
+    details.insert("expires_at".to_owned(), serde_json::json!(expires_at));
+    AdminResponse {
+        v: 1,
+        id,
+        ok: true,
+        code: DecisionCode::NeedsApproval,
+        message: Some(state.approval_message(
+            &request_id,
+            &format!("hardware approval required for `{}`", action.cap_id_str()),
+        )),
+        details,
+        payload: Some(AdminResponsePayload::AdminApprovalPending {
+            request_id,
+            expires_at,
+        }),
     }
 }
 

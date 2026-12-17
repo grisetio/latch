@@ -1027,6 +1027,206 @@ fn alias_provider_onboard_round_trip_redacts_otp_and_inputs() -> TestResult {
 }
 
 #[test]
+fn vault_delete_actions_bind_approval_methods_and_daemon_targets() -> TestResult {
+    use latch_protocol::DestructiveAction;
+
+    for (action, name, cap_id, method) in [
+        (
+            DestructiveAction::TrashVaultItem,
+            "trash_vault_item",
+            "latch.admin.vault_trash",
+            "trash",
+        ),
+        (
+            DestructiveAction::PurgeVaultItem,
+            "purge_vault_item",
+            "latch.admin.vault_purge",
+            "permanent_delete",
+        ),
+    ] {
+        assert_eq!(action.as_str(), name);
+        assert_eq!(action.cap_id_str(), cap_id);
+        assert!(action.requires_daemon_target());
+        assert_eq!(action.approval_methods(), [method]);
+        let json = serde_json::to_value(action)?;
+        assert_eq!(json, name);
+        assert_eq!(serde_json::from_value::<DestructiveAction>(json)?, action);
+    }
+
+    for action in [
+        DestructiveAction::DestroyProfile,
+        DestructiveAction::PurgeBackups,
+        DestructiveAction::PruneBackups,
+        DestructiveAction::HandoverExport,
+    ] {
+        assert!(!action.requires_daemon_target());
+        assert!(action.approval_methods().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn vault_delete_request_round_trips_and_defaults_to_trash() -> TestResult {
+    use latch_protocol::{AdminEnvelope, AdminRequest};
+
+    let request = AdminEnvelope {
+        v: 1,
+        id: "delete-1".to_owned(),
+        request: AdminRequest::VaultDelete {
+            vault_id: Some("work".to_owned()),
+            item_id: "item-gh".to_owned(),
+            permanent: true,
+            dry_run: false,
+            retire_denied: true,
+            approval_token: Some("token-1".to_owned()),
+            wait_timeout_secs: Some(90),
+        },
+    };
+    assert_wire_eq(
+        &request,
+        r#"{
+            "v":1,"id":"delete-1","op":"vault_delete","vault_id":"work","item_id":"item-gh",
+            "permanent":true,"dry_run":false,"retire_denied":true,
+            "approval_token":"token-1","wait_timeout_secs":90
+        }"#,
+    )?;
+    let line = encode_ndjson_line(&request)?;
+    assert_eq!(decode_ndjson_line::<AdminEnvelope>(&line)?, request);
+
+    let minimal: AdminRequest = decode_ndjson_line(r#"{"op":"vault_delete","item_id":"item-gh"}"#)?;
+    assert_eq!(
+        minimal,
+        AdminRequest::VaultDelete {
+            vault_id: None,
+            item_id: "item-gh".to_owned(),
+            permanent: false,
+            dry_run: false,
+            retire_denied: false,
+            approval_token: None,
+            wait_timeout_secs: None,
+        }
+    );
+    assert_wire_eq(
+        &minimal,
+        r#"{"op":"vault_delete","item_id":"item-gh","permanent":false,"dry_run":false,"retire_denied":false}"#,
+    )
+}
+
+#[test]
+fn vault_delete_debug_redacts_approval_token() -> TestResult {
+    use latch_protocol::AdminRequest;
+
+    let token = "approval_test_6a763b2c18ae40ef";
+    let req: AdminRequest = serde_json::from_value(serde_json::json!({
+        "op": "vault_delete",
+        "item_id": "item-gh",
+        "approval_token": token,
+    }))?;
+    let debug = format!("{req:?}");
+    assert!(debug.contains("has_approval_token: true"));
+    assert!(!debug.contains(token));
+    Ok(())
+}
+
+#[test]
+fn vault_delete_outcomes_round_trip() -> TestResult {
+    use latch_protocol::VaultDeleteOutcome;
+
+    for (outcome, name) in [
+        (VaultDeleteOutcome::Trashed, "trashed"),
+        (
+            VaultDeleteOutcome::PermanentlyDeleted,
+            "permanently_deleted",
+        ),
+        (VaultDeleteOutcome::AlreadyTrashed, "already_trashed"),
+        (
+            VaultDeleteOutcome::AlreadyDeletedRemotely,
+            "already_deleted_remotely",
+        ),
+        (VaultDeleteOutcome::Reconciled, "reconciled"),
+    ] {
+        let json = serde_json::to_value(outcome)?;
+        assert_eq!(json, name);
+        assert_eq!(serde_json::from_value::<VaultDeleteOutcome>(json)?, outcome);
+    }
+    Ok(())
+}
+
+#[test]
+fn vault_delete_plan_round_trips() -> TestResult {
+    use latch_protocol::{AdminResponsePayload, VaultDeletePlan};
+
+    let payload = AdminResponsePayload::VaultDeletePlan(VaultDeletePlan {
+        item_id: "item-gh".to_owned(),
+        vault_id: "work".to_owned(),
+        name: "GitHub".to_owned(),
+        kind: VaultItemKind::Login,
+        cipher_type: 1,
+        folder_id: "folder-dev".to_owned(),
+        folder_name: Some("Development".to_owned()),
+        revision_date: "2026-12-01T00:00:00Z".to_owned(),
+        already_trashed: false,
+        attachment_count: 2,
+        has_oauth_overlay: true,
+        permanent: false,
+        denied_bindings: vec!["github.read".to_owned()],
+        projected_item_count: 4,
+        backup_min_items: 5,
+        approval_cap_id: "latch.admin.vault_trash".to_owned(),
+        approval_target: "target-1".to_owned(),
+        warnings: vec!["Below backup minimum".to_owned()],
+    });
+    let line = encode_ndjson_line(&payload)?;
+    assert_eq!(decode_ndjson_line::<AdminResponsePayload>(&line)?, payload);
+    assert_wire_eq(
+        &payload,
+        r#"{
+            "kind":"vault_delete_plan","item_id":"item-gh","vault_id":"work",
+            "name":"GitHub","item_kind":"login","cipher_type":1,
+            "folder_id":"folder-dev","folder_name":"Development",
+            "revision_date":"2026-12-01T00:00:00Z","already_trashed":false,
+            "attachment_count":2,"has_oauth_overlay":true,"permanent":false,
+            "denied_bindings":["github.read"],"projected_item_count":4,"backup_min_items":5,
+            "approval_cap_id":"latch.admin.vault_trash","approval_target":"target-1",
+            "warnings":["Below backup minimum"]
+        }"#,
+    )
+}
+
+#[test]
+fn vault_deleted_round_trips() -> TestResult {
+    use latch_protocol::{AdminResponsePayload, VaultDeleteOutcome, VaultDeleteResult};
+
+    let payload = AdminResponsePayload::VaultDeleted(VaultDeleteResult {
+        item_id: "item-note".to_owned(),
+        vault_id: "work".to_owned(),
+        name: "Deploy key".to_owned(),
+        kind: VaultItemKind::SecureNote,
+        folder_id: "folder-dev".to_owned(),
+        folder_name: None,
+        permanent: true,
+        outcome: VaultDeleteOutcome::PermanentlyDeleted,
+        mutated: true,
+        local_mirror_evicted: true,
+        oauth_overlay_evicted: false,
+        denied_bindings: Vec::new(),
+        approving_key_id: Some("key-1".to_owned()),
+        warnings: Vec::new(),
+    });
+    let line = encode_ndjson_line(&payload)?;
+    assert_eq!(decode_ndjson_line::<AdminResponsePayload>(&line)?, payload);
+    assert_wire_eq(
+        &payload,
+        r#"{
+            "kind":"vault_deleted","item_id":"item-note","vault_id":"work",
+            "name":"Deploy key","item_kind":"secure_note","folder_id":"folder-dev",
+            "permanent":true,"outcome":"permanently_deleted","mutated":true,
+            "local_mirror_evicted":true,"oauth_overlay_evicted":false,"approving_key_id":"key-1"
+        }"#,
+    )
+}
+
+#[test]
 fn redaction_and_ndjson_envelopes() -> TestResult {
     let fill = ResolveFillSuccess {
         v: 1,

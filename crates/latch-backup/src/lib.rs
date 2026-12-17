@@ -16,7 +16,7 @@ use latch_daemon::{
     verify_age_pq_only_header,
 };
 use latch_protocol::{
-    AdminRequest, AdminResponse, BackupMaterial, DecisionCode, DestructiveAction,
+    AdminRequest, AdminResponse, ApprovalTier, BackupMaterial, DecisionCode, DestructiveAction,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -337,6 +337,20 @@ fn age_decrypt_with_identity(
     Ok(output.stdout)
 }
 
+/// Computes the minimum number of restored vault items required during `backup run`
+/// restore verification.
+///
+/// Honors an explicit `[backup].min_items` override verbatim; otherwise counts vault-backed
+/// capabilities excluding `approval_tier = "deny"` tombstones.
+pub fn effective_min_items(cfg: &DaemonConfig, backup_cfg: &BackupConfig) -> usize {
+    backup_cfg.min_items.unwrap_or_else(|| {
+        cfg.capabilities
+            .iter()
+            .filter(|c| c.vault_item_id.is_some() && c.approval_tier != ApprovalTier::Deny)
+            .count()
+    })
+}
+
 /// Outcome of `backup run`. `failures` lists targets that did not receive a verified copy.
 #[derive(Clone, Debug, Serialize)]
 pub struct RunReport {
@@ -442,12 +456,7 @@ pub fn backup_run(
             raw_key_b64.zeroize();
             format!("in-process restore verification FAILED: {e}")
         })?;
-    let min_items = backup_cfg.min_items.unwrap_or_else(|| {
-        cfg.capabilities
-            .iter()
-            .filter(|c| c.vault_item_id.is_some())
-            .count()
-    });
+    let min_items = effective_min_items(&cfg, &backup_cfg);
     if restored_count < min_items {
         raw_key.zeroize();
         raw_key_b64.zeroize();
@@ -1464,5 +1473,137 @@ mod tests {
         // keep=0 prunes everything including incomplete newest
         let del0 = plan_prune_stamps("acme", &stamps, 0);
         assert_eq!(del0.len(), 6);
+    }
+
+    fn test_backup_config(min_items: Option<usize>) -> BackupConfig {
+        BackupConfig {
+            recipient: "age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq".to_owned(),
+            min_items,
+            key_mode: latch_daemon::BackupKeyMode::default(),
+            local_key_path: None,
+            targets: Vec::new(),
+        }
+    }
+
+    fn test_daemon_config(
+        capabilities_toml: &str,
+    ) -> Result<DaemonConfig, Box<dyn std::error::Error>> {
+        let raw = format!(
+            r#"[daemon]
+agent_socket = "/tmp/latch-test/agent.sock"
+admin_socket = "/tmp/latch-test/admin.sock"
+vault_db_path = "/tmp/latch-test/vault.db"
+audit_log_path = "/tmp/latch-test/audit.jsonl"
+audit_head_path = "/tmp/latch-test/audit.head"
+keys_dirs = ["/tmp/latch-test/keys"]
+{capabilities_toml}
+"#
+        );
+        Ok(DaemonConfig::load_from_str(&raw)?)
+    }
+
+    #[test]
+    fn effective_min_items_counts_active_vault_backed_capabilities_and_excludes_deny_and_unbacked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = test_daemon_config(
+            r#"
+[[capabilities]]
+id = "auto.backed"
+verb = "http"
+approval_tier = "auto"
+vault_item_id = "item-auto"
+
+[[capabilities]]
+id = "signed.backed"
+verb = "http"
+approval_tier = "signed_approval"
+vault_item_id = "item-signed"
+
+[[capabilities]]
+id = "deny.tombstone"
+verb = "http"
+approval_tier = "deny"
+vault_item_id = "item-denied"
+
+[[capabilities]]
+id = "auto.unbacked"
+verb = "http"
+approval_tier = "auto"
+
+[[capabilities]]
+id = "signed.unbacked"
+verb = "http"
+approval_tier = "signed_approval"
+
+[[capabilities]]
+id = "deny.unbacked"
+verb = "http"
+approval_tier = "deny"
+"#,
+        )?;
+        let backup_cfg = test_backup_config(None);
+
+        assert_eq!(effective_min_items(&cfg, &backup_cfg), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn effective_min_items_is_zero_when_only_deny_tombstones_or_unbacked_exist()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = test_daemon_config(
+            r#"
+[[capabilities]]
+id = "deny.tombstone.one"
+verb = "http"
+approval_tier = "deny"
+vault_item_id = "item-1"
+
+[[capabilities]]
+id = "deny.tombstone.two"
+verb = "http"
+approval_tier = "deny"
+vault_item_id = "item-2"
+
+[[capabilities]]
+id = "auto.unbacked"
+verb = "http"
+approval_tier = "auto"
+"#,
+        )?;
+        let backup_cfg = test_backup_config(None);
+
+        assert_eq!(effective_min_items(&cfg, &backup_cfg), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn effective_min_items_respects_explicit_override_verbatim()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = test_daemon_config(
+            r#"
+[[capabilities]]
+id = "auto.backed"
+verb = "http"
+approval_tier = "auto"
+vault_item_id = "item-auto"
+
+[[capabilities]]
+id = "signed.backed"
+verb = "http"
+approval_tier = "signed_approval"
+vault_item_id = "item-signed"
+
+[[capabilities]]
+id = "deny.tombstone"
+verb = "http"
+approval_tier = "deny"
+vault_item_id = "item-denied"
+"#,
+        )?;
+
+        assert_eq!(effective_min_items(&cfg, &test_backup_config(Some(0))), 0);
+        assert_eq!(effective_min_items(&cfg, &test_backup_config(Some(1))), 1);
+        assert_eq!(effective_min_items(&cfg, &test_backup_config(Some(5))), 5);
+        Ok(())
     }
 }

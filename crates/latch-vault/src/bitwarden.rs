@@ -741,6 +741,8 @@ mod tests {
         folder: &str,
     ) -> Result<SyncCipher, Box<dyn std::error::Error>> {
         Ok(SyncCipher {
+            reprompt: 0,
+            attachments: Vec::new(),
             id: id.to_owned(),
             cipher_type: 1,
             revision_date: "2026-12-14T00:00:00Z".to_owned(),
