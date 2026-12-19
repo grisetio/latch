@@ -2300,7 +2300,7 @@ master_password = "leaked-in-nix-store"
     cap_body.service_prefix = Some("body".to_owned());
     cap_body.port = Some(http_up_addr.port());
     cap_body.auth_scheme = AuthScheme::PlaceholderSwap;
-    cap_body.placeholder = Some("ph".to_owned());
+    cap_body.placeholder = Some("latch:body-placeholder".to_owned());
     cap_body.slot_body_field = Some("api_key".to_owned());
 
     let mut cap_cookie = cap_base("s14.cookie", CapVerb::Http, ApprovalTier::Auto);
@@ -3124,7 +3124,7 @@ master_password = "leaked-in-nix-store"
         .post(format!("http://{rev_addr}/body/body-echo"))
         .header("x-latch-lease", &tok_body)
         .header("Content-Type", "application/json")
-        .body(r#"{"api_key":"ph","other":"safe"}"#)
+        .body(r#"{"api_key":"latch:body-placeholder","other":"safe"}"#)
         .send()
         .await?;
     assert_eq!(body_ok.status(), StatusCode::OK);
@@ -3140,7 +3140,7 @@ master_password = "leaked-in-nix-store"
         .post(format!("http://{rev_addr}/body/body-echo"))
         .header("x-latch-lease", &tok_body)
         .header("Content-Type", "application/json")
-        .body(r#"{"api_key":"ph","other":"ph"}"#)
+        .body(r#"{"api_key":"latch:body-placeholder","other":"latch:body-placeholder"}"#)
         .send()
         .await?;
     assert_eq!(
