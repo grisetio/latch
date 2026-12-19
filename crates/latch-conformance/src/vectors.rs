@@ -1,5 +1,3 @@
-//! Portable cases are data, including the expected normalized wire forms,
-//! signed bytes, error codes, and audit anchors. No network or daemon needed.
 use crate::{
     Result,
     schema_gen::{Family, families},

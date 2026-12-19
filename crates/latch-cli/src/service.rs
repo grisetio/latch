@@ -1,7 +1,3 @@
-//! Per-profile `latchd` service lifecycle (`latch profile start|stop`), shared with
-//! `latch profile destroy`: launchd LaunchAgents on macOS, systemd user units elsewhere,
-//! plus first-start Secure Enclave sealing of the profile vault master key on macOS.
-
 use crate::client::{send_admin_request, send_agent_request};
 use crate::profile::{create_dir_0700, home_dir, write_file_0600_new};
 use latch_daemon::{DaemonConfig, UnsealMode, validate_pq_age_recipient};
@@ -43,8 +39,6 @@ impl ServiceManager {
     }
 }
 
-/// Where a named profile's service definition lives; the single source of truth for the
-/// launchd label, plist path, systemd unit name, and log path used by start, stop, and destroy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileService {
     pub manager: ServiceManager,
@@ -53,7 +47,6 @@ pub struct ProfileService {
     pub log_path: Option<PathBuf>,
 }
 
-/// Minimal XML text escaping for plist `<string>` and `<key>` bodies.
 pub fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -96,8 +89,6 @@ fn launchd_service(home: &Path, name: &str) -> ProfileService {
     }
 }
 
-/// True when a non-zero exit from `launchctl` or `systemctl` indicates the service is already
-/// unloaded or not registered rather than an operational error.
 fn is_service_not_loaded(manager: ServiceManager, out: &Output) -> bool {
     let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
     match manager {
@@ -118,8 +109,6 @@ fn is_service_not_loaded(manager: ServiceManager, out: &Output) -> bool {
     }
 }
 
-/// Unloads a launchd/systemd definition; `Ok(true)` when unloaded, `Ok(false)` when already
-/// unloaded/not registered, or `Err` on an unexpected service-manager failure.
 fn unload_service(service: &ProfileService) -> Result<bool, String> {
     match service.manager {
         ServiceManager::Launchd => {
@@ -161,7 +150,6 @@ fn launchd_domain() -> String {
     format!("gui/{}", latch_platform::current_uid())
 }
 
-/// Everything a service definition needs to launch `latchd` for one profile.
 #[derive(Clone, Debug)]
 pub struct LaunchSpec {
     pub label: String,
@@ -270,12 +258,8 @@ fn find_in_search_path(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf>
         .find(|candidate| is_executable_file(candidate))
 }
 
-/// Tools the daemon spawns by bare name for hardware approvals: the FIDO2 approval helper and
-/// the libfido2 command-line tools it drives.
 const FIDO2_SERVICE_TOOLS: [&str; 3] = ["latch-approve-fido2", "fido2-assert", "fido2-token"];
 
-/// Locates every tool the service needs on its `PATH`: the resolved `age` binaries plus each
-/// FIDO2 tool found on `search_path` (the installing shell's `PATH`).
 fn service_tools(
     age: Option<PathBuf>,
     se_plugin: Option<PathBuf>,
@@ -371,8 +355,6 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Loads the profile config (explicit, `LATCH_CONFIG` for `personal`, or default), requiring it
-/// to belong to `name`.
 fn load_profile_config(
     name: &str,
     explicit_config: Option<&Path>,
@@ -395,8 +377,6 @@ fn load_profile_config(
     Ok((cfg_path, cfg))
 }
 
-/// Removes files it tracks on drop unless disarmed, so a failed provisioning or enrollment step
-/// leaves no partial artifacts behind.
 pub(crate) struct PartialFiles(Vec<PathBuf>);
 
 impl PartialFiles {
@@ -440,8 +420,6 @@ fn recipient_from_lines(text: &str) -> Option<String> {
     })
 }
 
-/// Generates a Secure Enclave age identity and a fresh vault master key sealed to its
-/// post-quantum recipient, returning both paths and a rollback guard.
 pub(crate) fn provision_secure_enclave_files(
     cfg_path: &Path,
     data_dir: &Path,
@@ -539,8 +517,6 @@ pub(crate) fn provision_secure_enclave_files(
     Ok((identity_path, sealed_path, partial))
 }
 
-/// Generates a Secure Enclave age identity and a fresh vault master key sealed to its
-/// post-quantum recipient, then records both paths in the profile's `latch.toml`.
 fn provision_secure_enclave(
     cfg_path: &Path,
     cfg: &mut DaemonConfig,
@@ -604,7 +580,6 @@ fn stop_profile_daemon(
     })
 }
 
-/// Stops and removes a profile's service definition (used by `profile destroy`).
 pub fn uninstall_profile_service(name: &str) -> Result<(), String> {
     let service = profile_service(name, ServiceManager::native());
     if !service.definition_path.exists() {
@@ -702,9 +677,6 @@ pub(crate) struct ProfileStartSummary {
     pub(crate) note: Option<String>,
 }
 
-/// Decides whether `profile start` should auto-provision macOS Secure Enclave sealing for `cfg`.
-/// An explicit `unseal_mode = "passphrase"` in `latch.toml` persists across restarts and opts out
-/// even when `--no-se` is not passed.
 fn should_auto_provision_se(manager: ServiceManager, cfg: &DaemonConfig, no_se: bool) -> bool {
     let se_unconfigured =
         cfg.daemon.sealed_master_key_path.is_none() && cfg.daemon.age_se_identity_path.is_none();
@@ -1103,7 +1075,6 @@ mod tests {
             format!("/nix/a/bin:{}:/usr/bin:/bin", fido.path().display())
         );
 
-        // A non-executable `fido2-assert` is not a tool.
         std::fs::set_permissions(&assert_bin, std::fs::Permissions::from_mode(0o644))?;
         let tools = service_tools(None, None, Some(search.as_os_str()));
         assert_eq!(service_path_env(&tools), "/usr/bin:/bin");

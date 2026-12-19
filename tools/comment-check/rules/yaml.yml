@@ -1,0 +1,8 @@
+id: yaml-comments
+language: Yaml
+severity: error
+message: Remove the YAML comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: comment

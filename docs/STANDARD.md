@@ -62,7 +62,7 @@ All socket-based control planes (`agent.sock`, `admin.sock`, and `browser.sock`)
 - **Framing:** Exactly one compact JSON object per line, terminated by a single LF (`0x0A`). Embedded `\n` or `\r` characters inside a JSON line are forbidden and must be rejected.
 - **Line size limits:** Inbound requests are capped at `64 KiB` (`65536` bytes, excluding the trailing newline). Outbound RPC responses are capped at `16 MiB` (`16777216` bytes). Oversized frames fail closed without parsing.
 - **Optional listeners:** Only `agent.sock` and `admin.sock` are required for a minimal broker. `browser_socket`, `ssh_agent_socket`, `reverse_proxy_addr`, and `forward_proxy_addr` are optional and bind only when configured.
-- **Socket safety:** Clients verifying sockets in shared temporary directories (`/tmp`, `/private/tmp`), or connecting to `admin.sock`, verify socket ownership before sending requests.
+- **Socket safety:** Clients verify socket ownership before sending requests to `admin.sock` or to any socket inside a shared temporary directory (`/tmp`, `/private/tmp`).
 
 ## 3. Core Data Model and Unified Addressing
 
@@ -135,9 +135,9 @@ Broker responses and audit records share a typed `DecisionCode` enum serialized 
 | `broker_down` | Broker is unreachable or unavailable |
 | `forbidden` | Caller is not permitted to use the broker (for example a tainted descendant of `latch run` or a disallowed socket operation) |
 
-Clients must also support a twelfth deserialization fallback, `unknown`, for forward compatibility when a newer broker emits an unrecognized code. A broker must never emit `unknown`, and an audit ledger must reject `unknown` during both append and verification.
+Clients must also support a twelfth deserialization fallback, `unknown`, for forward compatibility when a newer broker emits an unrecognized code. A broker must never emit `unknown`. An audit ledger must reject `unknown` during both append and verification.
 
-Human-readable CLI errors follow the single-line prefix convention:
+Human-readable CLI errors follow this single-line prefix convention:
 
 ```text
 latch: <code> (<detail>; request_id=<id>): <guidance>
@@ -156,15 +156,15 @@ Parsing and validation rules:
 
 - Maximum length is `4096` bytes after surrounding whitespace is trimmed. Control characters are forbidden before and after decoding.
 - Each `/`-separated segment is percent-decoded (`%2F` decodes to `/`, `%25` decodes to `%`). Decoded segments must be valid UTF-8, non-empty after trimming, and free of control characters.
-- Two segments form `<item>/<field>` (omitting `<vault>`); three segments form `<vault>/<item>/<field>`. Any other segment count is rejected.
+- Two segments form `<item>/<field>` (omitting `<vault>`). Three segments form `<vault>/<item>/<field>`. Any other segment count is rejected.
 - Canonical field selectors are `username`, `password`, `totp`, and `field:<name>`.
-- Under `deadbolt://`, `otp` is accepted as an alias for `totp`, and a bare custom field name is accepted and normalized to `field:<name>`.
+- Under `deadbolt://`, `otp` is accepted as an alias for `totp`. A bare custom field name is accepted and normalized to `field:<name>`.
 - Custom field names starting with `latch.` (case-insensitive after trimming) are reserved broker metadata and are never addressable.
 
 Item and vault resolution rules:
 
-1. **Vault routing:** Under `latch://`, an explicit `<vault>` must match a registered Latch vault ID; omitting `<vault>` targets the configured default vault. Under `deadbolt://`, an explicit `<vault>` that matches a registered Latch vault ID routes to that provider; otherwise, if exactly one `deadbolt` provider is registered, the URI routes to it with `<vault>` forwarded as the Deadbolt vault name (or Deadbolt's default vault when omitted). If no `deadbolt` provider is registered, a vault-less `deadbolt://` URI falls back to the default vault. If multiple `deadbolt` providers are registered, callers must specify a Latch vault ID explicitly.
-2. **Item matching:** An exact `item_id` match wins immediately. Otherwise, the broker gathers all items whose `item_id` begins with `<item>` (case-insensitive ASCII prefix when `<item>` is at least 8 characters, or at least 4 ASCII hex digits) together with all items whose trimmed title equals `<item>` case-insensitively. Exactly one candidate resolves; zero candidates return `not_found`, and two or more fail closed as ambiguous so a short ID prefix can never silently shadow a title.
+1. **Vault routing:** Under `latch://`, an explicit `<vault>` must match a registered Latch vault ID, and omitting `<vault>` targets the configured default vault. Under `deadbolt://`, an explicit `<vault>` that matches a registered Latch vault ID routes to that provider. Otherwise, if exactly one `deadbolt` provider is registered, the URI routes to it and forwards `<vault>` as the Deadbolt vault name (or Deadbolt's default vault when omitted). If no `deadbolt` provider is registered, a vault-less `deadbolt://` URI falls back to the default vault. If multiple `deadbolt` providers are registered, callers must specify a Latch vault ID explicitly.
+2. **Item matching:** An exact `item_id` match wins immediately. Otherwise, the broker gathers two sets of candidates: items whose `item_id` starts with `<item>` (case-insensitive ASCII prefix when `<item>` has at least 8 characters, or at least 4 ASCII hex digits) and items whose trimmed title equals `<item>` case-insensitively. Exactly one candidate resolves. Zero candidates return `not_found`, and two or more fail closed as ambiguous so a short ID prefix can never silently shadow a title.
 3. **Service-credential exclusion:** Items bound to a static `[[capabilities]]` entry or an `[[alias_providers]]` entry are service credentials. URI references to service credentials fail closed with `forbidden`, preserving capability confinement.
 
 ## 4. Plane 1: Broker Isolation, Policy, and Audit (`audit-v1`)
@@ -230,7 +230,7 @@ Each stored JSONL line flattens `AuditEvent` with `prev_hash` and `entry_hash`:
   entry_hash = lowercase_hex(SHA-256("latch-audit-v1\0" || prev_hash || "\0" || compact_event_json))
   ```
 - **Sequence monotonicity:** `seq` starts at `1` and increments by `1` per line.
-- **External head anchor:** After syncing each appended line, the broker atomically updates a separate head-anchor file (`<seq>:<head_hash>\n`) using a unique sibling temporary file (`O_CREAT | O_EXCL`), `fsync`, and `rename`. Verification checks the full chain from genesis and matches the final `(seq, entry_hash)` against the anchor to detect truncation, deletion, insertion, or tampering. When opening an existing ledger at daemon startup, a single-entry-ahead crash between log sync and anchor rename is recovered cleanly by rewriting the anchor; a gap of two or more entries fails closed.
+- **External head anchor:** After syncing each appended line, the broker atomically updates a separate head-anchor file (`<seq>:<head_hash>\n`) using a unique sibling temporary file (`O_CREAT | O_EXCL`), `fsync`, and `rename`. Verification checks the full chain from genesis and matches the final `(seq, entry_hash)` against the anchor to detect truncation, deletion, insertion, or tampering. At daemon startup, a one-entry gap from a crash between log sync and anchor rename is recovered by rewriting the anchor. A gap of two or more entries fails closed.
 
 ## 5. Plane 2: Agent Protocol (`agent-v1`)
 
@@ -282,35 +282,35 @@ Clients determine `session_id` in this strict precedence order:
 
 `run_open`, `run_begin`, and `run_close` execute on a single persistent `agent.sock` connection held open for the lifetime of the child process:
 
-1. `run_open` returns `RunOpenedPayload` containing `run_id`, effective `mode` (`auto`, `base_url`, or `forward_proxy`), value-free `env` (placeholders, base URLs, proxy variables), optional `proxy_url`, optional `ca_cert_pem`, optional zeroized `exec_env` (for direct env/stdin release), and `lease_ids`.
+1. `run_open` returns `RunOpenedPayload` with `run_id`, effective `mode` (`auto`, `base_url`, or `forward_proxy`), value-free `env` (placeholders, base URLs, and proxy variables), optional `proxy_url`, optional `ca_cert_pem`, optional zeroized `exec_env` (for direct env or stdin release), and `lease_ids`.
 2. `run_begin` registers the control connection's kernel-verified peer PID as the taint root before the child is spawned.
 3. `run_close` (or closing the control connection on normal exit or crash) revokes the run grant and removes the taint entry immediately.
 
 Four delivery facades ride this lifecycle:
 
 - **Base-URL reverse proxy (`base_url`, default under `auto` when every route declares `base_url_env`):** The broker creates a `RunProxyGrant` scoped to `/_run/<token>/<prefix>`, mints a per-run format-preserving placeholder for the capability's `env_var`, and sets `<base_url_env>` to the loopback reverse-proxy URL. On outbound requests, the proxy verifies the grant, swaps or signs authentication headers (including AWS SigV4, OCI RSA-SHA256, GitHub App, OAuth 2.1, and Tailscale OAuth), enforces dial-time SSRF checks, blocks outbound secret leaks, and redacts leaked tokens from streaming responses.
-- **Forward HTTPS MITM proxy (`forward_proxy`, selected via `--proxy` or when a route lacks `base_url_env`):** The broker binds a `RunProxyGrant` on the forward proxy and returns `proxy_url` and `ca_cert_pem`. The runner writes a `0600` combined CA bundle (system roots plus the session CA so tunnelled non-MITM hosts stay trusted) and a `0600` session-CA-only file for additive runtimes, removes both on exit, and sets `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`, `NO_PROXY`/`no_proxy` (merging `127.0.0.1,localhost,::1`), `NODE_USE_ENV_PROXY=1`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `AWS_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT`. HTTP `CONNECT` validates the run grant without debiting a lease use; each decrypted inner HTTP request is authorized and debited once.
-- **Ad-hoc per-run routes (`adhoc_routes`):** Clients may specify ephemeral Deadbolt-compatible routes (`alias`, `upstream_url`, `auth_scheme`, `secret_ref`, optional `header_name`, `env_var`, `base_url_env`, `methods`, `path_prefixes`, `path_globs`, AWS SigV4 fields, `max_body_bytes`) without pre-declaring static capabilities in `latch.toml`. Ad-hoc routes are gated by `[daemon].default_adhoc_route_tier` (default `signed_approval`) with service-credential exclusion and origin checks.
+- **Forward HTTPS MITM proxy (`forward_proxy`, selected via `--proxy` or when a route lacks `base_url_env`):** The broker binds a `RunProxyGrant` on the forward proxy and returns `proxy_url` and `ca_cert_pem`. The runner writes two `0600` files and removes both on exit: a combined bundle of OS roots and the session CA (so tunnelled non-MITM hosts stay trusted) and a session-CA-only file for additive runtimes. The runner sets `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`, `NO_PROXY`/`no_proxy` (merging `127.0.0.1,localhost,::1`), `NODE_USE_ENV_PROXY=1`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `AWS_CA_BUNDLE`, `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT`. HTTP `CONNECT` validates the run grant without debiting a lease use. Each decrypted inner HTTP request is authorized and debited once.
+- **Ad-hoc per-run routes (`adhoc_routes`):** Clients may declare ephemeral Deadbolt-compatible routes (`alias`, `upstream_url`, `auth_scheme`, `secret_ref`, optional `header_name`, `env_var`, `base_url_env`, `methods`, `path_prefixes`, `path_globs`, AWS SigV4 fields, `max_body_bytes`) without pre-declaring static capabilities in `latch.toml`. `[daemon].default_adhoc_route_tier` (default `signed_approval`), service-credential exclusion, and origin checks gate every ad-hoc route.
 - **Direct env and stdin injection:** `run_open` supports `env_refs` (`VAR=latch://...` or `deadbolt://...`), single-field vault item release (`item_id`, `field`, optional `vault_id`), blind capture release (`capture_id`), and single `exec` capability delivery on `stdin`. Released values travel inside zeroized `exec_env` alongside `scrub_values` so the runner masks leaked values from child stdout and stderr.
 
 ### 5.4 Template Injection (`inject_prepare`)
 
 `inject_prepare` authorizes and resolves a list of `latch://` or `deadbolt://` references for rendering a template:
 
-- `output_path` is either `"-"` for stdout or an absolute file path. Decoding also accepts `/dev/stdout` and normalizes it to `"-"`. Relative paths and control characters are rejected.
-- `inject_prepare` is gated by `CapVerb::Reveal` and `[daemon].default_inject_file_tier` (enforcing a floor of `signed_approval` unless set to `deny`).
-- **Responsibility split:** The broker validates policy, obtains any required hardware approval bound to the canonical target and reference identities, records the audit event, and authorizes disclosure of `RedactedInjectValues` to the caller over `agent.sock`. The client (`latch inject`) owns template parsing (`{{ latch://... }}` and `{{ deadbolt://... }}`), rendering, and atomic file output. For file targets, the client rejects symlinks, writes a sibling temporary file with `O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0600`, fsyncs file and parent directory, renames atomically, and records `(dev, ino, mtime, sha256)` under a lockfile (`injected.json`) so manual edits are never overwritten without `--force`.
+- `output_path` is either `"-"` for stdout or an absolute file path. Decoding accepts `/dev/stdout` and normalizes it to `"-"`. Relative paths and control characters are rejected.
+- `inject_prepare` is gated by `CapVerb::Reveal` and `[daemon].default_inject_file_tier`, which enforces a floor of `signed_approval` unless set to `deny`.
+- **Responsibility split:** The broker validates policy, obtains any required hardware approval bound to the canonical target and reference identities, records the audit event, and discloses `RedactedInjectValues` over `agent.sock`. The client (`latch inject`) parses `{{ latch://... }}` and `{{ deadbolt://... }}` placeholders, renders the template, and writes output. For file targets, the client rejects symlinks, writes a sibling temporary file with `O_CREAT | O_EXCL | O_NOFOLLOW` at mode `0600`, fsyncs the file and parent directory, and renames atomically. It also records `(dev, ino, mtime, sha256)` in `injected.json` under a lockfile so manual edits are never overwritten without `--force`.
 
 ### 5.5 Standard Credential Helpers (`credential_helper`)
 
 `credential_helper` serves `git-credential-latch` and `docker-credential-latch`:
 
 - Request fields: `protocol`, `host`, optional `path`, `username`, `wait_timeout_secs`, `lease_token`.
-- The broker validates the canonical origin and path, searches mirrored vaults for a single non-service login matching the origin, optional path prefix, and optional username, rejects ambiguous matches or values containing `\n`, `\r`, or `\0`, enforces `CapVerb::Reveal` under `[daemon].default_credential_helper_tier` (default `signed_approval`), and returns `RedactedCredential { username?, secret }`.
+- The broker validates the canonical origin and path, then searches mirrored vaults for a single non-service login matching the origin, optional path prefix, and optional username. Ambiguous matches and values containing `\n`, `\r`, or `\0` are rejected. Access requires `CapVerb::Reveal` under `[daemon].default_credential_helper_tier` (default `signed_approval`), and successful calls return `RedactedCredential { username?, secret }`.
 
 ### 5.6 Blind Capture, Generation, and Session Revocation
 
-- **Blind captures:** Secrets captured by the browser plane (`capture.submit`) or generated with `generate_secret` remain in broker session memory. Agents inspect metadata with `capture_list`, drop them with `capture_drop`, persist them into a writable vault with `capture_save`, or deliver them to a command with `run_open` (`capture_id`).
+- **Blind captures:** Secrets captured by the browser plane (`capture.submit`) or generated with `generate_secret` remain in broker session memory. Agents inspect metadata with `capture_list`, drop captures with `capture_drop`, persist them into a writable vault with `capture_save`, or deliver them to a command with `run_open` (`capture_id`).
 - **Broker-side generation:** `generate_login`, `generate_secret`, and `generate_alias` create strong passwords, passphrases, random secrets, and email aliases inside `latchd`. Only value-free metadata (vault item summary, username, alias address, entropy bits, `generation_id`, or `CaptureSummary`) is returned; generated passwords and secrets never enter the agent response. `list_generate_providers` exposes configured alias providers and minimum entropy floors.
 - **Session revocation:** `session_revoke` is a unit request (`{"v":1,"id":"...","session_id":"...","op":"session_revoke"}`) that revokes every active lease belonging to the envelope's `session_id` and returns `{"kind":"session_revoked","revoked":<count>}`.
 
@@ -318,26 +318,31 @@ Four delivery facades ride this lifecycle:
 
 Schema: [`schemas/v1/browser-v1.schema.json`](../schemas/v1/browser-v1.schema.json)
 
-All requests on `browser.sock` use canonical dotted `op` names (`origin.list`, `fill.resolve`, `passkey.sign`, `capture.check`, `capture.submit`, `host.hello`, `login.report`, `session.read_cookies`). Every response that carries a boolean `ok` field must be decoded by inspecting `ok` first: `ok: true` parses only as the operation's success type and `ok: false` parses only as `FillFailureResponse` (`code` in `origin_mismatch`, `not_found`, `locked`, `needs_approval`, `denied`, `forbidden`, `no_totp`, `broker_error`).
+All requests on `browser.sock` use canonical dotted `op` names: `origin.list`, `fill.resolve`, `passkey.sign`, `capture.check`, `capture.submit`, `host.hello`, `login.report`, and `session.read_cookies`.
+
+Every response that carries a boolean `ok` field must be decoded by inspecting `ok` first. `ok: true` parses only as the operation's success type. `ok: false` parses only as `FillFailureResponse`, whose `code` is one of `origin_mismatch`, `not_found`, `locked`, `needs_approval`, `denied`, `forbidden`, `no_totp`, or `broker_error`.
 
 ### 6.1 Pull Mode (Browser Automation Drivers)
 
 Pull mode serves browser automation drivers such as Playwright, Puppeteer, and CDP or WebDriver BiDi controllers:
 
-- **`origin.list`:** Lists value-free `OriginItemSummary` entries matching `(origin, frame_origin)` with optional `fields` and `rp_id` filters, ranked by `match_kind` (`exact`, `parent`, `sibling`). Carries `vault_id`, public `passkeys` (`credential_id`, `rp_id`), and `requires_approval`.
-- **`fill.resolve`:** Resolves requested fields (`username`, `password`, `totp`, `field:<name>`) for `(origin, frame_origin, form_action_origin, item_id, tab_id, nonce)` after strict origin validation and policy/approval verification. Returns zeroized `ResolvedFillValues` and `scrub_values`.
+- **`origin.list`:** Lists value-free `OriginItemSummary` entries matching `(origin, frame_origin)` with optional `fields` and `rp_id` filters, ranked by `match_kind` (`exact`, `parent`, `sibling`). Entries carry `vault_id`, public `passkeys` (`credential_id`, `rp_id`), and `requires_approval`.
+- **`fill.resolve`:** Resolves requested fields (`username`, `password`, `totp`, `field:<name>`) for `(origin, frame_origin, form_action_origin, item_id, tab_id, nonce)` after strict origin validation and policy or approval checks. Returns zeroized `ResolvedFillValues` and `scrub_values`.
 - **`passkey.sign`:** Signs a WebAuthn assertion inside the broker so passkey private keys never cross `browser.sock`.
   - The driver sends `{ v: 1, id, op: "passkey.sign", origin, frame_origin, rp_id, item_id, allow_credential_ids_b64url?, challenge_b64url, user_verification, purpose, session_id, nonce, wait_timeout_secs?, vault_id? }`.
-  - The broker verifies `origin == frame_origin`, checks `webauthn_site(rp_id, origin)`, refuses any `rp_id` bound to an enrolled Latch approver key, rejects non-zero stored `sign_count` and non-ES256/P-256 keys, escalates to `signed_approval` whenever `user_verification == "required"`, builds `clientDataJSON` itself, enforces a single-use challenge-bound `BrowserPasskey` lease, signs with ES256 (`UP` always set, `UV` set only after hardware-verified approval, `BE | BS` set for synced vault passkeys), and returns `SignPasskeySuccess` (`credential_id_b64url`, `rp_id`, `client_data_json_b64url`, `authenticator_data_b64url`, `signature_der_b64url`, `user_handle_b64url`, `sign_count`).
+  - The broker verifies `origin == frame_origin`, checks `webauthn_site(rp_id, origin)`, and refuses any `rp_id` bound to an enrolled Latch approver key.
+  - It rejects non-zero stored `sign_count` and non-ES256 or non-P-256 keys, and escalates to `signed_approval` whenever `user_verification == "required"`.
+  - It builds `clientDataJSON` itself, enforces a single-use challenge-bound `BrowserPasskey` lease, and signs with ES256 (`UP` always set, `UV` set only after hardware-verified approval, `BE | BS` set for synced vault passkeys).
+  - It returns `SignPasskeySuccess` (`credential_id_b64url`, `rp_id`, `client_data_json_b64url`, `authenticator_data_b64url`, `signature_der_b64url`, `user_handle_b64url`, `sign_count`).
 - **`capture.check` and `capture.submit`:** `capture.check` returns value-free capture limits (`max_bytes`, `min_bytes`, `ttl_secs`, `available_slots`) for `(origin, frame_origin, session_id)`. `capture.submit` stores a captured secret in session memory and returns only `{ capture_id, origin, byte_len, expires_at }`.
 
 ### 6.2 Push Mode (Deadbolt-Compatible `browser fill` Ceremony)
 
 Push mode lets an agent request a browser sign-in (`AgentRequest::BrowserFill` / `latch browser fill`) without learning candidate titles, usernames, or passwords:
 
-1. **Registration (`host.hello`):** A browser host connects to `browser.sock`, sends `{"v":1,"id":"...","op":"host.hello","host_name":"...","capabilities":["browser_fill","browser_session"]}`, and receives `host_id`. The connection stays open full-duplex, and all server calls remain connection-local so no host can answer another host's ceremony.
+1. **Registration (`host.hello`):** A browser host connects to `browser.sock`, sends `{"v":1,"id":"...","op":"host.hello","host_name":"...","capabilities":["browser_fill","browser_session"]}`, and receives `host_id`. The connection stays open full-duplex. All server calls stay connection-local so no host can answer another host's ceremony.
 2. **Preflight (`browser.preflight`):** The broker broadcasts `browser.preflight` (`request_id`, `origin`) to eligible hosts. Each host responds with value-free `BrowserTabCandidate` records (`tab_id`, `status` in `ready | hidden | signed_in | no_sign_in`, `origin`). Exactly one `ready` tab on the exact origin must exist; multiple ready tabs fail closed with `ambiguous_tab`.
-3. **Approval and dispatch (`browser.go` / `browser.cancel`):** The broker selects the single matching login, verifies policy and obtains approval, and sends `browser.go` (the only server-pushed frame containing secret `values` and `scrub_values`) to the winning host. If a ceremony is aborted or superseded, the broker sends `browser.cancel`.
+3. **Approval and dispatch (`browser.go` / `browser.cancel`):** The broker selects the single matching login, verifies policy, obtains approval, and sends `browser.go` to the winning host. `browser.go` is the only server-pushed frame containing secret `values` and `scrub_values`. If a ceremony is aborted or superseded, the broker sends `browser.cancel`.
 4. **Progress reporting (`login.report`):** The host reports progress with `state` (`BrowserFillState`) and optional `reason`. The broker returns one value-free `{ request_id, state, reason? }` object to the agent:
    - **Non-terminal states:** `pending`, `filled`, `submitted`.
    - **Terminal states:**
@@ -352,9 +357,9 @@ A browser host that supplies domain cookies for HTTP session re-authentication a
 
 ### 6.4 Native Messaging v6 Bridge (`dev.latch.browser`)
 
-`latch-browser-host` bridges Chromium and Firefox Native Messaging (4-byte native-endian length prefix + UTF-8 JSON, `<= 64 KiB` inbound, `<= 1 MiB` outbound) onto `browser.sock`:
+`latch-browser-host` bridges Chromium and Firefox Native Messaging (4-byte native-endian length prefix plus UTF-8 JSON, `<= 64 KiB` inbound, `<= 1 MiB` outbound) onto `browser.sock`:
 
-- **Host name:** Registered as `dev.latch.browser` (distinct from `anomaly.deadbolt.browser` so both hosts coexist cleanly).
+- **Host name:** Registered as `dev.latch.browser`, separate from `anomaly.deadbolt.browser` so both hosts coexist cleanly.
 - **Protocol compatibility:** Implements Deadbolt Native Messaging protocol v6 (`hello`, `list`, `fill`, `passkey-list`, `passkey-get`, `login`, `login-report`), advertising `["list", "fill", "passkeys", "agent-login"]`.
 - **Manifest installation:** `latch-browser-host install-manifest --browser chrome|chromium|brave|edge|firefox|all --extension-id <id>... [--path <abs-binary>] [--dry-run] [--uninstall]` writes per-user manifests atomically at mode `0644`.
   - Chromium-family browsers (Chrome, Chromium, Brave, Edge) take 32-character `a`-`p` extension IDs and write `allowed_origins` (`["chrome-extension://<id>/"]`).
@@ -402,8 +407,8 @@ Validation invariants:
 - `v == 1`, `kind == "capability"`.
 - `nonce` and `host.machineId` decode to exactly `32` bytes via unpadded base64url.
 - `issuedAt >= 0`, `expiresAt > issuedAt`, and `expiresAt - issuedAt <= 300`.
-- `brokerKeyId` and every entry in `keyIds` are valid 22-character key IDs; `keyIds` is non-empty, strictly ascending, and deduplicated.
-- `capability.verb` accepts any of the 10 `CapVerb` values as well as `"admin"` for destructive administrative operations on `admin.sock`: profile destruction (`latch.admin.destroy_profile`), backup purge (`latch.admin.purge_backups`), backup prune (`latch.admin.prune_backups`), handover export (`latch.admin.handover_export`), soft deletion of a remote vault item to Trash (`latch.admin.vault_trash` with `methods: ["trash"]`), and permanent deletion of a remote vault item (`latch.admin.vault_purge` with `methods: ["permanent_delete"]`). These operations reuse the existing `approval-v1` and `audit-v1` wire schemas without breaking changes, and `agent-v1` never exposes them.
+- `brokerKeyId` and every entry in `keyIds` are valid 22-character key IDs. `keyIds` is non-empty, strictly ascending, and deduplicated.
+- `capability.verb` accepts any of the 10 `CapVerb` values as well as `"admin"` for destructive administrative actions on `admin.sock`. Those admin actions are profile destruction (`latch.admin.destroy_profile`), backup purge (`latch.admin.purge_backups`), backup prune (`latch.admin.prune_backups`), handover export (`latch.admin.handover_export`), soft deletion of a remote vault item to Trash (`latch.admin.vault_trash` with `methods: ["trash"]`), and permanent deletion of a remote vault item (`latch.admin.vault_purge` with `methods: ["permanent_delete"]`). They reuse `approval-v1` and `audit-v1` without breaking changes, and `agent-v1` never exposes them.
 - `capability.leaseTtlSecs >= 1`, `capability.maxUses >= 1`, and `capability.methods` contains no empty strings.
 - Decoding re-serializes the parsed struct and requires byte-for-byte equality with the input bytes.
 
@@ -414,7 +419,7 @@ Validation invariants:
 - **WebAuthn challenge:** `challenge = base64url_nopad(SHA-256(signed_message))`.
 - **Key ID:** `keyId = base64url_nopad(SHA-256(SPKI_DER)[0..16])` (22 ASCII base64url characters).
 - **Comparison code:** Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`) of the first `50` bits of `SHA-256(SPKI_DER)`, formatted `XXXXX-XXXXX`.
-- **Enrolled key storage:** Public key files live in root-owned directories configured via `[daemon].keys_dirs` (default `/etc/latch/keys/<user>`). Each file is named `<keyId>.json` (max `64 KiB`), must match its filename and `SHA-256(SPKI_DER)`, and contains `version: 1`, `keyId`, `alg` (`"es256"` or `"webauthn-es256"`), `publicKey` (unpadded base64url P-256 X.509 SPKI DER), `label`, `securityLevel`, `enrolledAt`, and optional `webauthn` (`rpId`, `origin`, `credentialId`), `synced`, `aaguid`, or `attestationSummary`. Conflicting key definitions for the same `keyId` fail closed.
+- **Enrolled key storage:** Public key files live in root-owned directories configured via `[daemon].keys_dirs` (default `/etc/latch/keys/<user>`). Each file is named `<keyId>.json` (max `64 KiB`), and its filename, embedded `keyId`, and `SHA-256(SPKI_DER)` must agree. Each file carries `version: 1`, `keyId`, `alg` (`"es256"` or `"webauthn-es256"`), `publicKey` (unpadded base64url P-256 X.509 SPKI DER), `label`, `securityLevel`, and `enrolledAt`, plus optional `webauthn` (`rpId`, `origin`, `credentialId`), `synced`, `aaguid`, or `attestationSummary`. Conflicting key definitions for the same `keyId` fail closed.
 
 ### 7.3 Verification Rules and Strict Error Precedence
 
@@ -467,7 +472,7 @@ command = "/usr/local/bin/my-approver"
 args = ["--stdio"]
 ```
 
-The broker verifies every candidate signature outside policy locks, commits the first valid signature using compare-and-swap, and immediately cancels all competing approvers (closing stdio pipes and terminating child processes so modal prompts such as Touch ID dismiss immediately).
+The broker verifies every candidate signature outside policy locks and commits the first valid signature using compare-and-swap. It immediately cancels all competing approvers, closing stdio pipes and terminating child processes so modal prompts such as Touch ID dismiss right away.
 
 Wire exchange (`latch-approval-v1`, NDJSON lines, reply ceiling `256 KiB`):
 
@@ -515,7 +520,7 @@ Schema: [`schemas/v1/vault-exec-v1.schema.json`](../schemas/v1/vault-exec-v1.sch
 
 Vault providers separate secret storage from policy through closed dispatch (`VaultProvider` inside `VaultRegistry`). Every provider declares a `VaultStorageMode`:
 
-- **`Mirrored` (`local`, `bitwarden`):** Decrypted items are stored in Latch's local XAES-256-GCM SQLite store using neutral v2 AAD authentication (`aad_version = 2`, authenticating `vault_id`, `kind`, `browser_fillable`, and opaque `provider_meta` bytes). No two mirrored providers may share one store vault.
+- **`Mirrored` (`local`, `bitwarden`):** Decrypted items live in Latch's local XAES-256-GCM SQLite store under neutral v2 AAD (`aad_version = 2`), which authenticates `vault_id`, `kind`, `browser_fillable`, and opaque `provider_meta` bytes. No two mirrored providers may share one store vault.
   - `local`: Built-in encrypted SQLite vault with no external dependencies.
   - `bitwarden`: Native Bitwarden and Vaultwarden v1/v2 sync client with provider-scoped collection and folder allowlists, plus `admin.sock`-only remote deletion (`vault_delete`) scoped to personal Login and Secure Note items inside `allowed_folder_ids`.
 - **`Live` (`deadbolt`, `exec`):** Queried on demand without copying values into Latch's SQLite store. Bulk export (`list_items`, `get_item`) and broker-side writes are refused with `unsupported`.
@@ -536,11 +541,11 @@ All providers expose one value-free metadata shape (`NeutralItemMeta`):
 | `uris` | `string[]` | Associated login URIs |
 | `provider_meta` | `bytes` | Opaque provider-owned metadata |
 
-Service-credential exclusion (`ServiceCredentialCheck`) runs across both storage modes: mirrored items bound to a static capability or alias provider are refused before their value is read, and live provider resolutions are dropped unseen if the resolved item matches a service credential.
+Service-credential exclusion (`ServiceCredentialCheck`) runs across both storage modes. Mirrored items bound to a static capability or alias provider are refused before their value is read. Live provider resolutions are dropped unseen if the resolved item matches a service credential.
 
 ### 8.2 `vault-exec-v1` Helper Contract
 
-An `exec` vault provider executes an administrator-configured binary directly (no shell) with fixed arguments, a cleared environment containing only minimal passthrough variables (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`) plus configured extra variables, and `stderr` redirected to `/dev/null`.
+An `exec` vault provider executes an administrator-configured binary directly (no shell) with fixed arguments and `stderr` redirected to `/dev/null`. `latchd` clears the child environment and passes only the minimal passthrough list (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`). Additional entries via `ExecProviderConfig.env` apply only when embedding `ExecVaultProvider` directly in Rust.
 
 The helper reads one compact JSON line from stdin and writes one JSON object to stdout:
 
@@ -574,7 +579,7 @@ Runtime safety and path hygiene:
 
 - **Timeout:** `10` seconds per invocation (`DEFAULT_EXEC_TIMEOUT`).
 - **Output cap:** `64 KiB` (`65536` bytes) read into a zeroized buffer. If a helper exits non-zero with unreadable output, the broker reports only the exit status and never echoes stdout.
-- **Executable and ancestor checks:** Validated at startup and re-verified before **every** invocation. `command` must be an absolute path whose canonical target is a regular, owner-executable file (`mode & 0o100 != 0`), owned by root (`uid 0`) or the daemon UID, and not group- or world-writable (`mode & 0o022 == 0`). Every ancestor directory along both the configured path (protecting symlink hops) and the canonical target must be owned by root or the daemon UID and must not be group- or world-writable unless the sticky bit (`0o1000`) is set.
+- **Executable and ancestor checks:** Validated at startup and re-verified before **every** invocation. `command` must be an absolute path whose canonical target is a regular, owner-executable file (`mode & 0o100 != 0`), owned by root (`uid 0`) or the daemon UID, and not group- or world-writable (`mode & 0o022 == 0`). Every ancestor directory along both the configured path (covering symlink hops) and the canonical target must be owned by root or the daemon UID. Ancestor directories must not be group- or world-writable unless the sticky bit (`0o1000`) is set.
 
 ## 9. Versioning, Stability, and Conformance
 
@@ -589,12 +594,13 @@ Runtime safety and path hygiene:
 Third-party brokers, browser adapters, hardware approvers, and `exec` vault helpers validate wire interoperability against three artifacts in this repository:
 
 - **JSON Schemas:** [`schemas/v1/`](../schemas/v1/) (`agent-v1.schema.json`, `browser-v1.schema.json`, `approval-v1.schema.json`, `vault-exec-v1.schema.json`, `audit-v1.schema.json`).
-- **Golden Test Vectors:** [`spec/v1/vectors/`](../spec/v1/vectors/) covering canonical approval payloads, `es256-der` and `webauthn-es256` signatures, verification error precedence, URI parsing, `audit-v1` hash chains, and `vault-exec-v1` exchanges.
-- **Conformance Runner (`latch-conformance`):**
+- **Golden Test Vectors:** [`spec/v1/vectors/`](../spec/v1/vectors/) covering `agent-v1`, `browser-v1`, `approval-v1` (canonical payloads, `es256-der` and `webauthn-es256` signatures, and verification error precedence), `uri-v1`, `audit-v1` hash chains, and `vault-exec-v1` exchanges.
+- **Conformance Runner (`latch-conformance`):** Supports global flags `--format text|json` (default `text`) and `--timeout-secs <N>` (default `10`) across all modes:
 
 | Conformance Profile | CLI Flag | Scope Verified |
 | --- | --- | --- |
-| Offline vectors and schemas | `--vectors [--vectors-dir <dir>] [--schemas-dir <dir>]` | Canonical JSON encodings, cryptographic signatures, error precedence, URI grammar, and `audit-v1` chains |
+| Offline vectors and schemas | `--vectors [--vectors-dir <dir>] [--schemas-dir <dir>]` | Canonical JSON encodings, cryptographic signatures, error precedence, URI grammar, `agent-v1`, `browser-v1`, `vault-exec-v1`, and `audit-v1` chains |
+| Schema generation | `--generate-schemas --out <DIR>` | Emits the v1 wire JSON Schemas into `<DIR>` from `crates/latch-protocol` |
 | Broker | `--target-agent <sock> [--session-id <id>] [--test-cap <cap_id>]` | `agent-v1` framing (`status`, `catalog`, `lease_status`), unsupported-version (`v: 2`) rejection, and optional catalog membership check for `--test-cap` |
 | Browser Adapter | `--target-browser <sock>` | `browser-v1` pull-mode `origin.list` cross-origin frame rejection (`origin_mismatch`) and `capture.check` `ok`-discriminated response framing |
 | Hardware Approver | `--target-approver <cmd> [--arg <arg>...] --keys-dir <dir> [--now <unix>]` | `approval-v1` NDJSON request handling, rejection of non-canonical and expired payloads, and local `verify_capability` signature verification |
@@ -602,7 +608,7 @@ Third-party brokers, browser adapters, hardware approvers, and `exec` vault help
 
 ## 10. Reference Implementation and Ecosystem
 
-- **Workspace crates (`crates/`):** Reference implementation in Rust with `#![forbid(unsafe_code)]` outside minimal audited platform FFI in `crates/latch-platform`.
-- **Example configurations (`examples/`):** Ready-to-copy templates for local minimal setups, OpenAI and Anthropic proxies, GitHub App and AWS SigV4 signers, Bitwarden sync, live Deadbolt and `exec` vaults (including a reference POSIX `/bin/sh` `vault-exec-v1` helper), and FIDO2 approvals.
+- **Workspace crates (`crates/`):** Reference implementation in Rust. Workspace lints deny `unsafe_code`, and every crate except `crates/latch-platform` adds `#![forbid(unsafe_code)]`.
+- **Example configurations (`examples/` and [`examples/README.md`](../examples/README.md)):** Ready-to-copy templates for local minimal setups, OpenAI and Anthropic proxies, GitHub App and AWS SigV4 signers, Bitwarden sync, live Deadbolt and `exec` vaults (including a reference POSIX `/bin/sh` `vault-exec-v1` helper), FIDO2 approvals, and macOS Touch ID plus FIDO2 fan-out (`se-approver.toml`).
 - **Security and threat model:** See [docs/THREAT-MODEL.md](THREAT-MODEL.md) and [SECURITY.md](../SECURITY.md).
-- **Contributing and schema parity:** See [CONTRIBUTING.md](../CONTRIBUTING.md).
+- **Contributing and invariants:** See [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md).

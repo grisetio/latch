@@ -1,7 +1,3 @@
-//! OAuth stub/capture/reseal handler: captures `access_token`/`refresh_token` in matched OAuth
-//! responses, replaces them with stable placeholders, and fails closed (502) if an unmatched
-//! response carries token-like fields while capture mode is active.
-
 use crate::ProxyError;
 use latch_crypto::secret::SecretString;
 use serde_json::Value;
@@ -35,11 +31,6 @@ fn stable_placeholder(prefix: &str, scope: &str) -> String {
     format!("{prefix}_{short}")
 }
 
-/// Inspects an upstream response body when OAuth capture mode is enabled.
-/// - If `is_matched_capture_route` is true, parses JSON, captures `access_token`/`refresh_token`,
-///   and replaces them with deterministic stable placeholders.
-/// - If `is_matched_capture_route` is false, fails closed (`BadGateway` / HTTP 502) if any
-///   token-like field appears in the response!
 pub fn inspect_and_capture(
     scope_id: &str,
     body: &[u8],
@@ -154,11 +145,9 @@ mod tests {
         assert!(res.captured.refresh_token.is_some());
         assert!(res.captured.id_token.is_some());
 
-        // Unmatched route containing token-like field MUST fail closed (502)
         let unmatched = inspect_and_capture("other", body, false);
         assert!(matches!(unmatched, Err(ProxyError::BadGateway(_))));
 
-        // Unmatched route without token-like fields passes through
         let benign = inspect_and_capture("other", br#"{"status":"ok"}"#, false)?;
         assert_eq!(benign.rewritten_body, br#"{"status":"ok"}"#);
         Ok(())

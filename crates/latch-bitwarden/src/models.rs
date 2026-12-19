@@ -1,5 +1,3 @@
-//! Bitwarden/Vaultwarden API wire models and decrypted vault item types.
-
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -146,13 +144,10 @@ pub struct SyncCipher {
     pub folder_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub collection_ids: Vec<String>,
-    /// Optional per-item symmetric key (v1 Type 2 or v2 Type 7).
     #[serde(default)]
     pub key: Option<String>,
-    /// v2 encrypted JSON envelope (`7.<cose>`). When present, item fields live inside this envelope.
     #[serde(default)]
     pub data: Option<String>,
-    /// v1 field-level encrypted name.
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -161,14 +156,12 @@ pub struct SyncCipher {
     pub login: Option<CipherLogin>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub fields: Vec<CipherField>,
-    /// Master password re-prompt flag (`0` none, `1` password).
     #[serde(default, deserialize_with = "null_as_default")]
     pub reprompt: u8,
     #[serde(default, deserialize_with = "null_as_default")]
     pub attachments: Vec<SyncAttachment>,
 }
 
-/// Attachment reference on a synced cipher; only the id is needed to account for it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncAttachment {
@@ -284,15 +277,12 @@ pub struct UpdateCipherRequest {
     pub fields: Vec<CipherField>,
 }
 
-/// `POST /api/folders` body: a personal folder whose name is encrypted with the user key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateFolderRequest {
     pub name: String,
 }
 
-/// `POST /api/ciphers` v1 body for a personal cipher (`organizationId: null`) whose fields are
-/// each encrypted with the user key. Absent values serialize as explicit `null`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePersonalCipherRequest {
@@ -318,7 +308,6 @@ pub struct LoginRequest {
     pub fido2_credentials: Vec<Fido2CredentialRequest>,
 }
 
-/// Encrypted passkey for cipher creation. Every value except `creationDate` is an EncString.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Fido2CredentialRequest {
@@ -340,7 +329,6 @@ pub struct SecureNoteRequest {
     pub note_type: u8,
 }
 
-/// Value-free result of copying collection items into a personal folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderMigrationReport {
     pub folder_id: String,
@@ -349,7 +337,6 @@ pub struct FolderMigrationReport {
     pub items: Vec<FolderMigrationEntry>,
 }
 
-/// One source item: `created == false` means a personal copy with the same name already existed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderMigrationEntry {
     pub old_id: String,
@@ -358,7 +345,6 @@ pub struct FolderMigrationEntry {
     pub created: bool,
 }
 
-/// Decrypted v2 `data` envelope payload (plaintext JSON encrypted inside `cipher.data`).
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct V2CipherDataPayload {
@@ -371,7 +357,6 @@ pub(crate) struct V2CipherDataPayload {
     pub fields: Vec<DecryptedField>,
 }
 
-/// Decrypted vault item stored encrypted-at-rest inside `VaultStore`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultItem {
     pub id: String,
@@ -518,10 +503,8 @@ pub struct DecryptedPasskey {
     pub user_handle: String,
     pub private_key_pkcs8: String,
     pub sign_count: u32,
-    /// Bitwarden `keyAlgorithm` (such as `ECDSA`), kept so a write-back never rewrites it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_algorithm: Option<String>,
-    /// Bitwarden `keyCurve` (such as `P-256`), kept so a write-back never rewrites it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_curve: Option<String>,
 }

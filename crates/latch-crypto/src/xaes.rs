@@ -1,5 +1,3 @@
-//! C2SP XAES-256-GCM extended-nonce (192-bit nonce) AEAD over AES-256-GCM.
-
 use crate::CryptoError;
 use crate::secret::SecretBytes;
 use aes::Aes256;
@@ -18,7 +16,6 @@ fn derive_subkey(key: &[u8; KEY_LEN], n1: &[u8; 12]) -> [u8; KEY_LEN] {
     let mut l = [0u8; 16];
     cipher.encrypt_block(GenericArray::from_mut_slice(&mut l));
 
-    // Constant-time GF(2^128) doubling (MSB determines reduction by 0x87).
     let mut k1 = [0u8; 16];
     let msb = l[0] >> 7;
     let mut carry = 0u8;
@@ -64,7 +61,6 @@ fn derive_subkey(key: &[u8; KEY_LEN], n1: &[u8; 12]) -> [u8; KEY_LEN] {
     subkey
 }
 
-/// Encrypts `plaintext` with C2SP XAES-256-GCM using a 256-bit key and 192-bit nonce.
 pub fn encrypt(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -89,7 +85,6 @@ pub fn encrypt(
     result
 }
 
-/// Decrypts `ciphertext` (ciphertext || 16-byte tag) with C2SP XAES-256-GCM.
 pub fn decrypt(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -128,7 +123,6 @@ mod tests {
 
     #[test]
     fn c2sp_test_vector_1_matches_official_and_reference() -> TestResult {
-        // Official C2SP XAES-256-GCM test vector #1
         let key = [0x01u8; 32];
         let nonce = *b"ABCDEFGHIJKLMNOPQRSTUVWX";
         let plaintext = b"XAES-256-GCM";
@@ -157,7 +151,6 @@ mod tests {
 
     #[test]
     fn c2sp_test_vector_2_with_aad_matches_reference() -> TestResult {
-        // Official C2SP XAES-256-GCM test vector #2
         let key = [0x03u8; 32];
         let nonce = *b"ABCDEFGHIJKLMNOPQRSTUVWX";
         let plaintext = b"XAES-256-GCM";
@@ -182,13 +175,14 @@ mod tests {
         let pt = decrypt(&key, &nonce, aad, &our_ct)?;
         assert_eq!(pt.as_slice(), plaintext);
 
-        // Wrong AAD must fail authentication
-        assert!(matches!(
-            decrypt(&key, &nonce, b"wrong-aad", &our_ct),
-            Err(CryptoError::AuthenticationFailed)
-        ));
+        assert!(
+            matches!(
+                decrypt(&key, &nonce, b"wrong-aad", &our_ct),
+                Err(CryptoError::AuthenticationFailed)
+            ),
+            "Wrong AAD must fail authentication"
+        );
 
-        // Flipped ciphertext byte must fail authentication
         let mut tampered = our_ct;
         if let Some(first) = tampered.first_mut() {
             *first ^= 0x01;

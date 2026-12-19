@@ -1,6 +1,4 @@
-//! OpenSSH `ssh-agent` protocol server (`SSH_AUTH_SOCK`) supporting `session-bind@openssh.com`,
-//! destination host-key allowlists, `allow_sshsig` separation, `rsa-sha2-256`/`rsa-sha2-512`,
-//! and post-quantum hybrid `ssh-mldsa44-ed25519` signing.
+#![forbid(unsafe_code)]
 
 use latch_crypto::ssh_keys::{RsaHashAlg, SshPrivateKey, SshPublicKey};
 use latch_platform::{PeerIdentity, bind_unix_socket_secure, peer_identity};
@@ -53,15 +51,10 @@ pub struct SessionBinding {
 #[derive(Clone, Debug)]
 pub struct SshKeyPolicy {
     pub cap_id: CapId,
-    /// If true, this key may sign `SSHSIG` blobs (git commits/tags).
     pub allow_sshsig: bool,
-    /// If true, this key may sign SSH userauth login challenges.
     pub allow_login: bool,
-    /// If true, SSH login signing requires a prior `session-bind@openssh.com` on the connection.
     pub require_session_bind: bool,
-    /// If non-empty, bound `host_key_blob` must match one of these exact wire blobs.
     pub allowed_host_key_blobs: Vec<Vec<u8>>,
-    /// If false, forwarded `session-bind` connections (`is_forwarding == true`) are rejected.
     pub allow_forwarding: bool,
 }
 
@@ -92,8 +85,6 @@ pub struct SshSignDecision {
     pub lease_id: Option<String>,
 }
 
-/// Backend hook implemented by `latchd` to supply permitted vault SSH keys, authorize signing
-/// via `CapTable`, and append events to `AuditLedger`.
 pub trait SshAgentBackend: Send + Sync {
     fn is_peer_allowed(&self, _peer: &PeerIdentity) -> bool {
         true
@@ -202,7 +193,6 @@ async fn handle_connection(
 
         let mut payload = vec![0u8; msg_len];
         stream.read_exact(&mut payload).await?;
-        // The peer can become tainted while this connection is open or a packet is in flight.
         if !backend.is_peer_allowed(&peer) {
             write_packet(&mut stream, &[SSH_AGENT_FAILURE]).await?;
             continue;
@@ -264,12 +254,9 @@ fn handle_extension(body: &[u8], bindings: &mut Vec<SessionBinding>) -> Vec<u8> 
     if host_key_blob.is_empty() || session_id.is_empty() || signature.is_empty() {
         return vec![SSH_AGENT_FAILURE];
     }
-    // Per OpenSSH PROTOCOL.agent §4.8, once a connection is bound for authentication
-    // (`is_forwarding == false`), it must never be rebound to another host/session.
     if bindings.iter().any(|b| !b.is_forwarding) {
         return vec![SSH_AGENT_FAILURE];
     }
-    // S2: Cryptographically verify the host key signature over `session_id`!
     let Ok(host_key) = SshPublicKey::from_ssh_wire_blob(host_key_blob) else {
         return vec![SSH_AGENT_FAILURE];
     };
@@ -312,7 +299,6 @@ fn handle_sign_request(
     let is_sshsig = data.starts_with(SSHSIG_MAGIC);
     let policy = &managed.policy;
 
-    // Enforce separation between login keys and SSHSIG (git commit/tag signing) keys.
     if is_sshsig && !policy.allow_sshsig {
         backend.record_sign_audit(peer, &policy.cap_id, true, None, DecisionCode::Denied, None);
         return vec![SSH_AGENT_FAILURE];
@@ -333,7 +319,6 @@ fn handle_sign_request(
         .last()
         .map(|b| host_key_fingerprint(&b.host_key_blob));
 
-    // Enforce session-bind@openssh.com & destination host-key allowlist for SSH login signing.
     if !is_sshsig && policy.require_session_bind {
         let Some(last_binding) = bindings.last() else {
             backend.record_sign_audit(
@@ -346,8 +331,6 @@ fn handle_sign_request(
             );
             return vec![SSH_AGENT_FAILURE];
         };
-        // S2: Check ALL recorded binds — reject if ANY bind in the chain has `is_forwarding == true`
-        // (or if multiple hops exist) when `allow_forwarding == false`!
         if !policy.allow_forwarding
             && (bindings.iter().any(|b| b.is_forwarding) || bindings.len() > 1)
         {
@@ -361,7 +344,6 @@ fn handle_sign_request(
             );
             return vec![SSH_AGENT_FAILURE];
         }
-        // Check EVERY recorded bind against `allowed_host_key_blobs`
         if !policy.allowed_host_key_blobs.is_empty()
             && !bindings.iter().all(|b| {
                 policy
@@ -380,8 +362,6 @@ fn handle_sign_request(
             );
             return vec![SSH_AGENT_FAILURE];
         }
-        // S2: Strictly parse `data` as `SSH_MSG_USERAUTH_REQUEST` (reject arbitrary signing-oracle blobs!)
-        // and require its embedded `session_id` and `public_key_blob` to match!
         let Some(parsed_userauth) = parse_userauth_sign_data(data) else {
             backend.record_sign_audit(
                 peer,
@@ -476,8 +456,6 @@ struct ParsedUserauth<'a> {
     hostbound_server_key: Option<&'a [u8]>,
 }
 
-/// Strictly parses RFC 4252 §7 `SSH_MSG_USERAUTH_REQUEST` (or OpenSSH `publickey-hostbound-v00@openssh.com`)
-/// signing input so `latch-ssh` can never be abused as an arbitrary signing oracle.
 fn parse_userauth_sign_data(data: &[u8]) -> Option<ParsedUserauth<'_>> {
     let mut reader = WireReader::new(data);
     let session_id = reader.read_bytes().ok()?;
@@ -519,7 +497,6 @@ fn parse_userauth_sign_data(data: &[u8]) -> Option<ParsedUserauth<'_>> {
     })
 }
 
-/// Builds a canonical RFC 4252 §7 `SSH_MSG_USERAUTH_REQUEST` signing payload (useful in tests).
 pub fn build_userauth_sign_payload(
     session_id: &[u8],
     user_name: &str,
@@ -620,7 +597,6 @@ impl<'a> WireReader<'a> {
     }
 }
 
-/// Async OpenSSH `ssh-agent` client helper for tests and diagnostics.
 pub struct SshAgentClient {
     stream: UnixStream,
 }
@@ -811,7 +787,6 @@ mod tests {
         )?);
         let pub_key = pq_key.public_key();
 
-        // Real Ed25519 and RSA host keys for cryptographic `session-bind@openssh.com` verification
         let allowed_host_sk = SshPrivateKey::generate_ed25519("allowed-oracle-host")?;
         let allowed_host_key = allowed_host_sk.public_key().to_ssh_wire_blob();
         let rogue_host_sk = SshPrivateKey::generate_ed25519("rogue-host")?;
@@ -849,18 +824,19 @@ mod tests {
         let userauth =
             build_userauth_sign_payload(session_id, "alice", "ssh-mldsa44-ed25519", key_blob);
 
-        // 1. Fails without session-bind
-        assert!(client.sign(key_blob, &userauth, 0).await.is_err());
+        assert!(
+            client.sign(key_blob, &userauth, 0).await.is_err(),
+            "Fails without session-bind"
+        );
 
-        // 2. Fails for SSHSIG because allow_sshsig == false
         assert!(
             client
                 .sign(key_blob, b"SSHSIG\x00git-commit", 0)
                 .await
-                .is_err()
+                .is_err(),
+            "Fails for SSHSIG because allow_sshsig == false"
         );
 
-        // 3. Forged session-bind signature MUST be rejected by `session-bind@openssh.com`!
         let forged_sig = rogue_host_sk.sign_ssh(session_id, RsaHashAlg::Sha256)?;
         assert!(
             client
@@ -869,7 +845,6 @@ mod tests {
                 .is_err()
         );
 
-        // 4. Valid signature for rogue host key binds, then signing is denied by allowlist
         {
             let mut rogue_client = SshAgentClient::connect(&sock).await?;
             let rogue_sig = rogue_host_sk.sign_ssh(session_id, RsaHashAlg::Sha256)?;
@@ -877,7 +852,6 @@ mod tests {
                 .session_bind(&rogue_host_key, session_id, &rogue_sig, false)
                 .await?;
             assert!(rogue_client.sign(key_blob, &userauth, 0).await.is_err());
-            // Rebinding a non-forwarding connection MUST also be rejected!
             let allowed_sig = allowed_host_sk.sign_ssh(session_id, RsaHashAlg::Sha256)?;
             assert!(
                 rogue_client
@@ -887,7 +861,6 @@ mod tests {
             );
         }
 
-        // 5. Forwarding-hop bypass: bind with is_forwarding=true then is_forwarding=false MUST be denied!
         {
             let mut fwd_client = SshAgentClient::connect(&sock).await?;
             let hop1_sig = allowed_host_sk.sign_ssh(b"hop1-sess", RsaHashAlg::Sha256)?;
@@ -901,8 +874,6 @@ mod tests {
             assert!(fwd_client.sign(key_blob, &userauth, 0).await.is_err());
         }
 
-        // 6. Real valid session-bind on allowlisted host key succeeds for valid userauth,
-        //    and rejects arbitrary non-userauth blobs (never a signing oracle!)
         let valid_sig = allowed_host_sk.sign_ssh(session_id, RsaHashAlg::Sha256)?;
         client
             .session_bind(&allowed_host_key, session_id, &valid_sig, false)

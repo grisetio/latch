@@ -1,5 +1,3 @@
-//! Locate credentials before selecting a route or spending its lease.
-
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderValue,
@@ -18,8 +16,6 @@ pub(super) struct Placeholder<'a> {
 #[derive(Debug)]
 pub(super) struct Misplaced;
 
-/// A validated occurrence. Reuse its exact byte range for injection, so the
-/// credential is never searched for again with a variable-time string matcher.
 #[derive(Clone, Copy)]
 pub(super) struct Located<'a> {
     pub slot: &'a InjectionSlot,
@@ -72,19 +68,14 @@ impl Located<'_> {
 #[derive(Default)]
 struct Matches {
     count: usize,
-    // Used only when the count is exactly one.
     offset: usize,
 }
 
-// Scan every candidate and every byte, including after a match. The placeholder
-// can be embedded in a Bearer value or in a synthetic SigV4 Credential scope.
 fn scan(input: &[u8], needle: &[u8]) -> Matches {
     let mut matches = Matches::default();
     if needle.is_empty() || input.len() < needle.len() {
         return matches;
     }
-    // Shift-And tracks all partial matches in one word for typical run keys.
-    // Build the table in byte order so only public input indexes it.
     if input.len() >= 4096 && needle.len() <= 64 {
         let mut masks = [0u64; 256];
         for (byte, mask) in (0u8..=255).zip(&mut masks) {
@@ -160,8 +151,6 @@ impl<'a> Placeholder<'a> {
         }
     }
 
-    /// Only one occurrence in the specified slot is valid. Absence is distinct
-    /// from misplacement so that routes can share an upstream.
     pub fn check(
         &self,
         headers: &HeaderMap,

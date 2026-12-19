@@ -1,0 +1,8 @@
+id: toml-comments
+language: toml
+severity: error
+message: Remove the TOML comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: comment

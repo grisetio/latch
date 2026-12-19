@@ -1,0 +1,17 @@
+id: nix-comments
+valid:
+  - |
+    ''
+      # literal ''${variable}
+    ''
+  - '"# literal"'
+invalid:
+  - 'x # comment'
+  - '/* block */ true'
+  - |
+    ''
+      ${ # comment
+        value }
+    ''
+  - 'let x = ; in x'
+  - 'let = }'

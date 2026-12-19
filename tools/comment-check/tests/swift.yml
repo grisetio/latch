@@ -1,0 +1,12 @@
+id: swift-comments
+valid:
+  - |
+    let text = """
+    // literal
+    /* literal */
+    """
+  - 'let text = #"// literal"#'
+invalid:
+  - 'let a = 1 // comment'
+  - '/* comment */'
+  - 'let = }'

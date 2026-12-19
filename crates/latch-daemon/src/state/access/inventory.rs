@@ -1,5 +1,3 @@
-//! Stored inventory spans all store vaults, including vaults restored before
-//! their provider is configured. Live providers only contribute listing metadata.
 use super::*;
 use latch_bitwarden::{BitwardenItemMeta, LEGACY_STORE_VAULT};
 use latch_vault::{FieldSelector, NeutralItem, NeutralItemMeta};
@@ -57,7 +55,6 @@ impl DaemonState {
                 return;
             }
             let tier = item_tier(&item, floor);
-            // Preserve the legacy discovery rule: empty values cannot be delivered.
             item.fields.retain(|f| !f.value.is_empty());
             if let Some(login) = &mut item.login {
                 login.username.take_if(|v| v.is_empty());
@@ -92,8 +89,6 @@ impl DaemonState {
     }
 }
 
-// Use the provider's authenticated row decoder for both legacy and neutral
-// payloads. Release each decrypted item before looking up the next one.
 async fn visit_stored(
     store: &SharedVaultStore,
     mut visit: impl FnMut(NeutralItem),
@@ -195,8 +190,6 @@ fn entry(
     })
 }
 
-// Only metadata crosses an await before authorization. Stored items are
-// selected under the vault lock on each attempt, including after a prompt.
 #[derive(Default)]
 pub(in crate::state) struct LiveInventory {
     registry: Option<VaultRegistry>,
@@ -233,9 +226,6 @@ impl DaemonState {
         };
         {
             let store = self.inventory_store()?;
-            // An ID with a row in a stored default vault is independent of every
-            // live provider, including a helper that is offline. Pin that decision
-            // so a concurrent deletion cannot fall back to another vault.
             let default_vault = default_store_vault(&cfg);
             if vault.is_none()
                 && let Some(id) = id
@@ -401,7 +391,6 @@ impl LiveInventory {
             return Ok(Some(Selected::live(meta)));
         }
         if unlisted && requested.is_some() {
-            // Deadbolt does not advertise origins, so it cannot authorize browser fill.
             return Ok(Some(Selected::live(&NeutralItemMeta {
                 vault_id: vault.to_owned(),
                 item_id: id.into(),
@@ -560,7 +549,6 @@ mod tests {
                 .ok_or("item not selected")?)
         };
 
-        // A live helper marked default lists an ID the primary store also holds.
         let script = r#"read -r request && printf '%s\n' '{"items":[{"id":"shared","name":"Shared","kind":"secret","fields":["field:token"]}]}'"#;
         let cfg = {
             let mut cfg = state.config.write().map_err(|_| "poison")?;
@@ -590,7 +578,6 @@ mod tests {
             assert_eq!(selected.vault, "helper");
             assert!(selected.live_fields.is_some());
         }
-        // An ID that only another vault holds is still found.
         let inventory = state
             .live_inventory(None, Some("only-primary"))
             .await
@@ -598,7 +585,6 @@ mod tests {
         let selected = select(&inventory, &cfg, None, "only-primary")?;
         assert_eq!(selected.vault, LEGACY_STORE_VAULT);
 
-        // A secondary store vault marked default wins over the primary store vault as well.
         write("work", "shared")?;
         let cfg = {
             let mut cfg = state.config.write().map_err(|_| "poison")?;
@@ -633,9 +619,6 @@ mod tests {
             assert_eq!(selected.vault, vault, "{requested:?}");
         }
 
-        // An unlisted default provider (such as Deadbolt) routes bare requests to itself
-        // instead of selecting another vault or reporting missing, and rejects restored
-        // rows that collide with its vault ID.
         let cfg = {
             let mut cfg = state.config.write().map_err(|_| "poison")?;
             cfg.bitwarden = None;

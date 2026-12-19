@@ -1,21 +1,9 @@
-// Standalone macOS Secure Enclave local approver helper for Latch (`latch-approval-v1`).
-//
-// Zero-entitlement CryptoKit Secure Enclave P-256 signing key persisted as `dataRepresentation`
-// in a `0600` local key file (no Keychain, no Apple Team ID or signing entitlements required).
-//
-// Subcommands:
-//   latch-se-approver keygen  --key-file <path> --label <label>
-//   latch-se-approver info    --key-file <path>
-//   latch-se-approver approve --key-file <path>
-
 import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
 import LocalAuthentication
 import Security
-
-// MARK: - Protocol Constants
 
 let latchCapabilityContext = Data("latch-capability-v1".utf8) + Data([0])
 let maxNdjsonLineBytes = 65_536
@@ -25,8 +13,6 @@ let maxApprovalWindowSeconds: Int64 = 300
 
 private let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 private let utf8Bom: [UInt8] = [0xEF, 0xBB, 0xBF]
-
-// MARK: - Errors
 
 enum ApproverError: Error, CustomStringConvertible {
   case usage(String)
@@ -68,8 +54,6 @@ enum ApproverError: Error, CustomStringConvertible {
   }
 }
 
-// MARK: - Low-Level POSIX I/O
-
 func posixErrorMessage(_ code: Int32) -> String {
   String(cString: strerror(code))
 }
@@ -107,8 +91,6 @@ func writeStdoutLine<T: Encodable>(_ value: T) throws {
   try writeAll(fd: STDOUT_FILENO, data: encoded)
 }
 
-/// Reads a single `\n`-terminated line from `fd` without buffering past `\n`,
-/// enforcing `maxBytes` (excluding the terminating newline).
 func readBoundedLine(fd: Int32, maxBytes: Int) throws -> Data {
   var buffer = Data()
   buffer.reserveCapacity(min(maxBytes, 1024))
@@ -140,8 +122,6 @@ func readBoundedLine(fd: Int32, maxBytes: Int) throws -> Data {
   return buffer
 }
 
-/// Writes `data` atomically to `path` with mode `0600` from creation and refuses to overwrite
-/// an existing file, symlink, or directory (`O_EXCL` + `renamex_np(..., RENAME_EXCL)`).
 func writeFileAtomicallyExclusive(_ data: Data, to path: String) throws {
   guard !path.isEmpty, !path.hasSuffix("/") else {
     throw ApproverError.usage("invalid --key-file path: \(path)")
@@ -203,8 +183,6 @@ func writeFileAtomicallyExclusive(_ data: Data, to path: String) throws {
   renamed = true
 }
 
-// MARK: - Encoding & Key Identifiers
-
 func base64UrlEncode(_ data: Data) -> String {
   data.base64EncodedString()
     .replacingOccurrences(of: "+", with: "-")
@@ -212,7 +190,6 @@ func base64UrlEncode(_ data: Data) -> String {
     .replacingOccurrences(of: "=", with: "")
 }
 
-/// Strict RFC 4648 §5 base64url decoder without padding, rejecting non-canonical trailing bits.
 func base64UrlDecode(_ text: String) -> Data? {
   guard text.utf8.allSatisfy({ b in
     (b >= 0x41 && b <= 0x5A)
@@ -236,7 +213,6 @@ func base64UrlDecode(_ text: String) -> Data? {
   guard let decoded = Data(base64Encoded: base64) else {
     return nil
   }
-  // Reject non-canonical trailing bits (matches Rust `URL_SAFE_NO_PAD`).
   guard base64UrlEncode(decoded) == text else {
     return nil
   }
@@ -254,13 +230,11 @@ func isKeyId(_ text: String) -> Bool {
   }
 }
 
-/// `keyId = base64url_nopad(SHA-256(SPKI_DER)[0..16])` (22 chars).
 func computeKeyId(spkiDer: Data) -> String {
   let digest = SHA256.hash(data: spkiDer)
   return base64UrlEncode(Data(digest.prefix(16)))
 }
 
-/// Crockford base32 of the first 50 bits of SHA-256(SPKI DER), formatted `XXXXX-XXXXX`.
 func computeComparisonCode(spkiDer: Data) -> String {
   let digest = Array(SHA256.hash(data: spkiDer))
   var bits: UInt64 = 0
@@ -287,16 +261,10 @@ func formatRFC3339UTC(_ date: Date = Date()) -> String {
   return formatter.string(from: date)
 }
 
-// MARK: - Wire & Key File Models
-
-/// Private key file stored on disk (`0600`) by `latch-se-approver`.
 struct LocalKeyBlob: Codable {
   let version: Int
-  /// CryptoKit `SecureEnclave.P256.Signing.PrivateKey.dataRepresentation` (standard base64).
   let blob: String
-  /// X.509 SPKI DER public key (base64url without padding).
   let publicKey: String
-  /// Biometry policy domain state at keygen time (base64url without padding).
   let domainState: String?
 }
 
@@ -309,7 +277,6 @@ struct LoadedKey {
   let domainState: String?
 }
 
-/// Latch `KeyFile` JSON printed to stdout by `keygen` (matches `latch-protocol::approval::KeyFile`).
 struct LatchKeyFile: Encodable {
   let version: UInt32
   let keyId: String
@@ -320,14 +287,12 @@ struct LatchKeyFile: Encodable {
   let enrolledAt: String
 }
 
-/// Output printed to stdout by `info`.
 struct KeyInfoOutput: Encodable {
   let keyId: String
   let publicKey: String
   let comparisonCode: String
 }
 
-/// Inbound NDJSON line on stdin for `approve`.
 struct ExecApproverRequest: Decodable {
   let type: String
   let payload: String
@@ -337,7 +302,6 @@ struct ExecApproverCancelProbe: Decodable {
   let type: String
 }
 
-/// Outbound NDJSON approval line on stdout for `approve`.
 struct ApproveResponse: Encodable {
   let type = "response"
   let decision = "approve"
@@ -346,19 +310,16 @@ struct ApproveResponse: Encodable {
   let signature: String
 }
 
-/// Outbound NDJSON denial line on stdout for `approve`.
 struct DenyResponse: Encodable {
   let type = "response"
   let decision = "deny"
 }
 
-/// Outbound NDJSON cancel line on stdout for `approve` (validation, expiry, or key mismatch).
 struct CancelResponse: Encodable {
   let type = "cancel"
   let reason: String
 }
 
-/// Serializes a string as compact JSON matching `serde_json::to_vec` byte-for-byte.
 func encodeCanonicalJsonString(_ value: String) -> String {
   var out = "\""
   out.reserveCapacity(value.utf8.count + 2)
@@ -385,8 +346,6 @@ func encodeCanonicalJsonStringArray(_ values: [String]) -> String {
   "[" + values.map(encodeCanonicalJsonString).joined(separator: ",") + "]"
 }
 
-/// Serializes `CapabilityApprovalPayload` in exact canonical declaration order matching
-/// `latch_protocol::CapabilityApprovalPayload::to_canonical_bytes()`.
 func encodeCanonicalPayload(_ p: CapabilityApprovalPayload) -> Data {
   let host =
     "{\"name\":" + encodeCanonicalJsonString(p.host.name)
@@ -446,8 +405,6 @@ struct CapabilityApprovalPayload: Decodable, Equatable {
   let keyIds: [String]
 }
 
-// MARK: - Payload Validation & Prompt Formatting
-
 private let expectedPayloadKeys: Set<String> = [
   "v", "kind", "nonce", "issuedAt", "expiresAt", "host",
   "brokerKeyId", "user", "callerUid", "sessionId", "capability", "keyIds",
@@ -473,7 +430,6 @@ func parseAndValidatePayload(
     throw ApproverError.invalidPayload("approval payload must be compact single-line JSON")
   }
 
-  // Enforce `deny_unknown_fields` on the payload and nested objects.
   let rawObject: Any
   do {
     rawObject = try JSONSerialization.jsonObject(with: payloadBytes, options: [])
@@ -574,8 +530,6 @@ func parseAndValidatePayload(
   return payload
 }
 
-/// Escapes control, line/paragraph separator, BiDi override, and invisible format scalars so
-/// untrusted payload fields cannot spoof or break the Touch ID sheet layout.
 func sanitizeDisplayText(_ text: String, maxLength: Int) -> String {
   var out = ""
   out.reserveCapacity(min(text.count, maxLength))
@@ -587,7 +541,6 @@ func sanitizeDisplayText(_ text: String, maxLength: Int) -> String {
     case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate, .privateUse, .unassigned:
       isDangerous = true
     default:
-      // Also catch explicit BiDi controls and DEL.
       isDangerous = value == 0x7F
         || value == 0x061C
         || (value >= 0x200B && value <= 0x200F)
@@ -605,7 +558,6 @@ func sanitizeDisplayText(_ text: String, maxLength: Int) -> String {
       default: out += String(format: "\\u{%04X}", value)
       }
     } else if value == 0x20 || scalar.properties.isWhitespace {
-      // Normalize non-ASCII whitespace to a plain ASCII space.
       out.append(" ")
     } else {
       out.unicodeScalars.append(scalar)
@@ -634,7 +586,6 @@ func formatDuration(_ seconds: UInt64) -> String {
   return parts.joined()
 }
 
-/// Builds the localized Touch ID reason shown by macOS ("<app> is trying to <reason>.").
 func formatApprovalReason(_ payload: CapabilityApprovalPayload) -> String {
   let capId = sanitizeDisplayText(payload.capability.id, maxLength: 64)
   let verb = sanitizeDisplayText(payload.capability.verb, maxLength: 32)
@@ -658,8 +609,6 @@ func formatApprovalReason(_ payload: CapabilityApprovalPayload) -> String {
 
   return "approve Latch capability \(capId) (\(verbClause)) for \(target) on \(host) as \(user) (TTL \(ttl), max \(usesLabel))"
 }
-
-// MARK: - Key Loading & Biometry State
 
 func readLocalKey(at path: String) throws -> LoadedKey {
   var st = stat()
@@ -708,7 +657,6 @@ func readLocalKey(at path: String) throws -> LoadedKey {
     )
   }
 
-  // Fallback for raw Secure Enclave dataRepresentation blobs.
   do {
     let privateKey = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
     let spkiDer = privateKey.publicKey.derRepresentation
@@ -725,7 +673,6 @@ func readLocalKey(at path: String) throws -> LoadedKey {
   }
 }
 
-/// Evaluates biometry availability without showing a prompt.
 func checkBiometry(_ context: LAContext) -> (state: String, domainState: Data?) {
   var error: NSError?
   if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) {
@@ -763,9 +710,6 @@ func isUserDenialError(_ error: Error) -> Bool {
   return false
 }
 
-// MARK: - Approval Lifecycle Coordinator
-
-/// Single owner of the Touch ID approval lifecycle and external cancellation state.
 final class ApprovalCoordinator: @unchecked Sendable {
   let context: LAContext
   private let lock = NSLock()
@@ -793,7 +737,6 @@ final class ApprovalCoordinator: @unchecked Sendable {
   func installCancellationMonitors(expiresAt: Int64, nowUnixSecs: Int64) {
     let queue = DispatchQueue(label: "dev.latch.se-approver.cancel")
 
-    // Monitor SIGTERM and SIGINT.
     signal(SIGTERM, SIG_IGN)
     let sigterm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
     sigterm.setEventHandler { [weak self] in
@@ -806,7 +749,6 @@ final class ApprovalCoordinator: @unchecked Sendable {
       self?.cancel(reason: "SIGINT")
     }
 
-    // Monitor stdin EOF (or an explicit cancel NDJSON line) without blocking.
     let currentFlags = fcntl(STDIN_FILENO, F_GETFL)
     if currentFlags >= 0 {
       lock.withLock { savedStdinFlags = currentFlags }
@@ -842,7 +784,6 @@ final class ApprovalCoordinator: @unchecked Sendable {
       }
     }
 
-    // Dismiss the Touch ID sheet automatically if the payload expires while waiting.
     let remainingSecs = max(0, expiresAt - nowUnixSecs)
     let expiryTimer = DispatchSource.makeTimerSource(queue: queue)
     expiryTimer.schedule(deadline: .now() + .seconds(Int(min(remainingSecs, Int64(Int.max)))))
@@ -888,10 +829,8 @@ final class ApprovalCoordinator: @unchecked Sendable {
     }
     guard shouldInvalidate else { return }
 
-    // Dismiss the Touch ID sheet immediately.
     context.invalidate()
 
-    // Guarantee clean exit even if LocalAuthentication does not immediately unwind the worker.
     DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(500)) {
       self.lock.withLock {
         self.restoreStdinFlagsLocked()
@@ -948,8 +887,6 @@ final class ApprovalCoordinator: @unchecked Sendable {
   }
 }
 
-// MARK: - Subcommands
-
 func runKeygen(keyFilePath: String, label: String) throws {
   let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !trimmedLabel.isEmpty else {
@@ -962,7 +899,6 @@ func runKeygen(keyFilePath: String, label: String) throws {
     throw ApproverError.unavailable("Secure Enclave is not available on this Mac")
   }
 
-  // Fail fast before creating a hardware key if destination already exists.
   var st = stat()
   if lstat(keyFilePath, &st) == 0 {
     throw ApproverError.keyFileExists("refusing to overwrite existing key file: \(keyFilePath)")
@@ -1081,7 +1017,6 @@ func runApprove(keyFilePath: String) throws -> Never {
 
   let context = LAContext()
   context.localizedReason = formatApprovalReason(payload)
-  // Biometrics only: a failed match must not offer a password button that cannot unlock this key.
   context.localizedFallbackTitle = ""
 
   let (biometryState, currentDomainState) = checkBiometry(context)
@@ -1132,8 +1067,6 @@ func runApprove(keyFilePath: String) throws -> Never {
 
   dispatchMain()
 }
-
-// MARK: - CLI Parsing
 
 let usageText = """
 Usage:

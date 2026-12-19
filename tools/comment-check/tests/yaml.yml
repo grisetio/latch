@@ -1,0 +1,10 @@
+id: yaml-comments
+valid:
+  - 'key: "# literal"'
+  - |
+    run: |
+      # literal
+invalid:
+  - 'key: value # comment'
+  - '# comment'
+  - 'broken: ]'

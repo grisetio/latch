@@ -33,7 +33,6 @@ async fn latch_init_dry_run_refuses_overwrite_and_boots_real_daemon() -> TestRes
     let cfg_arg = cfg_path.display().to_string();
     let data_dir = home.join(".local/share/latch");
 
-    // 1. `--dry-run` prints the plan and rendered TOML and writes nothing to disk.
     let dry = init_cmd(&home, &xdg_runtime)
         .args([
             "init",
@@ -65,7 +64,6 @@ async fn latch_init_dry_run_refuses_overwrite_and_boots_real_daemon() -> TestRes
     assert_eq!(parsed_dry.effective_profile(), "personal");
     assert!(!parsed_dry.daemon.allow_non_root_keys_dir);
 
-    // 2. Real `latch init` writes `0600` config inside `0700` dir and creates `0700` data dir.
     let init = init_cmd(&home, &xdg_runtime)
         .args([
             "init",
@@ -110,7 +108,6 @@ async fn latch_init_dry_run_refuses_overwrite_and_boots_real_daemon() -> TestRes
     assert_eq!(cfg.effective_vault_backend(), VaultBackend::Local);
     assert!(!cfg.daemon.allow_non_root_keys_dir);
 
-    // 3. Second `latch init` refuses to overwrite the existing config file.
     let second = init_cmd(&home, &xdg_runtime)
         .args(["init", "--yes", "--approver", "none", "--config", &cfg_arg])
         .output()?;
@@ -122,7 +119,6 @@ async fn latch_init_dry_run_refuses_overwrite_and_boots_real_daemon() -> TestRes
     );
     assert_eq!(std::fs::read_to_string(&cfg_path)?, toml_text);
 
-    // 4. Boot a real `LatchDaemon` on the generated config and verify `latch status` succeeds.
     let daemon = LatchDaemon::start(cfg, Some(cfg_path.clone()), None, Vec::new()).await?;
     let status = init_cmd(&home, &xdg_runtime)
         .env("LATCH_CONFIG", &cfg_path)
@@ -152,7 +148,6 @@ fn latch_init_bitwarden_fido2_staging_and_named_profile() -> TestResult {
     std::fs::create_dir_all(&xdg_runtime)?;
     std::fs::create_dir_all(&shim_bin)?;
 
-    // `--vault bitwarden` requires `--bitwarden-url` when `--yes` / `--non-interactive`.
     let missing_url = init_cmd(&home, &xdg_runtime)
         .args([
             "init",
@@ -166,7 +161,6 @@ fn latch_init_bitwarden_fido2_staging_and_named_profile() -> TestResult {
     assert!(!missing_url.status.success());
     assert!(String::from_utf8_lossy(&missing_url.stderr).contains("--bitwarden-url"));
 
-    // `--vault bitwarden --bitwarden-url` generates a fresh UUID device identifier.
     let bw_dry = init_cmd(&home, &xdg_runtime)
         .args([
             "init",
@@ -200,8 +194,6 @@ fn latch_init_bitwarden_fido2_staging_and_named_profile() -> TestResult {
     assert_eq!(bw.device_identifier.len(), 36);
     assert_eq!(bw.device_identifier.matches('-').count(), 4);
 
-    // FIDO2 enrollment stages `<keyId>.json` in `pending-keys` and prints exact `sudo install`
-    // commands without ever invoking `sudo`.
     let mock_fido2 = shim_bin.join("latch-approve-fido2");
     std::fs::write(
         &mock_fido2,
@@ -220,7 +212,6 @@ exit 0
 "#,
     )?;
     std::fs::set_permissions(&mock_fido2, std::fs::Permissions::from_mode(0o755))?;
-    // Poison `sudo` on PATH so any attempt to run it fails immediately.
     let poison_sudo = shim_bin.join("sudo");
     std::fs::write(
         &poison_sudo,
@@ -388,8 +379,6 @@ exit 0
 
     let pending = home.join(".local/share/latch/pending-keys/key-rollback-1.json");
 
-    // 1. Trigger a config-write failure after FIDO2 enrollment (via read-only dir for non-root,
-    //    or via a concurrent target file creation if running as root).
     let non_root = latch_platform::current_uid() != 0;
     if non_root {
         std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o500))?;
@@ -425,7 +414,6 @@ exit 0
         pending.display()
     );
 
-    // 2. Subsequent retry succeeds cleanly and stages the key + writes latch.toml.
     let retried = init_cmd(&home, &xdg_runtime)
         .env("PATH", &path_env)
         .args([
@@ -457,7 +445,6 @@ fn latch_init_bitwarden_email_flag_and_omission_note() -> TestResult {
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(&xdg_runtime)?;
 
-    // `--bitwarden-email` is rejected for non-bitwarden vaults.
     for vault in ["local", "deadbolt"] {
         let bad = init_cmd(&home, &xdg_runtime)
             .args([
@@ -480,7 +467,6 @@ fn latch_init_bitwarden_email_flag_and_omission_note() -> TestResult {
         );
     }
 
-    // With `--bitwarden-email`, `[bitwarden].email` is populated and no omission note is emitted.
     let with_email = init_cmd(&home, &xdg_runtime)
         .args([
             "init",
@@ -517,8 +503,6 @@ fn latch_init_bitwarden_email_flag_and_omission_note() -> TestResult {
         Some("alice@example.com")
     );
 
-    // Without `--bitwarden-email`, `[bitwarden].email` is omitted and the note tells the user
-    // to set `[bitwarden].email` in `latch.toml` before running `latch vault sync`.
     let cfg_path = tmp.path().join("bw-no-email/latch.toml");
     let cfg_arg = cfg_path.display().to_string();
     let without_email_json_out = init_cmd(&home, &xdg_runtime)
@@ -556,7 +540,6 @@ fn latch_init_bitwarden_email_flag_and_omission_note() -> TestResult {
         None
     );
 
-    // Non-JSON text output also prints the guidance note.
     let without_email_text = init_cmd(&home, &xdg_runtime)
         .args([
             "init",

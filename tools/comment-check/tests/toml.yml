@@ -1,0 +1,8 @@
+id: toml-comments
+valid:
+  - 'key = "value # literal"'
+  - "key = '# literal'"
+invalid:
+  - 'key = 1 # comment'
+  - '# comment'
+  - 'broken = ]'

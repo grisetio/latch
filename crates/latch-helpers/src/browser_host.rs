@@ -1,6 +1,3 @@
-//! Chromium/Firefox Native Messaging host bridging Deadbolt protocol v6 onto `latchd`'s
-//! full-duplex `browser.sock`.
-
 use crate::browser_manifest::{
     Browser, BrowserSelection, ManifestLayout, format_manifest, parse_install_manifest_args,
     run_install_manifest,
@@ -34,32 +31,22 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Native Messaging host identifier registered in Chromium/Firefox manifests.
-/// Distinct from `anomaly.deadbolt.browser` so both hosts can coexist cleanly.
 pub const NATIVE_HOST_NAME: &str = "dev.latch.browser";
 
-/// Deadbolt Native Messaging protocol version implemented by this host.
 pub const NATIVE_PROTOCOL_VERSION: u32 = 6;
 
-/// Maximum accepted inbound Native Messaging frame payload size (`64 KiB`).
 pub const MAX_INBOUND_FRAME_BYTES: usize = 64 * 1024;
 
-/// Maximum emitted outbound Native Messaging frame payload size (`1 MiB`).
 pub const MAX_OUTBOUND_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Upper bound drained from stdin when recovering from an oversized inbound frame (`16 MiB`).
 const MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum length of a string request ID accepted from non-Deadbolt callers.
 const MAX_STRING_REQUEST_ID_BYTES: usize = 200;
 
-/// Maximum concurrent in-flight daemon worker threads.
 const MAX_CONCURRENT_WORKERS: usize = 32;
 
-/// Capabilities advertised in `hello` responses (Deadbolt v6 `CAPABILITIES` subset).
 pub const HELLO_CAPABILITIES: [&str; 4] = ["list", "fill", "passkeys", "agent-login"];
 
-/// Errors produced by `latch-browser-host`. Never embeds secret values.
 #[derive(Debug)]
 pub enum BrowserHostError {
     Io(std::io::Error),
@@ -99,22 +86,14 @@ impl From<ClientError> for BrowserHostError {
     }
 }
 
-/// Outcome of reading one 4-byte length-prefixed Native Messaging frame.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameRead {
-    /// Clean EOF before the 4-byte length prefix.
     Eof,
-    /// Valid UTF-8 JSON message payload within `MAX_INBOUND_FRAME_BYTES`.
     Message(Zeroizing<String>),
-    /// Inbound frame length exceeded `MAX_INBOUND_FRAME_BYTES` and was drained cleanly.
     TooLarge { len: usize, max: usize },
-    /// Inbound frame declared a zero-byte payload.
     Empty,
 }
 
-/// Reads one Chromium/Firefox Native Messaging frame (4-byte native-endian `u32` + UTF-8 JSON).
-/// Frames larger than `MAX_INBOUND_FRAME_BYTES` (up to `MAX_DRAIN_BYTES`) are drained without
-/// allocating the full payload so the host can reply with `bad_request` and stay alive.
 pub fn read_native_frame<R: Read>(reader: &mut R) -> Result<FrameRead, BrowserHostError> {
     let mut header = [0u8; 4];
     let mut read_so_far = 0usize;
@@ -200,8 +179,6 @@ fn drain_exact<R: Read>(reader: &mut R, mut remaining: usize) -> Result<(), Brow
     Ok(())
 }
 
-/// Writes one Native Messaging frame (4-byte native-endian `u32` + UTF-8 JSON), capping
-/// outbound frames at `MAX_OUTBOUND_FRAME_BYTES` (`1 MiB`).
 pub fn write_native_frame<W: Write>(writer: &mut W, json: &str) -> Result<(), BrowserHostError> {
     let bytes = json.as_bytes();
     if bytes.len() > MAX_OUTBOUND_FRAME_BYTES {
@@ -238,12 +215,6 @@ fn normalize_origin_token(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
 }
 
-/// Verifies the calling browser extension against `LATCH_ALLOWED_EXTENSION_ORIGINS` when
-/// configured. Rejects unknown or missing caller origins before touching `browser.sock`.
-///
-/// When the variable is unset (or blank), this check is skipped and `latch-browser-host` relies
-/// on the browser enforcing the Native Messaging manifest's `allowed_origins` (Chromium family)
-/// or `allowed_extensions` (Firefox) allowlist.
 pub fn verify_extension_origin(
     caller_args: &[String],
     allowed_origins_env: Option<&str>,
@@ -280,7 +251,6 @@ pub fn verify_extension_origin(
     }
 }
 
-/// Formats a Deadbolt v6 `REF` identifier strictly matching `/^[0-9a-f]{64}:[0-9a-f]{32}$/`.
 pub fn format_deadbolt_ref(vault_id: &str, item_id: &str) -> String {
     let vault_hash = Sha256::digest(vault_id.as_bytes());
     let item_hash = Sha256::digest(item_id.as_bytes());
@@ -288,7 +258,6 @@ pub fn format_deadbolt_ref(vault_id: &str, item_id: &str) -> String {
     format!("{}:{}", hex::encode(vault_hash), hex::encode(item_prefix))
 }
 
-/// Formats a deterministic 32-lowercase-hex login request ID matching `/^[0-9a-f]{32}$/`.
 pub fn format_login_request_id(daemon_request_id: &str) -> String {
     let digest = Sha256::digest(daemon_request_id.as_bytes());
     hex::encode(digest.get(..16).unwrap_or(&[]))
@@ -299,8 +268,6 @@ fn derive_synthetic_credential_id(vault_id: &str, item_id: &str) -> String {
     b64::encode(digest.get(..16).unwrap_or(&[]))
 }
 
-/// Validates a strict browser origin (`https://<host>[:port]` or loopback `http://`)
-/// and returns its lowercased bare host.
 fn validate_strict_origin(origin: &str) -> Result<String, (&'static str, String)> {
     if origin.is_empty() {
         return Err(("bad_request", "missing required `origin`".to_owned()));
@@ -374,7 +341,6 @@ fn make_nonce() -> String {
     format!("{}-{nanos}", next_request_id("nm"))
 }
 
-/// Maps `latch-protocol`'s `FillFailureCode` strictly into Deadbolt v6 `ErrorCode` values.
 fn map_failure_code(code: FillFailureCode) -> &'static str {
     match code {
         FillFailureCode::OriginMismatch => "domain_mismatch",
@@ -392,8 +358,6 @@ fn passkey_uv_verified(authenticator_data_b64url: &str) -> bool {
     let Some(bytes) = b64::decode(authenticator_data_b64url) else {
         return false;
     };
-    // WebAuthn authenticatorData layout: 32-byte rpIdHash || 1-byte flags || 4-byte signCount.
-    // Bit 2 (0x04) of flags is User Verified (UV).
     bytes.get(32).is_some_and(|flags| (flags & 0x04) != 0)
 }
 
@@ -418,7 +382,6 @@ fn build_client_data_json_b64url(origin: &str, challenge: &str) -> Result<String
     Ok(b64::encode(&bytes))
 }
 
-/// Ok-discriminated wrapper for `ListForOriginResponse` vs `FillFailureResponse`.
 enum ListForOriginReply {
     Ok(ListForOriginResponse),
     Err(FillFailureResponse),
@@ -435,10 +398,6 @@ impl<'de> Deserialize<'de> for ListForOriginReply {
     }
 }
 
-// --- Request ID Handling (Deadbolt v6 numeric + string compatibility) ---
-
-/// Native Messaging request ID: echoes numeric or string IDs verbatim, and emits `null` on
-/// malformed parse errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RequestId {
     Number(serde_json::Number),
@@ -478,8 +437,6 @@ impl Serialize for RequestId {
     }
 }
 
-// --- Session State (Ref Mapping, Ephemeral Go Fills, Push Sign-In Correlation) ---
-
 #[derive(Clone, Debug)]
 struct MappedItemRef {
     item_id: String,
@@ -518,17 +475,11 @@ impl Drop for EphemeralFillEntry {
 impl ZeroizeOnDrop for EphemeralFillEntry {}
 
 struct BrowserHostSession {
-    /// `<64hex>:<32hex>` -> `(item_id, optional synthetic credentialId)`
     item_refs: HashMap<String, MappedItemRef>,
-    /// Ephemeral one-time `<64hex>:<32hex>` -> pre-approved push-fill values
     ephemeral_fills: HashMap<String, EphemeralFillEntry>,
-    /// Daemon `request_id` -> Deadbolt 32-hex `request`
     daemon_to_ext_req: HashMap<String, String>,
-    /// Deadbolt 32-hex `request` -> daemon `request_id`
     ext_to_daemon_req: HashMap<String, String>,
-    /// Daemon `request_id` -> preflight `origin`
     req_origin: HashMap<String, String>,
-    /// `(daemon_request_id, tab_id_str)` -> `(tab: i64, document: String)`
     tab_documents: HashMap<(String, String), (i64, String)>,
     next_conn_id: u64,
     ephemeral_seq: u64,
@@ -725,8 +676,6 @@ impl BrowserHostSession {
         ext_hex
     }
 }
-
-// --- Native Messaging Wire Types (Deadbolt v6 compliant) ---
 
 #[derive(Deserialize)]
 struct InboundHeader {
@@ -1003,7 +952,6 @@ impl OutboundPasskeyAssertion {
         } else {
             sig.client_data_json_b64url.clone()
         };
-        // Deadbolt v6 `isB64url` requires non-empty base64url strings on all 5 fields.
         let user_handle = if sig.user_handle_b64url.is_empty() {
             b64::encode(b"\0")
         } else {
@@ -1057,11 +1005,6 @@ struct OutboundPushedLogin {
     login: PushedLoginPayload,
 }
 
-// --- Full-Duplex `browser.sock` Connection Bridge ---
-
-/// Lightweight peek used by the background `browser.sock` reader thread to demultiplex
-/// server-pushed messages (`op` present) from request responses (`id` present) without
-/// copying secret fields into an untyped `serde_json::Value`.
 #[derive(Deserialize)]
 struct ServerFramePeek {
     #[serde(default)]
@@ -1111,8 +1054,6 @@ impl ActiveConnection {
             reader_thread: Mutex::new(Some(reader_thread)),
         };
 
-        // Register this connection with `latchd` immediately so both initial connections and
-        // post-restart reconnects receive pushed `browser fill` ceremonies.
         let req_id = next_request_id("hello");
         let req = BrowserRequest::HostHello(BrowserHostHelloRequest {
             v: PROTOCOL_VERSION,
@@ -1363,8 +1304,6 @@ impl<W: Write + Send + 'static> BrowserBridge<W> {
         let line = match conn.send_and_wait(req_id, request, timeout) {
             Ok(line) => line,
             Err(err) => {
-                // Only tear down the shared connection if the socket actually died;
-                // a per-request timeout must not disrupt concurrent calls or push events.
                 if !conn.is_alive() {
                     if let Ok(mut guard) = self.conn.lock()
                         && guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn))
@@ -1843,10 +1782,6 @@ struct PasskeyGetJob {
     user_verification: String,
 }
 
-/// Validates and dispatches one inbound Native Messaging JSON frame.
-/// Fast-path validation errors and ephemeral push-login fills reply immediately without blocking;
-/// daemon-bound RPCs execute on bounded worker threads so slow approvals never stall push events
-/// or subsequent messages.
 fn dispatch_inbound_message<W: Write + Send + 'static>(
     bridge: &Arc<BrowserBridge<W>>,
     workers: &mut Vec<JoinHandle<()>>,
@@ -1876,11 +1811,7 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
     };
 
     match msg_type {
-        "hello" => {
-            // `hello` establishes and registers the persistent push-mode connection synchronously
-            // (or via worker if desired; `HostHello` never awaits human approval).
-            bridge.handle_hello(id.as_ref(), raw_json)
-        }
+        "hello" => bridge.handle_hello(id.as_ref(), raw_json),
         "list" => {
             let req_in: InboundList = match serde_json::from_str(raw_json) {
                 Ok(v) => v,
@@ -1963,8 +1894,6 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
                 .map(|f| if f == "otp" { "totp".to_owned() } else { f })
                 .collect();
 
-            // Fast path: serve pre-approved one-time ephemeral `go` fills immediately without
-            // hitting `browser.sock`, verifying exact origin match and zeroizing on consumption.
             let ephemeral_lookup = bridge
                 .session
                 .lock()
@@ -2145,10 +2074,6 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
                 .map_err(|_| BrowserHostError::Framing("session mutex poisoned".to_owned()))?
                 .resolve_item_ref(&raw_ref);
 
-            // Narrow `allowCredentials` strictly to the selected credential ref so multi-passkey
-            // items never trigger ambiguity in `latchd`, and fail closed if the selected ref is
-            // excluded by the RP's `allowCredentials`. For synthetic/unmapped refs, strip any
-            // synthetic placeholder credentialId generated during `passkey-list`.
             let allow_credentials: Vec<String> = match resolved.real_credential_id {
                 Some(cid) => {
                     if !req_in.allow_credentials.is_empty()
@@ -2384,7 +2309,6 @@ where
     Ok(())
 }
 
-/// Runs the Native Messaging stdio loop against `socket_path` until stdin closes.
 pub fn run_browser_host_loop<R: Read, W: Write + Send + 'static>(
     mut stdin: R,
     stdout: W,
@@ -2440,11 +2364,9 @@ pub fn run_browser_host_loop<R: Read, W: Write + Send + 'static>(
     loop_result
 }
 
-/// Parsed CLI options for `latch-browser-host` host mode and `--print-manifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCliArgs {
     pub print_manifest: bool,
-    /// Browser whose manifest format `--print-manifest` emits (default `chrome`).
     pub browser: Browser,
     pub extension_ids: Vec<String>,
     pub manifest_binary_path: Option<PathBuf>,
@@ -2453,7 +2375,6 @@ pub struct ParsedCliArgs {
     pub caller_args: Vec<String>,
 }
 
-/// Parses `latch-browser-host` command-line arguments without pulling in heavy CLI parsers.
 pub fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, BrowserHostError> {
     let mut parsed = ParsedCliArgs {
         print_manifest: false,
@@ -2514,7 +2435,6 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, BrowserHostError
                 } else if let Some(val) = other.strip_prefix("--socket=") {
                     parsed.socket_override = Some(PathBuf::from(val));
                 } else if other.starts_with("--parent-window") {
-                    // Chromium on Windows/some builds passes `--parent-window=<hwnd>`; ignore.
                 } else {
                     parsed.caller_args.push(other.to_owned());
                 }
@@ -2526,7 +2446,6 @@ pub fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, BrowserHostError
     Ok(parsed)
 }
 
-/// `--print-manifest` emits a single manifest, so it accepts one browser, not `all`.
 fn parse_single_browser(name: &str) -> Result<Browser, BrowserHostError> {
     match BrowserSelection::parse(name)? {
         BrowserSelection::One(browser) => Ok(browser),
@@ -2605,7 +2524,6 @@ fn run_install_manifest_cli(args: &[String]) -> ExitCode {
     }
 }
 
-/// Process entry point for the `latch-browser-host` binary.
 pub fn run_cli_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("install-manifest") {
@@ -2714,7 +2632,6 @@ mod tests {
 
     #[test]
     fn native_framing_roundtrips_and_drains_oversized_frames_without_crashing() -> TestResult {
-        // Round-trip normal frame
         let mut buf = Vec::new();
         write_native_frame(&mut buf, r#"{"id":1,"type":"hello"}"#)?;
         let mut cursor = Cursor::new(buf);
@@ -2725,7 +2642,6 @@ mod tests {
         );
         assert_eq!(read_native_frame(&mut cursor)?, FrameRead::Eof);
 
-        // Oversized (> 64 KiB) followed immediately by a valid frame
         let oversized_len = MAX_INBOUND_FRAME_BYTES + 128;
         let mut stream = encode_frame(&vec![b'a'; oversized_len]);
         stream.extend_from_slice(&encode_frame(br#"{"id":2,"type":"hello"}"#));
@@ -2744,7 +2660,6 @@ mod tests {
         );
         assert_eq!(read_native_frame(&mut cursor)?, FrameRead::Eof);
 
-        // Outbound frame > 1 MiB rejected cleanly
         let huge = "x".repeat(MAX_OUTBOUND_FRAME_BYTES + 1);
         let mut out = Vec::new();
         assert!(matches!(
@@ -2854,7 +2769,6 @@ mod tests {
         let sock_path = dir.path().join("browser.sock");
         let listener = UnixListener::bind(&sock_path)?;
 
-        // Build authenticatorData with UV bit set (byte 32 = 0x05 -> UP | UV).
         let mut auth_data_uv = vec![0u8; 37];
         auth_data_uv[32] = 0x05;
         let auth_data_b64 = b64::encode(&auth_data_uv);
@@ -2884,7 +2798,6 @@ mod tests {
                         });
                         write_ndjson_line(&mut stream, &resp).map_err(|e| e.to_string())?;
 
-                        // Push preflight to extension.
                         let preflight = BrowserServerMessage::Preflight {
                             v: PROTOCOL_VERSION,
                             id: "srv-1".to_owned(),
@@ -3041,7 +2954,6 @@ mod tests {
             run_browser_host_loop(stdin_rx, stdout_tx, host_sock, "sess-bh-1".to_owned())
         });
 
-        // 1. Numeric-ID hello -> ready + pushed preflight with 32-hex request and conn >= 1
         write_native_frame(&mut stdin_tx, r#"{"id":1,"type":"hello"}"#)?;
         let f1 = read_json_frame(&mut stdout_rx)?;
         let f2 = read_json_frame(&mut stdout_rx)?;
@@ -3070,7 +2982,6 @@ mod tests {
         assert_eq!(preflight_msg["login"]["origin"], "https://app.example.com");
         assert_eq!(preflight_msg["login"]["conn"], 1);
 
-        // 2. Extension sends v6 candidates login-report -> daemon pushes Go with ephemeral REF
         let report_candidates = format!(
             r#"{{"id":2,"type":"login-report","request":"{ext_req}","report":{{"kind":"candidates","conn":1,"candidates":[{{"tab":42,"document":"doc-abc","state":"ready"}}]}}}}"#
         );
@@ -3099,7 +3010,6 @@ mod tests {
         assert!(is_valid_deadbolt_ref(&go_ref));
         assert!(go_msg["login"].get("values").is_none());
 
-        // 3. Extension calls fill with ephemeral go REF -> wrong origin rejected, right origin succeeds once
         let bad_go_fill = format!(
             r#"{{"id":3,"type":"fill","origin":"https://evil.example","ref":"{go_ref}","want":["username","password"]}}"#
         );
@@ -3121,7 +3031,6 @@ mod tests {
         assert!(ok_go_reply.get("values").is_none());
         assert!(ok_go_reply.get("totp").is_none());
 
-        // 4. Extension reports status: filled -> daemon pushes cancel for bf-100
         let report_status = format!(
             r#"{{"id":5,"type":"login-report","request":"{ext_req}","report":{{"kind":"status","state":"filled"}}}}"#
         );
@@ -3142,7 +3051,6 @@ mod tests {
                 .ok_or("missing cancel req")?
         ));
 
-        // 5. list returns Deadbolt v6 ListReply (`site` + `accounts` with 64:32 refs)
         write_native_frame(
             &mut stdin_tx,
             r#"{"id":6,"type":"list","origin":"https://app.example.com"}"#,
@@ -3167,7 +3075,6 @@ mod tests {
             serde_json::json!(["https://app.example.com"])
         );
 
-        // 6. Pull fill with mapped Deadbolt REF + `want` -> flat FillReply
         let pull_fill = format!(
             r#"{{"id":7,"type":"fill","origin":"https://app.example.com","ref":"{login_ref}","want":["username","password","totp"]}}"#
         );
@@ -3180,7 +3087,6 @@ mod tests {
         assert_eq!(fill_ok["totp"], "123456");
         assert!(fill_ok.get("values").is_none());
 
-        // 7. passkey-list (with omitted optional rpId) -> type: "passkeys", canVerify: true
         write_native_frame(
             &mut stdin_tx,
             r#"{"id":8,"type":"passkey-list","origin":"https://app.example.com"}"#,
@@ -3204,7 +3110,6 @@ mod tests {
         assert!(!pk_cred_id.is_empty());
         assert!(b64::decode(pk_cred_id).is_some());
 
-        // 8. passkey-get with mapped REF -> PasskeyAssertionReply with non-empty userHandle
         let pk_get_req = format!(
             r#"{{"id":9,"type":"passkey-get","origin":"https://app.example.com","rpId":"example.com","ref":"{pk_ref}","challenge":"Y2hhbGxlbmdl","userVerification":"required"}}"#
         );
@@ -3252,7 +3157,6 @@ mod tests {
         let sock_path = dir.path().join("browser.sock");
         let listener = UnixListener::bind(&sock_path)?;
 
-        // Mock daemon holds `ResolveFill` open until AFTER `Preflight` + `LoginReport` finish!
         let server = std::thread::spawn(move || -> Result<(), String> {
             let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
             let mut reader = ZeroizingLineReader::new(
@@ -3276,8 +3180,6 @@ mod tests {
                         write_ndjson_line(&mut stream, &resp).map_err(|e| e.to_string())?;
                     }
                     BrowserRequest::ResolveFill(fill) => {
-                        // Hold this fill request without replying yet, and immediately push a
-                        // Preflight to prove the host's stdin loop is not blocked by the fill.
                         held_fill = Some((fill.id, fill.item_id, fill.origin));
                         let preflight = BrowserServerMessage::Preflight {
                             v: PROTOCOL_VERSION,
@@ -3295,7 +3197,6 @@ mod tests {
                         });
                         write_ndjson_line(&mut stream, &ack).map_err(|e| e.to_string())?;
 
-                        // Now release the blocked ResolveFill!
                         if let Some((fill_id, item_id, origin)) = held_fill.take() {
                             let resp = ResolveFillResponse::Ok(ResolveFillSuccess {
                                 v: PROTOCOL_VERSION,
@@ -3335,18 +3236,15 @@ mod tests {
             run_browser_host_loop(stdin_rx, stdout_tx, host_sock, "sess-conc".to_owned())
         });
 
-        // 1. Register host with hello
         write_native_frame(&mut stdin_tx, r#"{"id":1,"type":"hello"}"#)?;
         let hello = read_json_frame(&mut stdout_rx)?;
         assert_eq!(hello["status"], "ready");
 
-        // 2. Send a pull fill that the mock daemon will hold open until login-report arrives
         write_native_frame(
             &mut stdin_tx,
             r#"{"id":10,"type":"fill","origin":"https://slow.example.com","ref":"slow-item","want":["username","password"]}"#,
         )?;
 
-        // 3. Receive pushed Preflight while fill id=10 is still blocked!
         let preflight = read_json_frame(&mut stdout_rx)?;
         assert_eq!(preflight["type"], "login");
         assert_eq!(preflight["login"]["step"], "preflight");
@@ -3354,13 +3252,11 @@ mod tests {
             .as_str()
             .ok_or("missing request")?;
 
-        // 4. Send login-report while fill id=10 is STILL blocked -> must be read & acked immediately!
         let report = format!(
             r#"{{"id":11,"type":"login-report","request":"{ext_req}","report":{{"kind":"candidates","conn":1,"candidates":[{{"tab":9,"document":"doc-9","state":"ready"}}]}}}}"#
         );
         write_native_frame(&mut stdin_tx, &report)?;
 
-        // 5. Receive both login-report ack (id=11) and released fill reply (id=10)!
         let r1 = read_json_frame(&mut stdout_rx)?;
         let r2 = read_json_frame(&mut stdout_rx)?;
         let (report_ack, fill_reply) = if r1["id"] == 11 { (r1, r2) } else { (r2, r1) };
@@ -3547,17 +3443,13 @@ mod tests {
         });
 
         let mut input = Vec::new();
-        // Missing origin -> bad_request
         input.extend_from_slice(&encode_frame(br#"{"id":1,"type":"list"}"#));
-        // Origin with path -> bad_request
         input.extend_from_slice(&encode_frame(
             br#"{"id":2,"type":"list","origin":"https://example.com/login"}"#,
         ));
-        // Mismatched frameOrigin -> domain_mismatch
         input.extend_from_slice(&encode_frame(
             br#"{"id":3,"type":"list","origin":"https://example.com","frameOrigin":"https://evil.example"}"#,
         ));
-        // Valid origin -> daemon returns ok: false Denied -> mapped to Deadbolt `forbidden`
         input.extend_from_slice(&encode_frame(
             br#"{"id":4,"type":"list","origin":"https://example.com"}"#,
         ));
@@ -3736,7 +3628,6 @@ mod tests {
             run_browser_host_loop(stdin_rx, stdout_tx, host_sock, "sess-p1".to_owned())
         });
 
-        // 1. List accounts -> vault uses `vault_id`, and pull fill forwards `vault_id`.
         write_native_frame(
             &mut stdin_tx,
             r#"{"id":1,"type":"list","origin":"https://example.com"}"#,
@@ -3756,7 +3647,6 @@ mod tests {
         assert_eq!(fill_reply["type"], "fill");
         assert_eq!(fill_reply["username"], "bob@example.com");
 
-        // 2. List passkeys -> returns 2 distinct refs for the 2 credentials on one item.
         write_native_frame(
             &mut stdin_tx,
             r#"{"id":3,"type":"passkey-list","origin":"https://example.com","rpId":"example.com"}"#,
@@ -3776,7 +3666,6 @@ mod tests {
             .to_owned();
         assert_ne!(ref_a, ref_b);
 
-        // 3. Selecting ref_a with BOTH credentials in allowCredentials forwards ONLY Y3JlZC1B.
         let pk_get_ok = format!(
             r#"{{"id":4,"type":"passkey-get","origin":"https://example.com","rpId":"example.com","ref":"{ref_a}","challenge":"Y2hhbGxlbmdl","allowCredentials":["Y3JlZC1B","Y3JlZC1C"]}}"#
         );
@@ -3786,7 +3675,6 @@ mod tests {
         assert_eq!(pk_reply["type"], "passkey-assertion");
         assert_eq!(pk_reply["credentialId"], "Y3JlZC1B");
 
-        // 4. Selecting ref_a when allowCredentials ONLY contains Y3JlZC1C fails closed with not_found.
         let pk_get_miss = format!(
             r#"{{"id":5,"type":"passkey-get","origin":"https://example.com","rpId":"example.com","ref":"{ref_a}","challenge":"Y2hhbGxlbmdl","allowCredentials":["Y3JlZC1C"]}}"#
         );
@@ -3803,7 +3691,6 @@ mod tests {
         let ops = server
             .join()
             .map_err(|_| "mock server panicked".to_owned())??;
-        // Notice passkey.sign was called only ONCE (request 5 failed closed before hitting latchd).
         assert_eq!(
             ops,
             vec![
@@ -3812,7 +3699,8 @@ mod tests {
                 "fill.resolve",
                 "origin.list",
                 "passkey.sign",
-            ]
+            ],
+            "Notice passkey.sign was called only ONCE (request 5 failed closed before hitting latchd)"
         );
         Ok(())
     }
@@ -3959,7 +3847,6 @@ mod tests {
         let dir = TestTempDir::new("bh-p24")?;
         let sock_path = dir.path().join("browser.sock");
 
-        // Instance 1 of mock daemon.
         let listener1 = UnixListener::bind(&sock_path)?;
         let (drop_tx, drop_rx) = mpsc::channel::<()>();
         let server1 = std::thread::spawn(move || -> Result<Vec<String>, String> {
@@ -4016,19 +3903,16 @@ mod tests {
             run_browser_host_loop(stdin_rx, stdout_tx, host_sock, "sess-p24".to_owned())
         });
 
-        // 1. First extension hello connects and registers host.hello once.
         write_native_frame(&mut stdin_tx, r#"{"id":1,"type":"hello"}"#)?;
         let h1 = read_json_frame(&mut stdout_rx)?;
         assert_eq!(h1["id"], 1);
         assert_eq!(h1["status"], "ready");
 
-        // 2. Repeated extension hello while alive is idempotent (must NOT send a second host.hello).
         write_native_frame(&mut stdin_tx, r#"{"id":2,"type":"hello"}"#)?;
         let h2 = read_json_frame(&mut stdout_rx)?;
         assert_eq!(h2["id"], 2);
         assert_eq!(h2["status"], "ready");
 
-        // 3. Simulate daemon restart: shut down server 1, remove socket, bind server 2 on same path.
         drop_tx.send(())?;
         let ops1 = server1
             .join()
@@ -4067,7 +3951,6 @@ mod tests {
                             items: Vec::new(),
                         };
                         write_ndjson_line(&mut stream, &resp).map_err(|e| e.to_string())?;
-                        // Push a Preflight on the reconnected socket to prove push mode recovered!
                         let preflight = BrowserServerMessage::Preflight {
                             v: PROTOCOL_VERSION,
                             id: "srv-reconn-1".to_owned(),
@@ -4089,8 +3972,6 @@ mod tests {
             Ok(ops)
         });
 
-        // 4. Send a pull request (`list`) to trigger reconnect -> must auto-send `host.hello` and
-        // deliver both the `list` reply and the pushed `Preflight`!
         write_native_frame(
             &mut stdin_tx,
             r#"{"id":3,"type":"list","origin":"https://reconnected.example.com"}"#,
@@ -4187,7 +4068,6 @@ mod tests {
                         }
                     }
                     BrowserRequest::ResolveFill(fill) => {
-                        // Ephemeral ref was cleared, so fill fell through to latchd -> NotFound.
                         let resp = ResolveFillResponse::Err(FillFailureResponse {
                             v: PROTOCOL_VERSION,
                             id: fill.id,
@@ -4220,7 +4100,6 @@ mod tests {
             run_browser_host_loop(stdin_rx, stdout_tx, host_sock, "sess-p25".to_owned())
         });
 
-        // 1. Hello + Preflight.
         write_native_frame(&mut stdin_tx, r#"{"id":1,"type":"hello"}"#)?;
         let f1 = read_json_frame(&mut stdout_rx)?;
         let f2 = read_json_frame(&mut stdout_rx)?;
@@ -4230,7 +4109,6 @@ mod tests {
             .ok_or("missing request")?
             .to_owned();
 
-        // 2. Candidates report -> Go (mints ephemeral REF).
         let candidates = format!(
             r#"{{"id":2,"type":"login-report","request":"{ext_req}","report":{{"kind":"candidates","conn":1,"candidates":[{{"tab":7,"document":"doc-7","state":"ready"}}]}}}}"#
         );
@@ -4243,7 +4121,6 @@ mod tests {
             .ok_or("missing go ref")?
             .to_owned();
 
-        // 3. Send terminal `login-report` (`refused`) without consuming go_ref.
         let refused = format!(
             r#"{{"id":3,"type":"login-report","request":"{ext_req}","report":{{"kind":"status","state":"refused","reason":"user dismissed"}}}}"#
         );
@@ -4252,7 +4129,6 @@ mod tests {
         assert_eq!(ack["id"], 3);
         assert_eq!(ack["type"], "login-report");
 
-        // 4. Attempting `fill` with the ephemeral REF after terminal report must fail with not_found.
         let stale_fill = format!(
             r#"{{"id":4,"type":"fill","origin":"https://app.example.com","ref":"{go_ref}","want":["username","password"]}}"#
         );
@@ -4314,8 +4190,10 @@ mod tests {
                 .contains_key(&("req-1".to_owned(), "10".to_owned()))
         );
 
-        // req-2 remains intact until clear_all_ceremonies().
-        assert!(sess.ephemeral_fills.contains_key(&ref2));
+        assert!(
+            sess.ephemeral_fills.contains_key(&ref2),
+            "req-2 remains intact until clear_all_ceremonies()"
+        );
         assert!(sess.daemon_to_ext_req.contains_key("req-2"));
         assert!(sess.ext_to_daemon_req.contains_key(&ext2));
         assert!(sess.req_origin.contains_key("req-2"));

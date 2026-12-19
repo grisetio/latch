@@ -1,5 +1,3 @@
-//! Lightweight synchronous NDJSON client and environment resolvers for Latch helpers.
-
 use latch_platform::paths::{
     PERSONAL_PROFILE_NAME, ProfilePaths, default_config_dir_with, default_data_dir_with,
     default_runtime_dir_with, resolve_client_socket, validate_profile_name,
@@ -18,41 +16,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use zeroize::{Zeroize as _, Zeroizing};
 
-/// Default socket write timeout for helper RPCs.
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default socket read timeout for non-waiting helper RPCs.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default inline approval wait timeout requested by credential helpers.
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 120;
 
-/// Extra headroom on top of `wait_timeout_secs` for the socket read timeout.
 pub const APPROVAL_READ_HEADROOM_SECS: u64 = 15;
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Generates a unique request identifier within this helper process.
 pub fn next_request_id(prefix: &str) -> String {
     let seq = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{}-{seq}", std::process::id())
 }
 
-/// Errors produced while locating, verifying, or communicating with a Latch Unix socket.
 #[derive(Debug)]
 pub enum ClientError {
-    /// Socket does not exist or daemon refused the connection.
     Unavailable {
         path: String,
         source: std::io::Error,
     },
-    /// Socket failed ownership or file-type verification.
-    UntrustedSocket { path: String, detail: String },
-    /// General socket I/O error.
+    UntrustedSocket {
+        path: String,
+        detail: String,
+    },
     Io(std::io::Error),
-    /// Wire encoding, decoding, or framing limit violation.
     Protocol(ProtocolError),
-    /// Daemon closed the socket without returning a line.
     EmptyReply,
 }
 
@@ -102,7 +92,6 @@ fn std_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-/// The `latchd` socket a helper connects to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DaemonSocket {
     Agent,
@@ -110,7 +99,6 @@ enum DaemonSocket {
 }
 
 impl DaemonSocket {
-    /// Ambient override variable, honored only for the `personal` profile.
     const fn personal_env_var(self) -> &'static str {
         match self {
             Self::Agent => "LATCH_AGENT_SOCKET",
@@ -119,8 +107,6 @@ impl DaemonSocket {
     }
 }
 
-/// Socket paths read from the `[daemon]` table of a profile's `latch.toml`. Every other key is
-/// ignored so helpers tolerate the full daemon configuration schema.
 #[derive(Default, serde::Deserialize)]
 struct ProfileConfigFile {
     #[serde(default)]
@@ -144,8 +130,6 @@ fn configured_socket(config_file: &Path, which: DaemonSocket) -> Option<PathBuf>
     }
 }
 
-/// Resolves the active profile from `LATCH_PROFILE` (unset or blank selects `personal`).
-/// A malformed name is an error rather than a silent fallback onto the personal daemon.
 fn active_profile<F>(env: &F) -> Result<String, String>
 where
     F: Fn(&str) -> Option<String>,
@@ -159,9 +143,6 @@ where
     Ok(name.to_owned())
 }
 
-/// Resolves the active profile's paths (`LATCH_PROFILE` aware) from the supplied environment and
-/// effective UID. For `personal`, a non-empty `LATCH_CONFIG` naming an existing file replaces the
-/// default `latch.toml`, matching `latch`'s config lookup. Named profiles ignore `LATCH_CONFIG`.
 pub fn profile_paths_with<F>(env: F, uid: u32) -> Result<ProfilePaths, String>
 where
     F: Fn(&str) -> Option<String>,
@@ -209,16 +190,10 @@ where
     ))
 }
 
-/// Resolves the path to `agent.sock` for the active profile: `LATCH_AGENT_SOCKET` (only for
-/// `personal`), then the profile's `latch.toml` (`LATCH_CONFIG` for `personal`)
-/// `[daemon] agent_socket`, then the profile's runtime directory. Named profiles never connect
-/// to an ambient personal socket or read `LATCH_CONFIG`.
 pub fn resolve_agent_socket() -> Result<PathBuf, String> {
     resolve_agent_socket_with(std_env, latch_platform::current_uid())
 }
 
-/// Pure resolver for `agent.sock` (honors the profile's `latch.toml` under `XDG_CONFIG_HOME`
-/// or `HOME`).
 pub fn resolve_agent_socket_with<F>(env: F, uid: u32) -> Result<PathBuf, String>
 where
     F: Fn(&str) -> Option<String>,
@@ -226,15 +201,10 @@ where
     resolve_socket_with(env, uid, DaemonSocket::Agent, None)
 }
 
-/// Resolves the path to `browser.sock` for the active profile: an explicit `--socket` flag,
-/// then `LATCH_BROWSER_SOCKET` (only for `personal`), then the profile's `latch.toml`
-/// (`LATCH_CONFIG` for `personal`) `[daemon] browser_socket`, then the profile's runtime
-/// directory.
 pub fn resolve_browser_socket(explicit: Option<&Path>) -> Result<PathBuf, String> {
     resolve_browser_socket_with(std_env, latch_platform::current_uid(), explicit)
 }
 
-/// Pure resolver for `browser.sock`.
 pub fn resolve_browser_socket_with<F>(
     env: F,
     uid: u32,
@@ -246,14 +216,10 @@ where
     resolve_socket_with(env, uid, DaemonSocket::Browser, explicit)
 }
 
-/// Resolves the session identifier from `LATCH_SESSION_ID`, then the first non-blank variable
-/// named in `LATCH_SESSION_ENV_VARS` (defaulting to [`DEFAULT_SESSION_ENV_VARS`]), then
-/// `helper-<pid>`.
 pub fn resolve_session_id() -> String {
     resolve_session_id_with(std_env, std::process::id())
 }
 
-/// Pure resolver for the helper session identifier. Values and variable names are trimmed.
 pub fn resolve_session_id_with<F>(env: F, pid: u32) -> String
 where
     F: Fn(&str) -> Option<String>,
@@ -276,12 +242,10 @@ where
         .unwrap_or_else(|| format!("helper-{pid}"))
 }
 
-/// Returns true when `LATCH_ALLOW_LOOPBACK_HTTP=1` is set in the environment.
 pub fn allow_loopback_http() -> bool {
     std::env::var("LATCH_ALLOW_LOOPBACK_HTTP").ok().as_deref() == Some("1")
 }
 
-/// Returns true if `host` (with optional `:port` and IPv6 brackets) refers to loopback.
 pub fn is_loopback_host(host: &str) -> bool {
     let Some(bare) = strip_optional_port(host) else {
         return false;
@@ -292,7 +256,6 @@ pub fn is_loopback_host(host: &str) -> bool {
     bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Extracts the bare hostname or IP literal from `host` or `host:port` (or `[::1]:port`).
 pub fn strip_optional_port(authority: &str) -> Option<&str> {
     if authority.is_empty() {
         return None;
@@ -312,7 +275,6 @@ pub fn strip_optional_port(authority: &str) -> Option<&str> {
         return None;
     }
     if let Some((host, port)) = authority.rsplit_once(':') {
-        // Reject unbracketed IPv6 literals (multiple colons).
         if host.contains(':') || host.is_empty() || !is_valid_port(port) {
             return None;
         }
@@ -327,8 +289,6 @@ fn is_valid_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-/// Verifies that `socket_path` is a real Unix socket owned by the current user, then connects
-/// and applies read/write timeouts.
 pub fn verify_and_connect(
     socket_path: &Path,
     read_timeout: Option<Duration>,
@@ -359,8 +319,6 @@ pub fn verify_and_connect(
     Ok(stream)
 }
 
-/// Bounded NDJSON line reader backed by a `Zeroizing<Vec<u8>>` so secrets are never left
-/// lingering in a standard `BufReader` buffer between reads.
 pub struct ZeroizingLineReader<R> {
     reader: R,
     buf: Zeroizing<Vec<u8>>,
@@ -368,7 +326,6 @@ pub struct ZeroizingLineReader<R> {
 }
 
 impl<R: Read> ZeroizingLineReader<R> {
-    /// Creates a new line reader capping each line (excluding the trailing newline) at `max_bytes`.
     pub fn new(reader: R, max_bytes: usize) -> Self {
         Self {
             reader,
@@ -377,7 +334,6 @@ impl<R: Read> ZeroizingLineReader<R> {
         }
     }
 
-    /// Reads the next NDJSON line, returning `Ok(None)` on clean EOF.
     pub fn read_line(&mut self) -> Result<Option<Zeroizing<String>>, ClientError> {
         let mut scanned = 0usize;
         let max_with_lf = self.max_bytes.saturating_add(1);
@@ -461,7 +417,6 @@ impl<R: Read> ZeroizingLineReader<R> {
     }
 }
 
-/// Writes a single compact NDJSON request line onto `writer`, immediately zeroizing the buffer.
 pub fn write_ndjson_line<W: Write, T: serde::Serialize>(
     writer: &mut W,
     value: &T,
@@ -472,7 +427,6 @@ pub fn write_ndjson_line<W: Write, T: serde::Serialize>(
     Ok(())
 }
 
-/// Performs a single bounded request/response NDJSON roundtrip over a verified Unix socket.
 pub fn roundtrip_ndjson<Req: serde::Serialize, Resp: DeserializeOwned>(
     socket_path: &Path,
     request: &Req,
@@ -491,7 +445,6 @@ pub fn roundtrip_ndjson<Req: serde::Serialize, Resp: DeserializeOwned>(
     Ok(decoded)
 }
 
-/// Sends an `AgentRequest` over `agent.sock` with the default read timeout.
 pub fn send_agent_request(
     socket_path: &Path,
     session_id: &str,
@@ -500,7 +453,6 @@ pub fn send_agent_request(
     send_agent_request_with_timeout(socket_path, session_id, request, DEFAULT_READ_TIMEOUT)
 }
 
-/// Sends an `AgentRequest` over `agent.sock` with an explicit read timeout.
 pub fn send_agent_request_with_timeout(
     socket_path: &Path,
     session_id: &str,
@@ -558,13 +510,12 @@ mod tests {
             PathBuf::from("/run/user/501/latch/browser.sock")
         );
 
-        // No runtime or home directory: per-UID fallback shared with every Latch program.
         assert_eq!(
             resolve_agent_socket_with(map_env(&[]), 501)?,
-            PathBuf::from("/tmp/latch-501/agent.sock")
+            PathBuf::from("/tmp/latch-501/agent.sock"),
+            "No runtime or home directory: per-UID fallback shared with every Latch program"
         );
 
-        // LATCH_BROWSER_SOCKET is honored, and an explicit `--socket` flag beats it.
         let env_browser = map_env(&[("LATCH_BROWSER_SOCKET", "/custom/browser.sock")]);
         assert_eq!(
             resolve_browser_socket_with(&env_browser, 501, None)?,
@@ -575,7 +526,6 @@ mod tests {
             PathBuf::from("/flag.sock")
         );
 
-        // Named profile resolves into profiles/<name>.
         let env_profile = map_env(&[
             ("XDG_RUNTIME_DIR", "/run/user/501"),
             ("LATCH_PROFILE", " work "),
@@ -614,7 +564,6 @@ mod tests {
         std::fs::create_dir_all(&work_dir)?;
         std::fs::create_dir_all(&client_dir)?;
 
-        // 1. Named profile without config file ignores ambient personal LATCH_*_SOCKET env vars.
         let env_no_cfg = map_env(&[
             ("XDG_RUNTIME_DIR", "/run/user/501"),
             ("XDG_CONFIG_HOME", xdg_cfg_str),
@@ -631,8 +580,6 @@ mod tests {
             PathBuf::from("/run/user/501/latch/profiles/sandbox/browser.sock")
         );
 
-        // 2. Named profile reads `latch.toml` `[daemon]` socket paths and ignores ambient
-        //    overrides. Unrelated daemon keys are tolerated.
         std::fs::write(
             work_dir.join("latch.toml"),
             r#"
@@ -660,8 +607,6 @@ admin_socket = "/srv/work/admin.sock"
             PathBuf::from("/srv/work/custom-browser.sock")
         );
 
-        // 3. Only `latch.toml` `[daemon]` keys count, matching what `latchd` itself reads:
-        //    `config.toml` files and top-level socket keys are ignored.
         std::fs::write(
             client_dir.join("config.toml"),
             "[daemon]\nagent_socket = \"/srv/clienta/agent.sock\"\n",
@@ -686,8 +631,6 @@ admin_socket = "/srv/work/admin.sock"
             PathBuf::from("/run/user/501/latch/profiles/clienta/browser.sock")
         );
 
-        // 4. Explicit `personal` (and blank) profiles honor ambient socket env vars first, then
-        //    the personal `latch.toml`, then the runtime directory.
         std::fs::write(
             personal_dir.join("latch.toml"),
             "[daemon]\nagent_socket = \"/srv/personal/agent.sock\"\n",
@@ -723,8 +666,6 @@ admin_socket = "/srv/work/admin.sock"
             );
         }
 
-        // 5. `default` is an ordinary named profile, NOT an alias for `personal`:
-        // it ignores ambient personal socket env vars and resolves `profiles/default/*.sock`.
         let env_named_default = map_env(&[
             ("XDG_RUNTIME_DIR", "/run/user/501"),
             ("XDG_CONFIG_HOME", xdg_cfg_str),
@@ -741,16 +682,14 @@ admin_socket = "/srv/work/admin.sock"
             PathBuf::from("/run/user/501/latch/profiles/default/browser.sock")
         );
 
-        // 6. An explicit `--socket` flag still wins for named profiles.
         assert_eq!(
             resolve_browser_socket_with(&env_work, 501, Some(Path::new("/flag.sock")))?,
-            PathBuf::from("/flag.sock")
+            PathBuf::from("/flag.sock"),
+            "An explicit `--socket` flag still wins for named profiles"
         );
         Ok(())
     }
 
-    /// Writes a `latch.toml` whose `[daemon]` table names `<tag>-agent.sock` and
-    /// `<tag>-browser.sock`.
     fn write_socket_config(path: &Path, tag: &str) -> TestResult {
         std::fs::write(
             path,
@@ -784,8 +723,6 @@ admin_socket = "/srv/work/admin.sock"
             ])
         };
 
-        // `LATCH_CONFIG` replaces the personal `latch.toml`, whether `personal` is implicit
-        // (blank `LATCH_PROFILE`) or named explicitly.
         for profile in ["", "personal"] {
             let env = env_with(profile, override_str);
             assert_eq!(profile_paths_with(&env, 501)?.config_file, override_cfg);
@@ -799,7 +736,6 @@ admin_socket = "/srv/work/admin.sock"
             );
         }
 
-        // An empty or missing `LATCH_CONFIG` falls back to the personal `latch.toml`, as in `latch`.
         for latch_config in ["", missing_str] {
             let env = env_with("personal", latch_config);
             assert_eq!(
@@ -808,7 +744,6 @@ admin_socket = "/srv/work/admin.sock"
             );
         }
 
-        // The ambient personal socket variable still beats the configured socket.
         let env_socket = map_env(&[
             ("XDG_RUNTIME_DIR", "/run/user/501"),
             ("XDG_CONFIG_HOME", xdg_cfg_str),
@@ -849,7 +784,6 @@ admin_socket = "/srv/work/admin.sock"
             ])
         };
 
-        // A named profile reads only its own `latch.toml`.
         let env_work = env_named("work");
         assert_eq!(
             profile_paths_with(&env_work, 501)?.config_file,
@@ -864,7 +798,6 @@ admin_socket = "/srv/work/admin.sock"
             PathBuf::from("/srv/work-browser.sock")
         );
 
-        // Without its own config, a named profile uses its runtime sockets, not `LATCH_CONFIG`.
         let env_sandbox = env_named("sandbox");
         assert_eq!(
             resolve_agent_socket_with(&env_sandbox, 501)?,
@@ -888,7 +821,6 @@ admin_socket = "/srv/work/admin.sock"
         let default_sess = map_env(&[("SESSION_ID", "  s-456\n")]);
         assert_eq!(resolve_session_id_with(default_sess, 42), "s-456");
 
-        // Only the protocol default (`SESSION_ID`) is consulted without LATCH_SESSION_ENV_VARS.
         let harness_only = map_env(&[("AGENT_THREAD_ID", "thread-1")]);
         assert_eq!(resolve_session_id_with(harness_only, 42), "helper-42");
 

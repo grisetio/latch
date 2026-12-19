@@ -25,26 +25,5 @@ tempfile.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1", features = ["process"] }
 
-# OS calls need audited exceptions, so deny unsafe_code instead of forbidding it.
-# Keep the Clippy lints aligned with the workspace Cargo.toml.
-[lints.rust]
-unsafe_code = "deny"
-missing_docs = "allow"
-
-[lints.rustdoc]
-missing_crate_level_docs = "allow"
-
-[lints.clippy]
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-todo = "deny"
-dbg_macro = "deny"
-string_slice = "deny"
-wildcard_enum_match_arm = "deny"
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
-missing_docs_in_private_items = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-doc_markdown = "allow"
+[lints]
+workspace = true

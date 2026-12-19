@@ -1,5 +1,3 @@
-//! RFC 6749 client credentials and refresh of an existing authorization-code grant.
-
 use crate::ProxyError;
 use chrono::Utc;
 use latch_crypto::secret::SecretString;
@@ -24,7 +22,6 @@ impl CachedToken {
 }
 
 fn token_client(extra_roots_pem: &[Vec<u8>]) -> Result<reqwest::Client, ProxyError> {
-    // Never replay the credential form to a redirect target.
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .no_proxy()
@@ -79,7 +76,6 @@ async fn exchange(
             response.status()
         )));
     }
-    // Neither response bodies nor URLs belong in errors returned to proxy clients.
     let parsed: TokenResponse = response
         .json()
         .await
@@ -169,11 +165,8 @@ impl OAuth2ClientCredentialsExchanger {
     }
 }
 
-/// Credentials issued together by an authorization-code refresh.
-/// Both secrets are zeroized on drop by `SecretString`.
 pub struct OAuth2TokenUpdate {
     pub access_token: SecretString,
-    /// Unix seconds, or `i64::MAX` when the issuer omitted `expires_in`.
     pub expires_at_unix: i64,
     pub refresh_token: Option<SecretString>,
 }
@@ -245,8 +238,6 @@ impl OAuth2AuthorizationCodeExchanger {
         })
     }
 
-    /// Returns a view over the same shared token set and refresh lock with a distinct
-    /// outbound header slot and prefix.
     pub fn with_header_slot(
         &self,
         header_name: impl Into<String>,
@@ -264,9 +255,6 @@ impl OAuth2AuthorizationCodeExchanger {
         }
     }
 
-    /// Persist a replacement refresh token and its access token before use.
-    /// Runs synchronously under the refresh lock. Failed writes are retried on
-    /// the next request, so the callback must be idempotent.
     pub fn with_rotation_callback(mut self, callback: OAuth2RotationCallback) -> Self {
         self.on_rotation = Some(callback);
         self
@@ -281,7 +269,6 @@ impl OAuth2AuthorizationCodeExchanger {
                 expires_at_unix: access.expires_at_unix.unwrap_or(i64::MAX),
                 refresh_token: tokens.refresh_token.clone(),
             })
-            // Proxy clients see exchange errors, so keep vault diagnostics private.
             .map_err(|_| {
                 ProxyError::TokenExchange("failed to persist rotated oauth2 token".into())
             })?;
@@ -291,7 +278,6 @@ impl OAuth2AuthorizationCodeExchanger {
     }
 
     pub async fn get_access_token(&self) -> Result<SecretString, ProxyError> {
-        // Serialize refreshes so a rotated, single-use token cannot be spent twice.
         let mut tokens = self.tokens.lock().await;
         self.persist_rotation(&mut tokens)?;
         if let Some(cached) = tokens.access_token.as_ref().filter(|t| t.fresh()) {

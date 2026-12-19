@@ -1,0 +1,11 @@
+id: just-comments
+language: just
+severity: error
+message: Remove the Justfile comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: comment
+    - kind: shebang
+    - kind: recipe_line
+      regex: '^\s*#'

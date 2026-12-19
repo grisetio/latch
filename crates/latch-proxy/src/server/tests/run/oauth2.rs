@@ -81,7 +81,6 @@ fn redacted(token: &str) -> (u16, String) {
 
 #[tokio::test]
 async fn persisted_rotation_refreshes_in_a_new_exchanger() -> TestResult {
-    // The first access token is already inside the 30-second refresh window.
     let mut issuer = issuer(&[
         r#"{"access_token":"first-access","expires_in":30,"refresh_token":"next-refresh"}"#,
         r#"{"access_token":"second-access","expires_in":3600}"#,

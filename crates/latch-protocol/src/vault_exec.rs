@@ -1,19 +1,3 @@
-//! `vault-exec-v1` lines exchanged with an administrator-configured `exec` vault helper.
-//!
-//! The helper reads one JSON request line on stdin and writes one JSON object on stdout:
-//!
-//! ```text
-//! {"v":1,"op":"resolve","item":"<id or title>","field":"password|username|totp|field:<name>"}
-//!   -> {"value":"...","item_id":"...","name":"...","value_kind":"secret|totp_seed|totp_code"}
-//! {"v":1,"op":"list"}
-//!   -> {"items":[{"id":"...","name":"...","kind":"login|secure_note|secret","fields":[...],"uris":[...]}]}
-//! any failure
-//!   -> {"error":{"code":"not_found|locked|forbidden|ambiguous|...","message":"..."}}
-//! ```
-//!
-//! A list item without `kind` is a `secret`. Response fields are optional on the wire; which ones
-//! must be present depends on the request `op` and is checked by the caller.
-
 use crate::rpc::VaultItemKind;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -21,7 +5,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const VAULT_EXEC_PROTOCOL_VERSION: u32 = 1;
 
-/// One `vault-exec-v1` request line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultExecRequest {
     pub v: u32,
@@ -55,19 +38,14 @@ impl VaultExecRequest {
     }
 }
 
-/// How the caller must treat a resolved `value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VaultExecValueKind {
-    /// Release the value as-is.
     Secret,
-    /// A TOTP seed: the caller derives the current code and never releases the seed.
     TotpSeed,
-    /// An already computed TOTP code.
     TotpCode,
 }
 
-/// One `vault-exec-v1` response object. `value` is zeroized on drop and redacted from `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct VaultExecResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,7 +66,6 @@ pub struct VaultExecResponse {
 }
 
 impl VaultExecResponse {
-    /// A `resolve` answer.
     pub fn resolved(
         value: String,
         value_kind: Option<VaultExecValueKind>,
@@ -105,7 +82,6 @@ impl VaultExecResponse {
         }
     }
 
-    /// A `list` answer.
     pub fn listed(items: Vec<VaultExecListItem>) -> Self {
         Self {
             value: None,
@@ -117,7 +93,6 @@ impl VaultExecResponse {
         }
     }
 
-    /// A failure answer for any `op`.
     pub fn failed(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             value: None,
@@ -146,7 +121,6 @@ impl fmt::Debug for VaultExecResponse {
     }
 }
 
-/// Value-free item entry in a `list` answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultExecListItem {
     pub id: String,
@@ -247,8 +221,11 @@ mod tests {
         let items = parsed.items.as_deref().ok_or("missing items")?;
         assert_eq!(items.len(), 2);
         assert_eq!(items.first().map(|i| i.kind), Some(VaultItemKind::Login));
-        // A missing `kind` is a plain secret.
-        assert_eq!(items.get(1).map(|i| i.kind), Some(VaultItemKind::Secret));
+        assert_eq!(
+            items.get(1).map(|i| i.kind),
+            Some(VaultItemKind::Secret),
+            "A missing `kind` is a plain secret"
+        );
         assert_eq!(
             serde_json::to_string(&parsed)?,
             r#"{"items":[{"id":"i-1","name":"GitHub","kind":"login","fields":["username","password","totp"],"uris":["https://github.com"]},{"id":"i-2","name":"Deploy","kind":"secret"}]}"#

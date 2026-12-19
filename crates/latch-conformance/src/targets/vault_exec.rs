@@ -22,7 +22,6 @@ pub async fn probe(
     {
         return Err("invalid vault list response".into());
     }
-    // Never choose an item from the user's vault implicitly.
     if let Some(item) = item {
         let (ok, reply) = helper
             .exchange(&VaultExecRequest::resolve(item, &field))

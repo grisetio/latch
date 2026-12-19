@@ -1,5 +1,3 @@
-//! Local credential and identifier generation with OS randomness.
-
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::fmt;
 use std::sync::LazyLock;
@@ -73,12 +71,9 @@ fn below_floor(bits: f64, min_bits: u32, min_length: Option<usize>, detail: &str
     }
 }
 
-/// A generated value that is redacted in debug output and zeroized on drop.
 pub struct GeneratedSecret {
     value: Zeroizing<String>,
-    /// The generation mode: `random`, `passphrase`, or `bytes`.
     pub mode: String,
-    /// Whole bits of entropy. Passphrases count only independent word choices.
     pub entropy_bits: u32,
 }
 
@@ -254,7 +249,6 @@ fn uniform_index(bound: usize) -> Result<usize, GenerateError> {
         .ok()
         .filter(|&n| n != 0)
         .ok_or_else(|| GenerateError::InvalidOptions("invalid sampling range".to_owned()))?;
-    // Discard the first 2^32 mod bound values so every residue has equal weight.
     let reject_below = bound.wrapping_neg() % bound;
     let mut bytes = Zeroizing::new([0u8; 4]);
     for _ in 0..MAX_REJECTION_DRAWS {
@@ -373,8 +367,6 @@ impl PasswordAlphabet {
                 let len = index + 1;
                 let raw_bits = len as f64 * bits_per_char;
                 let bits = raw_bits + probability.log2();
-                // Even one forbidden string makes a power-of-two search space
-                // strictly smaller. Rounding p to 1 must not erase that fact.
                 let bits = if restricted {
                     bits.min(raw_bits.next_down())
                 } else {
@@ -389,7 +381,6 @@ impl PasswordAlphabet {
         };
         let too_weak = length < MIN_PASSWORD_LENGTH || bits < MIN_PASSWORD_ENTROPY_BITS;
         if too_weak || probability < MIN_ACCEPTANCE_PROB {
-            // Both the number of valid strings and acceptance are monotone in length.
             let min_length = strengths.find_map(|(len, bits, p)| {
                 (len >= MIN_PASSWORD_LENGTH
                     && bits >= MIN_PASSWORD_ENTROPY_BITS
@@ -438,8 +429,6 @@ impl PasswordAlphabet {
     }
 }
 
-/// Probability of satisfying all minima in 1, 2, ... independent draws.
-/// Each mixed-radix state records how many characters of each class are still needed.
 fn acceptance_probabilities(sizes: [usize; 4], minima: [u8; 4]) -> impl Iterator<Item = f64> {
     let total = sizes.iter().sum::<usize>() as f64;
     let [lower, upper, digits, symbols] = sizes.map(|size| size as f64);
@@ -464,8 +453,6 @@ fn acceptance_probabilities(sizes: [usize; 4], minima: [u8; 4]) -> impl Iterator
     let mut probabilities = vec![0.0; states];
     probabilities[0] = 1.0;
     (1..=MAX_PASSWORD_LENGTH).map(move |_| {
-        // Every transition stays put or reduces the state, so descending
-        // updates always read the previous length's probabilities.
         for (i, &[l, u, d, s]) in transitions.iter().enumerate().rev() {
             probabilities[i + 1] = (lower * probabilities[l]
                 + upper * probabilities[u]
@@ -514,7 +501,6 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<GeneratedSecret, 
         .include_number
         .then(|| uniform_index(opts.words))
         .transpose()?;
-    // Reserve the maximum possible size up front so no secret prefix is reallocated.
     let mut value = Zeroizing::new(String::with_capacity(
         opts.words * (MAX_WORD_LEN + opts.separator.len()) + 1,
     ));
@@ -589,8 +575,6 @@ pub fn generate_handle(length: usize) -> Result<String, GenerateError> {
     Ok(handle)
 }
 
-// The pinned EFF list includes four hyphenated entries. Keep all entries
-// for passphrases, but reserve punctuation in identifiers for separators.
 static IDENTIFIER_WORDS: LazyLock<Vec<&str>> = LazyLock::new(|| {
     let mut words: Vec<_> = WORDS
         .iter()
@@ -624,7 +608,6 @@ pub fn generate_word_username(opts: &WordUsernameOptions) -> Result<String, Gene
     let mut username = String::with_capacity(opts.max_len);
     let mut budget = opts.max_len - opts.digits - (opts.words - 1) * opts.separator.len();
     for remaining in (0..opts.words).rev() {
-        // Leave room for a shortest possible word at every subsequent position.
         let word = identifier_word(budget.saturating_sub(remaining * IDENTIFIER_WORDS[0].len()))?;
         if !username.is_empty() {
             username.push_str(&opts.separator);
@@ -678,7 +661,6 @@ fn email_parts(email: &str) -> Result<(&str, &str), GenerateError> {
     Ok((local, domain))
 }
 
-/// Accept only the configured spelling. No trimming, case folding, or subdomain matching.
 pub fn validate_ascii_email(
     email: &str,
     allowed_domains: Option<&[String]>,
@@ -785,7 +767,6 @@ mod tests {
     }
 
     fn brute_force(sizes: [usize; 4], minima: [u8; 4], length: usize) -> f64 {
-        // Give every distinct character a position, including repeated class IDs.
         let classes: Vec<_> = sizes
             .into_iter()
             .enumerate()
@@ -938,7 +919,6 @@ mod tests {
 
     #[test]
     fn exact_power_of_two_floor_rejects_even_one_forbidden_string() -> TestResult {
-        // 15 lowercase letters and one digit yield exactly 16^20 = 2^80 strings.
         let mut opts = RandomPasswordOptions {
             uppercase: false,
             min_uppercase: 0,
@@ -948,7 +928,6 @@ mod tests {
             ..alnum_options()
         };
         assert_eq!(generate_random_password(&opts)?.entropy_bits, 80);
-        // Only the all-zero string is forbidden. Its probability is below f64 precision at 1.
         opts.min_lowercase = 1;
         assert!(matches!(
             generate_random_password(&opts),
@@ -977,7 +956,6 @@ mod tests {
             })
         ));
         let alphabet = PasswordAlphabet::new(&opts)?;
-        // These passwords have >80 bits but the required symbol occurs too rarely.
         for len in [16, 86] {
             opts.length = len;
             assert!(matches!(

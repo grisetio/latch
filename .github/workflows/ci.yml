@@ -17,15 +17,41 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  hygiene:
+    name: Nix, workflows & comments
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
+      - name: Evaluate all supported systems
+        run: nix flake check --no-build --all-systems
+      - name: Check formatting, workflows, scripts and comments
+        run: |
+          nix shell --inputs-from . nixpkgs#nixfmt nixpkgs#actionlint nixpkgs#shellcheck .#check-comments -c bash -eu <<'EOF'
+          nixfmt --check flake.nix
+          actionlint .github/workflows/*.yml
+          shellcheck examples/exec-vault-helper.sh
+          find tools -name '*.sh' -exec shellcheck -s bash {} +
+          check-comments --self-test
+          check-comments
+          EOF
+
   lint:
     name: Format & Clippy
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (workspace default features)
@@ -44,18 +70,24 @@ jobs:
           - macos-15
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Install Linux system tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fido2-tools libsqlite3-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run workspace tests
         run: cargo test --workspace --locked
-      - name: Run minimal CLI tests
-        run: cargo test -p latch-cli --no-default-features --locked
+      - name: Run minimal CLI and daemon tests
+        run: cargo test -p latch-cli -p latch-daemon --no-default-features --locked
 
   msrv:
     name: MSRV 1.89 (${{ matrix.os }})
@@ -67,12 +99,15 @@ jobs:
           - macos-15
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.89"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: msrv-1.89
       - name: Check workspace on MSRV
         run: cargo check --workspace --all-targets --locked
@@ -81,9 +116,12 @@ jobs:
     name: Package latch-protocol
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
       - name: Dry-run crate package
         run: cargo package -p latch-protocol --locked
 
@@ -91,7 +129,9 @@ jobs:
     name: Build latch-se-approver
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Compile macOS Secure Enclave approver
         run: |
           swiftc -O native/latch-se-approver/main.swift -o "$RUNNER_TEMP/latch-se-approver"
@@ -107,10 +147,12 @@ jobs:
           - macos-15
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Allow nested user namespaces for Nix Linux test sandbox
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c
       - name: Run nix flake check
         run: nix flake check -L

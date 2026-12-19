@@ -8,7 +8,7 @@ repository.workspace = true
 publish = true
 description = "Wire protocol, capability model, and cryptographic approval verification for the Latch agent authentication standard"
 documentation = "https://docs.rs/latch-protocol"
-readme = "../../README.md"
+readme = "README.md"
 keywords = ["secrets", "agents", "capability", "protocol", "webauthn"]
 categories = ["authentication", "cryptography", "network-programming"]
 

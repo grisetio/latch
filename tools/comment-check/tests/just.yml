@@ -1,0 +1,17 @@
+id: just-comments
+valid:
+  - |
+    run:
+        echo "# literal"
+invalid:
+  - '# comment'
+  - 'set positional-arguments # comment'
+  - |
+    run:
+        # comment
+        echo ok
+  - |
+    run:
+        #!/bin/sh
+        echo ok
+  - 'run: ]'

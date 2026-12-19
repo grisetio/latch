@@ -1,4 +1,3 @@
-//! URI resolution, disclosure policy and run grants.
 mod fields;
 mod inventory;
 mod runs;
@@ -97,8 +96,6 @@ fn service(cfg: &DaemonConfig, vault_id: &str, id: &str) -> bool {
     !matches!(item_fill_binding(cfg, vault, id), ItemFillBinding::Dynamic)
 }
 
-// A digest identifies a binding but cannot tell us which items to recheck
-// after sync. Keep only the policy inputs, never the resolved secrets.
 pub(super) enum ReferencePolicy {
     Run {
         items: Vec<(String, String)>,
@@ -183,8 +180,6 @@ impl ReferencePolicy {
     }
 }
 
-// Direct item requests always qualify the provider before fetching a live
-// value. Their inventory must not retain an unlocked store across approval.
 fn live_registry(
     cfg: &DaemonConfig,
     default: &str,
@@ -221,7 +216,6 @@ fn registry(cfg: &DaemonConfig, store: &SharedVaultStore) -> AccessResult<VaultR
     let mut providers = cfg.vaults.clone();
     let backend = cfg.effective_vault_backend();
     let primary = logical_vault_id(cfg, LEGACY_STORE_VAULT);
-    // Keep a single provider for the implicit backend and its legacy alias.
     providers.retain(|p| {
         let id = p.entry().0;
         id == primary || canonical_store_vault(cfg, id) != LEGACY_STORE_VAULT

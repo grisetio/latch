@@ -1,6 +1,3 @@
-//! Standard Docker/OCI credential helper (`docker-credential-helpers`) backed by `latchd`'s
-//! `agent.sock`.
-
 use crate::client::{
     APPROVAL_READ_HEADROOM_SECS, ClientError, DEFAULT_WAIT_TIMEOUT_SECS, allow_loopback_http,
     is_loopback_host, resolve_agent_socket, resolve_session_id, send_agent_request_with_timeout,
@@ -16,26 +13,18 @@ use std::process::ExitCode;
 use std::time::Duration;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Upper bound for the server URL read from stdin.
 const MAX_DOCKER_STDIN_BYTES: usize = 4096;
 
-/// Read-only helper diagnostic returned on `store` and `erase`.
 pub const READ_ONLY_MESSAGE: &str = "managed by latch; use latch secret or vault commands";
 
-/// Parsed Docker registry server target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockerServerTarget {
-    /// Original trimmed server URL echoed back in `ServerURL`.
     pub server_url: String,
-    /// Normalized scheme (`"https"`, or `"http"` when loopback HTTP is allowed).
     pub protocol: String,
-    /// Extracted canonical host (with optional non-default `:port`).
     pub host: String,
-    /// Normalized registry path when non-root (e.g. `Some("/v1/")` for `https://index.docker.io/v1/`).
     pub path: Option<String>,
 }
 
-/// Errors produced by `docker-credential-latch`. Never embeds secret material.
 #[derive(Debug)]
 pub enum DockerHelperError {
     InvalidInput(String),
@@ -47,7 +36,6 @@ pub enum DockerHelperError {
 }
 
 impl DockerHelperError {
-    /// Formats a clear stderr message safe from secret leakage.
     pub fn to_stderr_message(&self) -> String {
         match self {
             Self::InvalidInput(msg) => format!("latch: invalid docker server URL: {msg}"),
@@ -96,7 +84,6 @@ struct DockerCredentialOutput {
     secret: String,
 }
 
-/// Reads and parses the server URL passed on stdin for `docker-credential-latch get`.
 pub fn read_docker_server_url<R: Read>(
     reader: R,
     allow_loopback: bool,
@@ -114,8 +101,6 @@ pub fn read_docker_server_url<R: Read>(
     parse_docker_server_url(text, allow_loopback)
 }
 
-/// Parses a Docker registry server URL (full URL or bare registry hostname) and extracts
-/// `(server_url, protocol, host, path)`, preserving normalized registry paths such as `/v1/`.
 pub fn parse_docker_server_url(
     raw: &str,
     allow_loopback: bool,
@@ -207,7 +192,6 @@ pub fn parse_docker_server_url(
     })
 }
 
-/// Serializes a resolved Docker credential as compact JSON into a zeroizing buffer.
 pub fn format_docker_output(
     server_url: &str,
     cred: &RedactedCredential,
@@ -234,7 +218,6 @@ pub fn format_docker_output(
     Ok(json)
 }
 
-/// Executes the Docker credential `get` operation end-to-end against `socket_path`.
 pub fn run_docker_get<R: Read, W: Write>(
     stdin: R,
     mut stdout: W,
@@ -281,7 +264,6 @@ pub fn run_docker_get<R: Read, W: Write>(
     }
 }
 
-/// Runs the `docker-credential-latch` CLI logic with injected I/O streams and returns the exit code.
 pub fn run_docker_cli<R: Read, W: Write, E: Write>(
     args: &[String],
     stdin: R,
@@ -341,7 +323,6 @@ pub fn run_docker_cli<R: Read, W: Write, E: Write>(
     }
 }
 
-/// Process entry point for the `docker-credential-latch` binary.
 pub fn run_cli_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let socket_path = match resolve_agent_socket() {
@@ -510,7 +491,6 @@ mod tests {
             Ok(seen)
         });
 
-        // 1. Successful get
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let code = run_docker_cli(
@@ -529,7 +509,6 @@ mod tests {
         assert_eq!(parsed["Username"], "alice");
         assert_eq!(parsed["Secret"], "ghcr_token_777");
 
-        // 2. Missing credential -> exit 1 + stderr
         let mut stdout_err = Vec::new();
         let mut stderr_err = Vec::new();
         let code_err = run_docker_cli(
@@ -545,7 +524,6 @@ mod tests {
         assert!(stdout_err.is_empty());
         assert!(String::from_utf8(stderr_err)?.contains("no_capability"));
 
-        // 3. list -> {} exit 0
         let mut list_out = Vec::new();
         let mut list_err = Vec::new();
         let list_code = run_docker_cli(
@@ -561,7 +539,6 @@ mod tests {
         assert_eq!(String::from_utf8(list_out)?, "{}\n");
         assert!(list_err.is_empty());
 
-        // 4. store and erase -> exit 1 with read-only message
         for cmd in ["store", "erase"] {
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -662,7 +639,6 @@ mod tests {
         assert_eq!(host, "index.docker.io");
         assert_eq!(path.as_deref(), Some("/v1/"));
 
-        // Mirror `latch-daemon/src/state/access.rs::credential` validation & matching logic.
         let origin = format!("{protocol}://{host}");
         let daemon_path = path.as_deref().unwrap_or("").trim_start_matches('/');
         let target = format!("{origin}/{daemon_path}");

@@ -1,5 +1,3 @@
-//! Dual Reverse HTTP Proxy and Forward HTTPS MITM Proxy built on `hyper` 1 + `tokio-rustls`.
-
 mod placeholder;
 mod routing;
 
@@ -46,11 +44,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use zeroize::Zeroizing;
 
-/// Request body bound for every route that does not set `max_request_body_bytes`, and for
-/// unknown routes whose bodies are only buffered for the outbound leak scan.
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Hard ceiling on a per-route `max_request_body_bytes`; the proxy buffers whole request bodies
-/// in memory for leak scanning and body-field injection, so larger values risk OOM.
 pub const MAX_CONFIGURABLE_REQUEST_BODY_BYTES: usize = 512 * 1024 * 1024;
 const MAX_OAUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -78,13 +72,11 @@ pub struct AuthDecision {
     pub message: Option<String>,
 }
 
-/// Authorization & audit hook implemented by `latchd` (backed by `CapTable` + `AuditLedger`).
 pub trait ProxyAuthorizer: Send + Sync {
     fn authorize(&self, ctx: &AuthContext) -> AuthDecision;
     fn record_event(&self, ctx: &AuthContext, decision: DecisionCode, lease_id: Option<String>);
 }
 
-/// Permissive authorizer for isolated unit tests of `latch-proxy`.
 #[derive(Default)]
 pub struct AllowAllAuthorizer;
 
@@ -104,7 +96,6 @@ impl ProxyAuthorizer for AllowAllAuthorizer {
     }
 }
 
-/// Action taken on OAuth capture events (e.g., resealing tokens into vault store).
 #[derive(Clone, Debug)]
 pub enum OAuthCaptureAction {
     Captured(CapturedOAuthTokens),
@@ -114,15 +105,12 @@ pub type OAuthCaptureCallback = Arc<dyn Fn(&CapId, &CapturedOAuthTokens) + Send 
 
 #[derive(Clone)]
 pub enum CredentialInjection {
-    /// Swaps an exact format-preserving placeholder (e.g. `sk-latch-...` or fake JWT) inside
-    /// the bound slot with the real secret value.
     PlaceholderSwap {
         secret_id: String,
         placeholder: String,
         slot: InjectionSlot,
         secret: SecretString,
     },
-    /// Unconditionally injects a header (`<prefix><secret>`), overwriting any incoming value.
     InjectHeader {
         secret_id: String,
         header_name: String,
@@ -139,7 +127,6 @@ pub enum CredentialInjection {
         tls_config: Arc<ClientConfig>,
         cert_subject_hint: String,
     },
-    /// Pass-through (no credential injected; used for OAuth capture routes or strict auditing).
     None,
 }
 
@@ -189,15 +176,10 @@ pub struct ReverseRoute {
     pub verb: CapVerb,
     pub policy: HttpPolicyRule,
     pub injection: CredentialInjection,
-    /// When true, captures `access_token`/`refresh_token` in JSON responses and replaces with placeholders.
     pub oauth_capture: bool,
-    /// When true, fail closed (502) on any 3xx redirect from upstream.
     pub block_redirects: bool,
-    /// Optional path prefix prepended to upstream path.
     pub upstream_base_path: String,
-    /// When true, this route alone may dial RFC1918/CGNAT/ULA upstreams (e.g. tailnet hosts).
     pub allow_private_ip: bool,
-    /// Per-route request body bound; `None` keeps `DEFAULT_MAX_REQUEST_BODY_BYTES`.
     pub max_request_body_bytes: Option<usize>,
 }
 
@@ -209,14 +191,10 @@ pub struct ForwardRoute {
     pub injection: CredentialInjection,
     pub oauth_capture: bool,
     pub block_redirects: bool,
-    /// When true, this route alone may dial RFC1918/CGNAT/ULA upstreams (e.g. tailnet hosts).
     pub allow_private_ip: bool,
-    /// Per-route request body bound; `None` keeps `DEFAULT_MAX_REQUEST_BODY_BYTES`.
     pub max_request_body_bytes: Option<usize>,
 }
 
-/// Which listener a guarded request arrived on. Only the forward proxy honors
-/// `Proxy-Authorization`, and only the reverse proxy falls back to a lease in the slot header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProxyKind {
     Reverse,
@@ -233,11 +211,8 @@ fn request_body_limit(route_max_body_bytes: Option<usize>) -> usize {
 pub struct ProxyRoutingTable {
     pub reverse_routes: HashMap<String, ReverseRoute>,
     pub forward_routes: Vec<ForwardRoute>,
-    /// Non-credentialed hosts allowed for opaque CONNECT tunneling when `strict_mode` is true.
     pub allowlisted_tunnel_hosts: HashSet<String>,
-    /// When true, CONNECT to hosts not in `forward_routes` or `allowlisted_tunnel_hosts` is denied.
     pub strict_mode: bool,
-    /// When true, unmatched routes still scan responses for token-like fields and fail closed (502).
     pub global_oauth_capture_guard: bool,
 }
 
@@ -268,7 +243,6 @@ pub struct ProxySharedState {
     pub run_registry: Arc<RunProxyRegistry>,
     pub routing: Arc<RwLock<ProxyRoutingTable>>,
     pub secret_registry: Arc<RwLock<SecretRegistry>>,
-    /// Maps captured `latch_oauth_*` placeholder -> `(cap_id, host_lowercase, real_secret)`.
     pub oauth_tokens: Arc<RwLock<OAuthTokenMap>>,
     pub ssrf_policy: SsrfPolicy,
     pub upstream_tls: Arc<ClientConfig>,
@@ -408,7 +382,6 @@ async fn handle_reverse_request(
     state: Arc<ProxySharedState>,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
-    // S1: Block browser CSRF (`Origin`) and DNS rebinding (non-loopback `Host`) on reverse proxy.
     if req.headers().contains_key(ORIGIN) {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -476,7 +449,6 @@ async fn handle_reverse_request(
     };
 
     let Some(route) = route else {
-        // Still run outbound leak scan even for unknown reverse routes!
         let headers_vec = headers_to_vec(req.headers());
         let body = match collect_bounded_body(req.into_body(), DEFAULT_MAX_REQUEST_BODY_BYTES).await
         {
@@ -529,7 +501,6 @@ async fn handle_forward_request(
     state: Arc<ProxySharedState>,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
-    // S1: Block browser CSRF (`Origin`) on forward proxy listener.
     if req.headers().contains_key(ORIGIN) {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -541,7 +512,6 @@ async fn handle_forward_request(
         return handle_connect_tunnel(state, req).await;
     }
 
-    // Plain HTTP forward proxy request: extract target from request URI (absolute-form)
     let uri_str = req.uri().to_string();
     let Ok(parsed_url) = url::Url::parse(&uri_str) else {
         return error_response(
@@ -653,7 +623,6 @@ async fn dispatch_forward(
     };
 
     let uri_str = req.uri().to_string();
-    // Non-configured host on plain HTTP forward proxy: ALWAYS run outbound leak scan first!
     let method = req.method().clone();
     let headers_vec = headers_to_vec(req.headers());
     let mut headers = req.headers().clone();
@@ -740,8 +709,6 @@ async fn handle_connect_tunnel(
             .any(|r| covers(&r.policy, &connect_host, connect_port))
     });
     if run_host || is_mitm {
-        // CONNECT authorizes only the transport. Each inner request must independently
-        // select a route and spend its own lease. A reused run ID cannot revive a tunnel.
         let auth = match &run {
             Some(grant) => TunnelAuth::Run(Arc::downgrade(grant)),
             None => TunnelAuth::Lease(extract_lease_token(req.headers(), ProxyKind::Forward)),
@@ -768,7 +735,6 @@ async fn handle_connect_tunnel(
         );
     }
 
-    // Dial-time SSRF check BEFORE approving CONNECT tunnel!
     let upstream_stream =
         match resolve_and_connect(&connect_host, connect_port, &state.ssrf_policy).await {
             Ok(s) => s,
@@ -834,7 +800,6 @@ where
         .server_name()
         .map(str::to_ascii_lowercase);
 
-    // Enforce exact SNI == CONNECT host match (or accept IP literal if CONNECT host is an IP).
     let connect_is_ip = connect_host
         .trim_matches(['[', ']'])
         .parse::<std::net::IpAddr>()
@@ -888,7 +853,6 @@ async fn handle_mitm_inner_request(
             "latch: denied: browser Origin header rejected on forward MITM proxy",
         );
     }
-    // Check both forms independently so an absolute URI cannot contradict Host.
     let mut hosts = req.headers().get_all(HOST).iter();
     let host = hosts.next().map(|value| value.to_str().unwrap_or_default());
     let authority = req.uri().authority().map(http::uri::Authority::as_str);
@@ -984,8 +948,6 @@ async fn execute_guarded_proxy(
     };
     let (session_id, lease_token, caller_uid) = match dispatch.run {
         Some(grant) => {
-            // A run credential is never a lease on a global route. Such a request
-            // needs a separate explicit lease and cannot override a run-bound one.
             let lease = route
                 .lease
                 .map(str::to_owned)
@@ -1044,7 +1006,6 @@ async fn execute_guarded_proxy(
         header_slot: slot_label,
     };
 
-    // 1. Outbound real-value leak scan BEFORE authorization or injection
     if let Ok(reg) = state.secret_registry.read()
         && let Err(err @ ProxyError::SecretLeakBlocked(_)) = scan_outbound_for_leaks(
             &reg,
@@ -1062,7 +1023,6 @@ async fn execute_guarded_proxy(
         return error_response(StatusCode::FORBIDDEN, format!("latch: {err}"));
     }
 
-    // 2. Canonical HTTP policy matcher (smuggling, traversal, method override, minting denylist)
     let target = HttpRequestTarget {
         raw_url: canonical_url,
         method: method.as_str().to_owned(),
@@ -1094,7 +1054,6 @@ async fn execute_guarded_proxy(
         }
     }
 
-    // 3. Capability / lease authorization (requires valid LeaseToken!)
     if dispatch
         .run
         .is_some_and(|grant| !state.run_registry.is_active(grant))
@@ -1121,7 +1080,6 @@ async fn execute_guarded_proxy(
         );
     }
 
-    // 4. Determine upstream dial target strictly from declarative policy (or AWS scope)
     let mut dial_scheme = policy.scheme.clone();
     let mut dial_host = policy.host.clone();
     let mut dial_port = policy.port;
@@ -1148,8 +1106,6 @@ async fn execute_guarded_proxy(
         runtime_token: None,
     };
 
-    // 5. Consume the checked marker. Signers replace synthetic credentials
-    // themselves. Preserve the AWS scope until the signer has parsed it.
     if let Some(marker) = placeholder {
         let replacement = match injection {
             CredentialInjection::PlaceholderSwap { secret, .. } => Some(secret.as_str()),
@@ -1246,7 +1202,6 @@ async fn execute_guarded_proxy(
                 &body_out,
             ) {
                 Ok((scope, derived_aws_host)) => {
-                    // S5: Pin derived AWS service, region, and host to policy!
                     let service_ok = scope.service.eq_ignore_ascii_case(&aws_cfg.default_service);
                     let region_ok = aws_cfg.allowed_regions.is_empty()
                         || aws_cfg
@@ -1343,7 +1298,6 @@ async fn execute_guarded_proxy(
         upstream.runtime_token = Some(token);
     }
 
-    // S17 + S27: Swap back captured `latch_oauth_*` placeholders bound to BOTH this cap_id and target host inside `policy.slot`.
     let host_key = policy.host.to_ascii_lowercase();
     let captured_for_cap: Vec<(String, SecretString)> = state
         .oauth_tokens
@@ -1416,7 +1370,6 @@ async fn execute_guarded_proxy(
         }
     }
 
-    // 6. Force Accept-Encoding: identity on all injected requests so compressed bodies never bypass redaction
     if injected_credential {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
@@ -1599,7 +1552,6 @@ async fn forward_single_http_request(
         }
     };
 
-    // Guard 1: Reject 206 Partial Content (prevents byte-range secret slicing bypasses)
     let status = upstream_resp.status();
     if status == StatusCode::PARTIAL_CONTENT {
         return error_response(
@@ -1608,7 +1560,6 @@ async fn forward_single_http_request(
         );
     }
 
-    // Guard 2 (S24): Check EVERY Content-Encoding header value and token (only absent or `identity` allowed)
     for ce in upstream_resp.headers().get_all(CONTENT_ENCODING) {
         let Ok(raw_ce) = ce.to_str() else {
             return error_response(
@@ -1627,7 +1578,6 @@ async fn forward_single_http_request(
         }
     }
 
-    // Guard 3: Never auto-follow 3xx redirects; return 502 if configured or strip sensitive headers
     let mut resp_headers = upstream_resp.headers().clone();
     if status.is_redirection() {
         if block_redirects {
@@ -1642,8 +1592,6 @@ async fn forward_single_http_request(
     }
 
     strip_hop_by_hop_headers(&mut resp_headers);
-    // Ad hoc run credentials need the same response protection as catalog
-    // credentials, without retaining them in the global registry after revocation.
     let Ok(mut needles) = state.secret_registry.read().map(|reg| reg.all_needles()) else {
         return error_response(
             StatusCode::BAD_GATEWAY,
@@ -1653,7 +1601,6 @@ async fn forward_single_http_request(
     if let Some(secret) = route.and_then(|r| r.run_secret()) {
         needles.extend(crate::redactor::compute_secret_variants(secret.as_str()));
     }
-    // The vault may have locked and cleared the registry while this request was in flight.
     if let Some(token) = runtime_token
         && !needles.iter().any(|needle| needle == token.as_bytes())
     {
@@ -1662,7 +1609,6 @@ async fn forward_single_http_request(
     }
     redact_response_headers(&mut resp_headers, &needles);
 
-    // Guard 4: OAuth capture/reseal mode (or global fail-closed guard)
     if oauth_capture_matched || global_oauth_guard {
         let body_bytes =
             match collect_bounded_body(upstream_resp.into_body(), MAX_OAUTH_RESPONSE_BYTES).await {
@@ -1712,7 +1658,6 @@ async fn forward_single_http_request(
                     cb(cid, &captured.captured);
                 }
 
-                // Include secrets captured while processing this response.
                 for (_, token) in [
                     &captured.captured.access_token,
                     &captured.captured.refresh_token,
@@ -1745,7 +1690,6 @@ async fn forward_single_http_request(
         }
     }
 
-    // Guard 5: Chunk-safe streaming response redactor
     let redactor = StreamingRedactor::new(needles);
     resp_headers.remove(CONTENT_LENGTH);
 
@@ -1961,10 +1905,6 @@ fn extract_lease_token(headers: &HeaderMap, kind: ProxyKind) -> Option<String> {
     None
 }
 
-/// Reverse-proxy-only fallback for CLIs that can only send their usual credential header:
-/// reads the lease token from the `InjectHeader` slot (`<prefix><lease_token>`). The token is
-/// verified by the authorizer, and injection overwrites the same header with the real secret,
-/// so the lease token never reaches the upstream.
 fn extract_slot_header_lease_token(
     headers: &HeaderMap,
     injection: &CredentialInjection,
@@ -1995,9 +1935,6 @@ fn extract_slot_header_lease_token(
     }
 }
 
-/// S10: Surgically substitutes `placeholder` -> `secret` ONLY inside the exact named JSON or
-/// `application/x-www-form-urlencoded` body field, rejecting placeholders outside that field
-/// and recomputing `Content-Length` to the exact new byte length.
 fn substitute_body_field(
     headers: &mut HeaderMap,
     body: &[u8],
@@ -2066,13 +2003,11 @@ mod tests {
             Some(out.len().to_string().as_str())
         );
 
-        // Exfil attempt putting placeholder in another JSON field MUST be rejected!
         let exfil_body = br#"{"api_key":"ph_short","leak":"ph_short"}"#;
         let exfil_res =
             substitute_body_field(&mut headers, exfil_body, "api_key", placeholder, secret);
         assert!(exfil_res.is_err());
 
-        // Form-urlencoded surgical substitution + exfil rejection
         let mut form_headers = HeaderMap::new();
         form_headers.insert(
             CONTENT_TYPE,

@@ -1,6 +1,3 @@
-//! OpenSSH `openssh-key-v1` parser/writer and signer/verifier for
-//! `rsa-sha2-256` / `rsa-sha2-512` and post-quantum hybrid `ssh-mldsa44-ed25519` (FIPS-204 ML-DSA-44 + Ed25519).
-
 use crate::{CryptoError, random_bytes};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -90,7 +87,6 @@ impl HybridMlDsa44Ed25519PrivateKey {
         }
     }
 
-    /// Signs `message` with both FIPS-204 ML-DSA-44 and Ed25519 and encodes an SSH signature blob.
     pub fn sign_ssh_blob(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mldsa_sig = self
             .mldsa_sk
@@ -148,7 +144,6 @@ impl HybridMlDsa44Ed25519PublicKey {
         })
     }
 
-    /// Verifies BOTH the ML-DSA-44 and Ed25519 halves of an SSH signature blob.
     pub fn verify_ssh_blob(&self, message: &[u8], sig_blob: &[u8]) -> Result<(), CryptoError> {
         let mut outer = WireReader::new(sig_blob);
         let alg = outer.read_str()?;
@@ -410,7 +405,6 @@ impl SshPrivateKey {
         }
     }
 
-    /// Serializes this key into an unencrypted `openssh-key-v1` PEM string.
     pub fn to_openssh_pem(&self) -> Result<String, CryptoError> {
         let pub_blob = self.public_key().to_ssh_wire_blob();
         let check = random_bytes::<4>()?;
@@ -465,7 +459,6 @@ impl SshPrivateKey {
             }
         }
 
-        // OpenSSH deterministic padding to 8-byte block boundary (1, 2, 3, ...).
         let block_size = 8usize;
         let rem = priv_section.len() % block_size;
         if rem != 0 {
@@ -503,7 +496,6 @@ impl SshPrivateKey {
         Ok(pem)
     }
 
-    /// Parses an unencrypted `openssh-key-v1` PEM private key.
     pub fn from_openssh_pem(pem: &str) -> Result<Self, CryptoError> {
         let mut b64 = String::new();
         let mut in_body = false;
@@ -665,7 +657,6 @@ impl SshPrivateKey {
             }
         };
 
-        // Verify deterministic OpenSSH padding bytes (1, 2, 3, ...).
         let padding = p.remaining();
         for (idx, &byte) in padding.iter().enumerate() {
             let expected = u8::try_from(idx + 1)
@@ -811,17 +802,17 @@ mod tests {
         pubkey.verify_ssh_signature(message, &sig)?;
         reparsed_pk.verify_ssh_blob(message, &sig)?;
 
-        // Tampering with the message fails verification
-        assert!(pubkey.verify_ssh_signature(b"wrong-message", &sig).is_err());
+        assert!(
+            pubkey.verify_ssh_signature(b"wrong-message", &sig).is_err(),
+            "Tampering with the message fails verification"
+        );
 
-        // Tampering with the Ed25519 tail byte fails verification (both halves required!)
         let mut tampered_ed = sig.clone();
         if let Some(last) = tampered_ed.last_mut() {
             *last ^= 0x01;
         }
         assert!(pubkey.verify_ssh_signature(message, &tampered_ed).is_err());
 
-        // Tampering with a byte inside the ML-DSA-44 signature fails verification
         let mut tampered_mldsa = sig;
         if let Some(byte) = tampered_mldsa.get_mut(40) {
             *byte ^= 0x80;

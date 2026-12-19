@@ -1,4 +1,4 @@
-//! Cryptographic primitives, Bitwarden v1/v2 ciphers, TOTP, SSH keys, and encrypted vault store.
+#![forbid(unsafe_code)]
 
 pub mod bitwarden;
 pub mod generate;

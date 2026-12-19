@@ -1,12 +1,4 @@
 #!/bin/sh
-# Reference POSIX /bin/sh implementation of the Latch `vault-exec-v1` live vault helper protocol.
-#
-# Reads one JSON request line from stdin and writes one JSON response object to stdout:
-#   {"v":1,"op":"list"}
-#   {"v":1,"op":"resolve","item":"<id or title>","field":"password|username|totp|field:<name>"}
-#
-# All values below are static placeholders for testing and reference only. Replace the resolve
-# and list branches with lookups against your external secret store.
 
 set -eu
 
@@ -48,7 +40,6 @@ case "$op" in
             printf '%s\n' '{"value":"alice@example.com","item_id":"demo-service","name":"Demo Service","value_kind":"secret"}'
             ;;
           totp)
-            # Standard RFC 6238 documentation test seed (not a real secret).
             printf '%s\n' '{"value":"JBSWY3DPEHPK3PXP","item_id":"demo-service","name":"Demo Service","value_kind":"totp_seed"}'
             ;;
           field:api_key)

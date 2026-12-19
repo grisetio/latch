@@ -1,5 +1,3 @@
-//! Configuration shared by profile creation and first-time setup.
-
 use super::*;
 use latch_platform::paths::ProfilePaths;
 use sha2::{Digest as _, Sha256};
@@ -9,7 +7,6 @@ use std::process::{Command, Stdio};
 #[derive(Clone, Debug)]
 pub enum StarterVault {
     Local,
-    /// Mirror personal Login items only. No organization or folder is selected.
     Bitwarden {
         base_url: String,
         email: Option<String>,
@@ -59,7 +56,6 @@ impl StarterApprover {
 
 #[derive(Clone, Debug)]
 pub enum StarterUnseal {
-    /// Leave the unseal choice unspecified for later profile setup.
     None,
     Passphrase,
     AgeSe {
@@ -75,7 +71,6 @@ pub struct StarterSpec {
     pub vault: StarterVault,
     pub approvers: Vec<StarterApprover>,
     pub keys_dirs: Vec<PathBuf>,
-    /// Loopback ports in (reverse, forward) order. None disables both proxies.
     pub proxy_ports: Option<(u16, u16)>,
     pub allow_vault_browser_fill: bool,
     pub enable_browser_socket: bool,
@@ -84,7 +79,6 @@ pub struct StarterSpec {
 }
 
 impl DaemonConfig {
-    /// Build and validate a profile without creating files or provisioning keys.
     pub fn starter(spec: StarterSpec) -> Result<Self, DaemonError> {
         let paths = spec.paths;
         let hostname = current_hostname();

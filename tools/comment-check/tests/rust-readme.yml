@@ -1,0 +1,5 @@
+id: rust-readme-location
+valid:
+  - '#![allow(dead_code)]'
+invalid:
+  - '#![doc = include_str!("../README.md")]'

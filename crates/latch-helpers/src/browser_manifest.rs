@@ -1,25 +1,11 @@
-//! Native Messaging host manifests for `latch-browser-host` (`dev.latch.browser`).
-//!
-//! Chromium-family browsers (Chrome, Chromium, Brave, Edge) authorize callers through
-//! `allowed_origins` (`chrome-extension://<id>/`, where `<id>` is 32 characters `a`-`p`).
-//! Firefox authorizes callers through `allowed_extensions` (add-on IDs such as
-//! `addon@example.org` or `{8-4-4-4-12 hex}`). Each manifest carries only the IDs its browser
-//! can use, so `--browser all` never writes a Firefox add-on ID into a Chromium manifest or the
-//! other way round.
-//!
-//! When `LATCH_ALLOWED_EXTENSION_ORIGINS` is unset, `latch-browser-host` relies on the browser
-//! enforcing the manifest's allowlist, so these manifests are the only caller check.
-
 use crate::browser_host::{BrowserHostError, NATIVE_HOST_NAME};
 use serde::Serialize;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-/// File name of the installed manifest (`<host name>.json`).
 pub const MANIFEST_FILE_NAME: &str = "dev.latch.browser.json";
 
-/// A browser that loads per-user Native Messaging host manifests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Browser {
     Chrome,
@@ -30,7 +16,6 @@ pub enum Browser {
 }
 
 impl Browser {
-    /// Every supported browser, in `--browser all` installation order.
     pub const ALL: [Self; 5] = [
         Self::Chrome,
         Self::Chromium,
@@ -60,7 +45,6 @@ impl Browser {
         }
     }
 
-    /// The per-user `NativeMessagingHosts` directory under `home`.
     pub fn manifest_dir(self, home: &Path, layout: ManifestLayout) -> PathBuf {
         match layout {
             ManifestLayout::Linux => home.join(match self {
@@ -81,7 +65,6 @@ impl Browser {
     }
 }
 
-/// Which operating system's per-user manifest directories to use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManifestLayout {
     Linux,
@@ -98,7 +81,6 @@ impl ManifestLayout {
     }
 }
 
-/// `--browser <name>` or `--browser all`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSelection {
     One(Browser),
@@ -124,17 +106,13 @@ enum ExtensionFamily {
     Firefox,
 }
 
-/// A validated extension identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ExtensionId {
-    /// Bare 32-character `a`-`p` Chromium extension ID.
     Chromium(String),
-    /// Firefox add-on ID (`name@domain` or `{uuid}`).
     Firefox(String),
 }
 
 impl ExtensionId {
-    /// Accepts a Chromium ID (optionally as `chrome-extension://<id>/`) or a Firefox add-on ID.
     fn parse(raw: &str) -> Result<Self, BrowserHostError> {
         let trimmed = raw.trim();
         let chromium = trimmed
@@ -160,7 +138,6 @@ impl ExtensionId {
         }
     }
 
-    /// The manifest allowlist entry for this ID.
     fn allowlist_entry(&self) -> String {
         match self {
             Self::Chromium(id) => format!("chrome-extension://{id}/"),
@@ -173,7 +150,6 @@ fn is_chromium_extension_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
-/// Mozilla's add-on ID grammar: `{8-4-4-4-12 hex}` or `[A-Za-z0-9._-]*@[A-Za-z0-9._-]+`.
 fn is_firefox_addon_id(id: &str) -> bool {
     if let Some(uuid) = id.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
         let groups: Vec<&str> = uuid.split('-').collect();
@@ -248,8 +224,6 @@ fn render_manifest(
         .map_err(|e| BrowserHostError::Framing(format!("manifest serialization failed: {e}")))
 }
 
-/// Builds the `dev.latch.browser` manifest JSON for one browser. Every extension ID must belong
-/// to that browser's family, and `binary_path` must be absolute.
 pub fn format_manifest(
     browser: Browser,
     binary_path: &Path,
@@ -272,17 +246,13 @@ pub fn format_manifest(
     render_manifest(browser, &path, &refs)
 }
 
-/// One manifest to write (or remove) for `install-manifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestTarget {
     pub browser: Browser,
     pub path: PathBuf,
-    /// Manifest JSON; `None` for uninstall plans.
     pub json: Option<String>,
 }
 
-/// Plans manifest installation. For `all`, Chromium extension IDs go to every Chromium-family
-/// browser and Firefox add-on IDs go to Firefox; families without IDs are skipped.
 pub fn plan_install(
     selection: BrowserSelection,
     binary_path: &Path,
@@ -321,7 +291,6 @@ pub fn plan_install(
     }
 }
 
-/// Plans manifest removal for the selected browsers.
 pub fn plan_uninstall(
     selection: BrowserSelection,
     home: &Path,
@@ -341,7 +310,6 @@ pub fn plan_uninstall(
         .collect()
 }
 
-/// Options for `latch-browser-host install-manifest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallManifestArgs {
     pub browser: BrowserSelection,
@@ -351,7 +319,6 @@ pub struct InstallManifestArgs {
     pub uninstall: bool,
 }
 
-/// Parses the arguments after `install-manifest`. Returns `None` for `--help`.
 pub fn parse_install_manifest_args(
     args: &[String],
 ) -> Result<Option<InstallManifestArgs>, BrowserHostError> {
@@ -412,7 +379,6 @@ pub fn parse_install_manifest_args(
     }))
 }
 
-/// Replaces `path` atomically with `contents` (mode 0644), creating its directory.
 fn write_manifest(path: &Path, contents: &str) -> Result<(), BrowserHostError> {
     let dir = path.parent().ok_or_else(|| {
         BrowserHostError::InvalidArgument(format!("invalid manifest path `{}`", path.display()))
@@ -438,8 +404,6 @@ fn write_manifest(path: &Path, contents: &str) -> Result<(), BrowserHostError> {
     written.map_err(BrowserHostError::Io)
 }
 
-/// Runs `install-manifest`: installs, uninstalls, or (with `--dry-run`) only reports manifests
-/// under `home`. `binary_path` is the host executable recorded in installed manifests.
 pub fn run_install_manifest<W: Write>(
     args: &InstallManifestArgs,
     binary_path: &Path,
@@ -821,11 +785,13 @@ mod tests {
                     std::fs::metadata(&path)?.permissions().mode() & 0o777,
                     0o644
                 );
-                // Only the manifest remains; no temporary files are left behind.
-                assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+                assert_eq!(
+                    std::fs::read_dir(&dir)?.count(),
+                    1,
+                    "Only the manifest remains; no temporary files are left behind"
+                );
             }
 
-            // Reinstalling replaces the manifest in place.
             let reinstall = InstallManifestArgs {
                 browser: BrowserSelection::One(Browser::Chrome),
                 extension_ids: ids(&[OTHER_CHROME_ID]),

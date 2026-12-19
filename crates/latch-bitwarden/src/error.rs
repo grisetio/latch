@@ -1,5 +1,3 @@
-//! Error types for Bitwarden/Vaultwarden API and sync operations.
-
 use latch_crypto::CryptoError;
 use thiserror::Error;
 

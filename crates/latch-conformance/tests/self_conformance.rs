@@ -165,8 +165,6 @@ fn mock_approver() -> Result {
     {
         *signature = Some("AQ".into());
     }
-    // The launcher routes only this descriptor to the probe. libtest writes
-    // its progress to stdout, which must not enter the protocol stream.
     std::io::stderr().write_all(encode_ndjson_line(&message)?.as_bytes())?;
     Ok(())
 }
@@ -267,7 +265,6 @@ async fn bad_cli_and_bounded_helper_failures_are_distinct() -> Result {
     }
     for script in [
         "exec sleep 30",
-        // The helper limit counts the complete stdout stream, including LF.
         r#"printf '%65536s\n' '{"items":[]}'"#,
         "echo TEST_ONLY_invalid_reply",
         "echo '{}'",

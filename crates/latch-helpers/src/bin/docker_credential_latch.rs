@@ -1,4 +1,4 @@
-//! `docker-credential-latch` — standard Docker/OCI credential helper speaking `agent.sock`.
+#![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 

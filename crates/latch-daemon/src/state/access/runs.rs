@@ -26,9 +26,6 @@ pub(crate) struct Open {
     pub command: Vec<String>,
 }
 
-/// A run source whose secret latchd releases into the child's env or stdin instead of
-/// brokering it through a route: a blind capture, one vault item field, or one `exec`
-/// capability on stdin.
 enum Release {
     Capture(String),
     Item(String),
@@ -36,8 +33,6 @@ enum Release {
 }
 
 impl Open {
-    /// Picks the released-secret source, if any, and refuses combinations that would mix it
-    /// with routes, env refs, a proxy facade, or another source.
     fn release(&self) -> CaptureResult<Option<Release>> {
         let conflict = |reason: &str| Err(capture_denied(reason));
         let brokered = !self.adhoc_routes.is_empty()
@@ -72,7 +67,6 @@ impl Open {
     }
 }
 
-// Run authority belongs to this connection, not to the session string or the PID.
 pub(crate) struct Control<'a> {
     state: &'a Arc<DaemonState>,
     run: Option<(String, String, Zeroizing<String>)>,
@@ -156,9 +150,6 @@ impl<'a> Control<'a> {
         )
     }
 
-    /// Authorizes a released-secret source (a blind capture, one vault item field, or one
-    /// `exec` capability on stdin), then binds the released env to a run grant on this
-    /// connection. A pending approval passes through unchanged and opens no run.
     async fn open_released(
         &mut self,
         caller: Caller<'_>,
@@ -288,7 +279,6 @@ pub(in crate::state) struct RouteScope {
 }
 
 impl DaemonState {
-    // All publication and revocation runs under the capability table lock.
     pub(in crate::state) fn revoke_affected_runs(
         &self,
         policy: &mut AppliedDynamicPolicy,
@@ -527,7 +517,6 @@ impl Destination {
             slot: InjectionSlot::Header(header.into()),
             allow_credential_minting: false,
         };
-        // Check the literal part at configuration time and the concrete path again at use.
         for pattern in &patterns {
             let literal = pattern
                 .split('*')
@@ -567,7 +556,6 @@ fn variable(cfg: &DaemonConfig, used: &mut HashSet<String>, name: &str) -> Acces
 }
 
 impl Access<'_> {
-    // Validate the supplied token once before requesting or spending any other grants.
     fn supplied_grant(
         &mut self,
         req: &Open,
@@ -609,8 +597,6 @@ impl Access<'_> {
         Ok(Some((lease, raw)))
     }
 
-    // active_leases excludes expired, exhausted and revoked rows. Reference
-    // IDs also bind the provider, item, selector, caller and destination.
     fn reusable_grant(
         &self,
         id: &CapId,
@@ -738,8 +724,6 @@ impl Access<'_> {
         {
             return Err(deny("expected a single HTTP capability"));
         }
-        // Only the local alias and environment names are caller-controlled. Never
-        // bind a configured credential to an alternate origin or ad-hoc policy.
         let upstream = Url::parse(&spec.upstream_url).map_err(|_| deny("invalid route URL"))?;
         if !cap.to_http_policy_rule().is_some_and(|rule| {
             upstream.scheme() == rule.scheme
@@ -829,8 +813,6 @@ impl Access<'_> {
         let signed = rule.approval_tier == ApprovalTier::SignedApproval;
         let supplied = supplied.filter(|(lease, _)| lease.cap_id == id);
         self.register(rule, ReferencePolicy::run(&fields, Some(&dest.origin)))?;
-        // A supplied token pins the exact lease. A session lookup otherwise
-        // selects the newest matching binding without spending a request.
         let existing = if let Some((lease, _)) = supplied {
             if signed && lease.approved_by_key_id.is_none() {
                 return Err(deny("unsigned route lease"));
@@ -978,8 +960,6 @@ impl Access<'_> {
         let mut plans = vec![];
         let mut exec_fields = vec![];
         let mut auto_base = true;
-        // Resolve identities once. Their digests bind the complete destination,
-        // selector and provider before any unrelated grant is requested or spent.
         let mut dynamic = HashSet::new();
         let mut env_refs = Vec::new();
         let mut routes = Vec::new();
@@ -1088,7 +1068,6 @@ impl Access<'_> {
             plans.push(plan);
         }
         if let Some(registry) = &registry {
-            // Finish every prompt and provider round trip before sampling the clock.
             for (_, _, field) in &mut exec_fields {
                 field.fetch_live(registry, ResolvePurpose::Run).await?;
             }
@@ -1183,7 +1162,6 @@ impl Access<'_> {
                         .insert(base, format!("http://{addr}/_run/{}/{key}", token.as_str()));
                     grant.reverse_routes.insert(key, route);
                 } else {
-                    // Forward clients already supply the full upstream path.
                     grant.forward_routes.push(RunBoundRoute {
                         upstream_base_path: String::new(),
                         ..route
@@ -1196,8 +1174,6 @@ impl Access<'_> {
         Ok((payload, token))
     }
 
-    // All prompts, provider calls and fallible route construction are done.
-    // Recheck the whole plan before spending the first use under this lock.
     fn commit(
         &self,
         lease_ids: &[String],
@@ -1223,8 +1199,6 @@ impl Access<'_> {
                 return Err(deny("run lease revoked"));
             }
         }
-        // Without a supplied token authorize_vault_exec selects the newest
-        // matching session lease. Do not spend a grant minted during a wait.
         for debit in &debits {
             if matches!(debit.proof, ExecProof::Reference { token: None, .. })
                 && active
@@ -1284,8 +1258,6 @@ fn add_exec(payload: &mut RunOpenedPayload, name: &str, id: String, value: Strin
     payload.lease_ids.push(id);
 }
 
-// Reject invalid credential combinations before consulting a provider or
-// prompting. Only the approved plan may turn delivered fields into credentials.
 enum AdhocAuth {
     Placeholder,
     Header { name: String, prefix: String },
@@ -1437,7 +1409,6 @@ mod tests {
             .await
             .map_err(|_| "initial run")?;
         let id = state.active_leases()[0].cap_id.clone();
-        // Simulate a second caller finishing approval between planning and commit.
         let result = access()?
             .open(request(), || {
                 let grant = state.request_capability_with_target_display(
@@ -1574,8 +1545,10 @@ mod tests {
                     webauthn: None,
                 },
             )?;
-            // This subscriber has not been polled once since it left the lock.
-            assert!(matches!(done.wait_for(|&v| v).now_or_never(), Some(Ok(_))));
+            assert!(
+                matches!(done.wait_for(|&v| v).now_or_never(), Some(Ok(_))),
+                "This subscriber has not been polled once since it left the lock"
+            );
             let result = request
                 .now_or_never()
                 .ok_or("approval signal lost")?

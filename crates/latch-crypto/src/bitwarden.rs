@@ -1,5 +1,3 @@
-//! Native Bitwarden v1 (Type 2, Types 4/6) and v2 (Type 7 COSE Encrypt0: XAES-256-GCM / XChaCha20-Poly1305) ciphers.
-
 use crate::secret::SecretBytes;
 use crate::{CryptoError, random_bytes, xaes};
 use aes::Aes256;
@@ -27,9 +25,7 @@ type Aes256CbcEnc = cbc::Encryptor<Aes256>;
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type HmacSha256 = Hmac<Sha256>;
 
-/// Official Bitwarden v2 COSE algorithm ID for XChaCha20-Poly1305 (`bitwarden-crypto/src/cose/mod.rs`).
 pub const COSE_ALG_XCHACHA20_POLY1305: i64 = -70_000;
-/// Official Bitwarden v2 COSE algorithm ID for XAES-256-GCM (`bitwarden-crypto/src/cose/mod.rs`).
 pub const COSE_ALG_XAES_256_GCM: i64 = -70_010;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +51,6 @@ impl Type7CoseAlg {
     }
 }
 
-/// Symmetric key used by Bitwarden v1 (64-byte enc+mac) or v2 (32-byte XAES-256-GCM).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub enum SymmetricKey {
     V1 { enc: [u8; 32], mac: [u8; 32] },
@@ -146,26 +141,26 @@ impl fmt::Debug for SymmetricKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RsaCipherType {
-    /// Type 4: RSA-2048 OAEP-SHA1
     OaepSha1 = 4,
-    /// Type 6: RSA-2048 OAEP-SHA256
     OaepSha256 = 6,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncString {
-    /// Type 2: AES-256-CBC + Encrypt-then-MAC HMAC-SHA256
     AesCbc256HmacSha256 {
         iv: [u8; 16],
         ct: Vec<u8>,
         mac: [u8; 32],
     },
-    /// Type 4: RSA-2048 OAEP-SHA1
-    Rsa2048OaepSha1 { ct: Vec<u8> },
-    /// Type 6: RSA-2048 OAEP-SHA256
-    Rsa2048OaepSha256 { ct: Vec<u8> },
-    /// Type 7: COSE_Encrypt0 (Bitwarden v2 / XAES-256-GCM)
-    CoseEncrypt0 { cose_bytes: Vec<u8> },
+    Rsa2048OaepSha1 {
+        ct: Vec<u8>,
+    },
+    Rsa2048OaepSha256 {
+        ct: Vec<u8>,
+    },
+    CoseEncrypt0 {
+        cose_bytes: Vec<u8>,
+    },
 }
 
 impl EncString {
@@ -180,7 +175,6 @@ impl EncString {
             .map_err(|_| CryptoError::MalformedEncString("non-numeric cipher type".to_owned()))?;
 
         match cipher_type {
-            // Type 0 (AesCbc256_B64) has no MAC; Type 1 (AesCbc128_HmacSha256_B64) is obsolete/legacy.
             0 => Err(CryptoError::UnauthenticatedCipherType(0)),
             2 => {
                 let mut parts = body.split('|');
@@ -235,7 +229,6 @@ impl EncString {
     }
 }
 
-/// Encrypts `plaintext` as a Bitwarden Type 2 EncString (`2.<iv>|<ct>|<mac>`).
 pub fn encrypt_type2(
     enc_key: &[u8; 32],
     mac_key: &[u8; 32],
@@ -265,7 +258,6 @@ fn decrypt_type2_parts(
     ct: &[u8],
     expected_mac: &[u8; 32],
 ) -> Result<SecretBytes, CryptoError> {
-    // Encrypt-then-MAC: ALWAYS verify HMAC in constant time BEFORE decrypting.
     let mut hmac = HmacSha256::new_from_slice(mac_key)
         .map_err(|e| CryptoError::DecryptionFailed(e.to_string()))?;
     hmac.update(iv);
@@ -282,7 +274,6 @@ fn decrypt_type2_parts(
     Ok(SecretBytes::new(plaintext))
 }
 
-/// Decrypts a Bitwarden Type 2 EncString (`2.<iv>|<ct>|<mac>`).
 pub fn decrypt_type2(
     enc_key: &[u8; 32],
     mac_key: &[u8; 32],
@@ -300,7 +291,6 @@ pub fn decrypt_type2(
     }
 }
 
-/// Wraps a symmetric key with RSA-2048 OAEP-SHA1 (Type 4) or OAEP-SHA256 (Type 6).
 pub fn wrap_rsa_key(
     public_key: &RsaPublicKey,
     cipher_type: RsaCipherType,
@@ -324,7 +314,6 @@ pub fn wrap_rsa_key(
     Ok(format!("{prefix}.{}", STANDARD.encode(ct)))
 }
 
-/// Unwraps a Bitwarden Type 4 (RSA OAEP-SHA1) or Type 6 (RSA OAEP-SHA256) EncString.
 pub fn unwrap_rsa_key(
     private_key: &RsaPrivateKey,
     enc_string: &str,
@@ -346,7 +335,6 @@ pub fn unwrap_rsa_key(
     }
 }
 
-/// Encrypts `plaintext` as a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using XAES-256-GCM (`-70010`).
 pub fn encrypt_type7_cose(
     key: &[u8; 32],
     key_id: Option<&[u8]>,
@@ -362,8 +350,6 @@ pub fn encrypt_type7_cose(
     )
 }
 
-/// Encrypts `plaintext` as a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using the specified algorithm
-/// (`Xaes256Gcm` = `-70010` or `XChaCha20Poly1305` = `-70000`).
 pub fn encrypt_type7_cose_with_alg(
     key: &[u8; 32],
     alg: Type7CoseAlg,
@@ -492,7 +478,6 @@ fn decrypt_type7_cose_bytes(
     }
 }
 
-/// Decrypts a Bitwarden v2 Type 7 COSE_Encrypt0 EncString using XAES-256-GCM.
 pub fn decrypt_type7_cose(
     key: &[u8; 32],
     external_aad: &[u8],
@@ -510,8 +495,6 @@ pub fn decrypt_type7_cose(
     }
 }
 
-/// Encrypts a Bitwarden v2 item `data` JSON envelope with a fresh per-item XAES-256-GCM key,
-/// returning `(wrapped_item_key_enc_string, data_envelope_enc_string)`.
 pub fn encrypt_v2_data_envelope(
     parent_key: &SymmetricKey,
     item_id_aad: &[u8],
@@ -529,7 +512,6 @@ pub fn encrypt_v2_data_envelope(
     Ok((wrapped_key, data_envelope))
 }
 
-/// Decrypts a Bitwarden v2 item `data` JSON envelope by unwrapping its per-item key first.
 pub fn decrypt_v2_data_envelope(
     parent_key: &SymmetricKey,
     wrapped_item_key: &str,
@@ -570,7 +552,6 @@ mod tests {
         let dec = decrypt_type2(&enc_key, &mac_key, &enc)?;
         assert_eq!(dec.as_slice(), pt);
 
-        // Tamper with ciphertext
         let parsed = EncString::parse(&enc)?;
         if let EncString::AesCbc256HmacSha256 { iv, mut ct, mac } = parsed {
             if let Some(first) = ct.first_mut() {
@@ -588,7 +569,6 @@ mod tests {
             ));
         }
 
-        // Wrong MAC key
         let wrong_mac_key = random_bytes::<32>()?;
         assert!(matches!(
             decrypt_type2(&enc_key, &wrong_mac_key, &enc),
@@ -627,13 +607,14 @@ mod tests {
         let dec = decrypt_v2_data_envelope(&vault_key, &wrapped_item_key, aad, &data_env)?;
         assert_eq!(dec.as_slice(), payload);
 
-        // Wrong AAD must fail
-        assert!(matches!(
-            decrypt_v2_data_envelope(&vault_key, &wrapped_item_key, b"other-uuid", &data_env),
-            Err(CryptoError::AuthenticationFailed)
-        ));
+        assert!(
+            matches!(
+                decrypt_v2_data_envelope(&vault_key, &wrapped_item_key, b"other-uuid", &data_env),
+                Err(CryptoError::AuthenticationFailed)
+            ),
+            "Wrong AAD must fail"
+        );
 
-        // Wrong parent key must fail
         let other_vault_key = SymmetricKey::generate_v2()?;
         assert!(matches!(
             decrypt_v2_data_envelope(&other_vault_key, &wrapped_item_key, aad, &data_env),
@@ -651,7 +632,6 @@ mod tests {
         let aad = b"bitwarden-item-aad";
         let pt = b"official-bitwarden-v2-secret";
 
-        // 1. XAES-256-GCM (-70010)
         let enc_xaes = encrypt_type7_cose_with_alg(&key, Type7CoseAlg::Xaes256Gcm, None, aad, pt)?;
         assert!(enc_xaes.starts_with("7."));
         let EncString::CoseEncrypt0 { cose_bytes } = EncString::parse(&enc_xaes)? else {
@@ -668,7 +648,6 @@ mod tests {
             Err(CryptoError::AuthenticationFailed)
         ));
 
-        // 2. XChaCha20-Poly1305 (-70000)
         let enc_xchacha =
             encrypt_type7_cose_with_alg(&key, Type7CoseAlg::XChaCha20Poly1305, None, aad, pt)?;
         assert!(enc_xchacha.starts_with("7."));
@@ -689,7 +668,6 @@ mod tests {
             Err(CryptoError::AuthenticationFailed)
         ));
 
-        // Wrong key for XChaCha20-Poly1305 fails authentication
         let wrong_key = random_bytes::<32>()?;
         assert!(matches!(
             decrypt_type7_cose(&wrong_key, aad, &enc_xchacha),

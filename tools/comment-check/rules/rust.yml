@@ -1,0 +1,44 @@
+id: rust-comments
+language: Rust
+severity: error
+message: Remove the Rust comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: line_comment
+    - kind: block_comment
+    - kind: attribute
+      regex: '^(r#)?doc\b'
+      not:
+        inside:
+          kind: inner_attribute_item
+          regex: '^#!\[doc = include_str!\("\.\./README\.md"\)\]$'
+          inside:
+            kind: source_file
+    - kind: token_tree
+      regex: '^\[\s*(r#)?doc\b'
+      follows:
+        any:
+          - regex: '^#$'
+          - regex: '^!$'
+            follows:
+              regex: '^#$'
+    - kind: identifier
+      regex: '^(r#)?doc$'
+      follows:
+        regex: '^,$'
+      inside:
+        kind: token_tree
+        follows:
+          kind: identifier
+          regex: '^(r#)?cfg_attr$'
+---
+id: rust-readme-location
+language: Rust
+severity: error
+message: Only the protocol crate may include its README as crate documentation.
+ignores:
+  - crates/latch-protocol/src/lib.rs
+rule:
+  kind: inner_attribute_item
+  regex: '^#!\[doc = include_str!\("\.\./README\.md"\)\]$'

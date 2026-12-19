@@ -1,5 +1,3 @@
-//! A deliberately closed Draft 2020-12 subset. Check every schema node before
-//! looking at the instance, including unused definitions and unselected arms.
 use crate::{Result, pattern::Pattern};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -30,7 +28,6 @@ fn has_type(ty: &str, v: &Value) -> bool {
     }
 }
 
-// Do not round integral bounds such as u64::MAX through f64.
 fn compare(left: &Value, right: &Value) -> Option<Ordering> {
     let integer = |v: &Value| {
         v.as_u64()

@@ -1,4 +1,4 @@
-//! Native async Bitwarden and Vaultwarden HTTP sync client (v1 and v2 vaults).
+#![forbid(unsafe_code)]
 
 pub mod client;
 pub mod error;

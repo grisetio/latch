@@ -7,7 +7,6 @@ use latch_protocol::{
 use std::path::Path;
 
 pub async fn probe(path: &Path) -> Result {
-    // A mismatched frame must fail before any vault lookup or refresh.
     let origin = "https://workstation.example";
     let request = BrowserRequest::ListForOrigin(ListForOriginRequest {
         v: 1,

@@ -1,13 +1,3 @@
-//! `latch-capability` v1 hardware signature verification and `latch-approval-v1` transport lines.
-//!
-//! Signature envelope (see `docs/STANDARD.md`):
-//! - Context prefix: `latch-capability-v1\0` (callers may verify other domains through
-//!   [`verify_with_context`]; Latch itself only signs and verifies the capability context).
-//! - `keyId = base64url_nopad(SHA-256(SPKI_DER)[0..16])` (22 chars).
-//! - Verification error order: `unsupported_alg` -> `unknown_key` -> `expired` -> `bad_signature`.
-//! - Supports `es256-der` and `webauthn-es256` (requiring UP+UV, exact origin, rpIdHash,
-//!   challenge, and rejecting BE unless `allow_synced_passkeys == true`, which defaults to `false`).
-
 use crate::b64;
 use crate::capability::CapId;
 use p256::ecdsa::signature::Verifier as _;
@@ -129,7 +119,6 @@ pub fn key_id(spki_der: &[u8]) -> String {
     b64::encode(prefix)
 }
 
-/// Crockford base32 of the first 50 bits of SHA-256(SPKI DER), formatted `XXXXX-XXXXX`.
 pub fn comparison_code(spki_der: &[u8]) -> String {
     let digest = Sha256::digest(spki_der);
     let mut bits: u64 = 0;
@@ -178,8 +167,6 @@ pub struct WebauthnSite {
     pub origin: String,
 }
 
-/// Validates a WebAuthn `(rpId, origin)` pair: an `https` origin (or `http://localhost`) whose
-/// host equals `rp_id` or is a subdomain of it, without a redundant default port.
 pub fn webauthn_site(rp_id: &str, origin: &str) -> Option<WebauthnSite> {
     let (scheme, authority) = origin.split_once("://")?;
     let (host, port) = match authority.split_once(':') {
@@ -259,8 +246,6 @@ pub struct EnrolledKey {
     pub file: KeyFile,
 }
 
-/// Parses one enrolled key file (`<keyId>.json`), verifying filename, keyId,
-/// algorithm consistency, and P-256 SPKI DER validity.
 pub fn parse_key_file(file_name: &str, bytes: &[u8]) -> Option<EnrolledKey> {
     let name_id = file_name.strip_suffix(".json")?;
     let file: KeyFile = serde_json::from_slice(bytes).ok()?;
@@ -290,8 +275,6 @@ pub fn parse_key_file(file_name: &str, bytes: &[u8]) -> Option<EnrolledKey> {
     })
 }
 
-/// Loads all valid enrolled keys from a directory (for example `/etc/latch/keys/<user>/`).
-/// Files that do not parse or disagree with their filename are skipped; returns sorted by `key_id`.
 pub fn load_keys_dir(dir: &Path) -> Result<Vec<EnrolledKey>, KeyLoadError> {
     let mut keys = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -338,8 +321,6 @@ pub struct ApprovalResponse {
     pub webauthn: Option<WebauthnAssertion>,
 }
 
-/// `latch-approval-v1` request line sent from `latchd` to an approver
-/// (`{"type":"request","payload":"<b64url>"}`), carrying the canonical payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproverTransportRequest {
     pub r#type: String,
@@ -356,13 +337,11 @@ impl ApproverTransportRequest {
         }
     }
 
-    /// Whether the line's `type` is `request`; approvers must reject any other type.
     pub fn is_request(&self) -> bool {
         self.r#type == Self::TYPE
     }
 }
 
-/// `latch-approval-v1` reply line sent from an approver to `latchd`. Unknown fields are ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApproverTransportMessage {
@@ -383,9 +362,6 @@ pub enum ApproverTransportMessage {
     },
 }
 
-/// `latch-approval-v1` verification outcome line sent from `latchd` back to the approver
-/// (`{"type":"result","outcome":"approved"}`). `outcome` is one of `approved`, `denied`,
-/// `expired`, `bad_signature`, `too_large`, or `invalid_encoding`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproverTransportResult {
     pub r#type: String,
@@ -431,7 +407,6 @@ pub fn verify_es256_with_context(
         .is_ok()
 }
 
-/// WebAuthn L3 §7.2 verification for one enrolled credential under a given context.
 pub fn check_webauthn_with_context(
     context: &[u8],
     key: &VerifyingKey,
@@ -497,8 +472,6 @@ pub fn check_webauthn_with_context(
     key.verify(&signed, &signature).map_err(|_| F::Signature)
 }
 
-/// Verifies an approval signature in the exact contract error order:
-/// `unsupported_alg` -> `unknown_key` -> `expired` -> `bad_signature`.
 pub fn verify_with_context(
     context: &[u8],
     payload: &[u8],
@@ -549,7 +522,6 @@ pub fn verify_with_context(
     Ok(key.key_id.clone())
 }
 
-/// Convenience wrapper for `latch-capability-v1\0` payloads.
 pub fn verify_capability(
     payload: &[u8],
     expires_at: i64,
@@ -587,9 +559,6 @@ pub struct CapabilityApprovalSpec {
     pub max_uses: u32,
 }
 
-/// Canonical `kind: "capability"` approval payload (`docs/STANDARD.md`, approval plane).
-///
-/// Field declaration order defines the canonical JSON key order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapabilityApprovalPayload {
@@ -608,7 +577,6 @@ pub struct CapabilityApprovalPayload {
 }
 
 impl CapabilityApprovalPayload {
-    /// Validates invariants and serializes into canonical compact UTF-8 JSON (max 16384 bytes).
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>, PayloadError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|e| PayloadError::Json(e.to_string()))?;
@@ -618,7 +586,6 @@ impl CapabilityApprovalPayload {
         Ok(bytes)
     }
 
-    /// Decodes a canonical `kind: "capability"` payload, enforcing byte-for-byte canonical form.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, PayloadError> {
         if bytes.len() > MAX_APPROVAL_PAYLOAD_BYTES {
             return Err(PayloadError::TooLarge);
@@ -772,7 +739,6 @@ mod tests {
             r#"{"type":"cancel"}"#,
         )?;
 
-        // Unknown fields are ignored; unknown types and missing decisions are rejected.
         let lenient: ApproverTransportMessage =
             decode_ndjson_line(r#"{"type":"response","decision":"deny","note":"x"}"#)?;
         assert_eq!(lenient, deny);

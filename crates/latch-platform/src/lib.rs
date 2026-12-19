@@ -1,6 +1,3 @@
-//! Shared profile paths, process hardening, Unix peer credentials, root-owned key
-//! directory verification, and vault master key unsealers.
-
 pub mod fs_guard;
 pub mod hardening;
 pub mod paths;
@@ -48,7 +45,6 @@ pub enum PlatformError {
     Crypto(#[from] latch_crypto::CryptoError),
 }
 
-/// Run a test that changes process-wide kernel state in a fresh copy of the test binary.
 #[cfg(all(test, target_os = "linux"))]
 fn in_subprocess(
     check: fn() -> Result<(), Box<dyn std::error::Error>>,
@@ -67,7 +63,6 @@ fn in_subprocess(
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
         .output()?;
-    // libtest also exits successfully when a filter matches no tests.
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&marker),
         "subprocess did not complete {name}: {output:?}"

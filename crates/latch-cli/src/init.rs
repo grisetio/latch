@@ -1,6 +1,3 @@
-//! First-time and per-profile initialization (`latch [--profile NAME] init`) built on
-//! [`DaemonConfig::starter`].
-
 use crate::profile::{
     create_dir_0700, generate_uuid_v4, write_file_0600_atomic_new, write_file_0600_new,
 };
@@ -919,8 +916,6 @@ mod tests {
         );
     }
 
-    /// Writes an executable test script in a child shell so the test process never opens the
-    /// target path for writing, eliminating parallel `fork()` + `execve()` `ETXTBSY` races on Linux.
     fn write_test_script(path: &Path, body: &str) -> Result<(), Box<dyn std::error::Error>> {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "cat > \"$1\" && chmod 0755 \"$1\"", "sh"])
@@ -1145,7 +1140,6 @@ printf '%s\n' '{key_json}'
             assert!(se_key_file.exists());
             assert!(pending.exists());
             pending
-            // Drop `rollback` while armed to simulate a later provisioning or config-write failure.
         };
         assert!(
             !se_key_file.exists(),
@@ -1156,7 +1150,6 @@ printf '%s\n' '{key_json}'
             "pending_key_file must be removed on rollback"
         );
 
-        // Retry succeeds cleanly because rollback removed both artifacts.
         let mut retry_rollback = PartialFiles::new();
         let retried = enroll_se_key(
             &mock_se,
@@ -1197,7 +1190,6 @@ printf '%s\n' '{key_json}'
             aaguid: None,
         };
         let key_json = serde_json::to_string(&key_file)?;
-        // Simulate a concurrent winner publishing `se_key_file` while this invocation runs `keygen`.
         let winner_dest = shell_quote(&se_key_file);
         write_test_script(
             &mock_se,
@@ -1248,8 +1240,6 @@ printf '%s\n' '{key_json}'
         let winner_file = pending_dir.join("aaa-winner.json");
         let winner_quoted = shell_quote(&winner_file);
 
-        // Case 1: While loser runs, a concurrent winner creates `aaa-winner.json` (lexicographically
-        // first) in `pending_dir`, while loser writes `zzz-loser.json` into its staging dir.
         write_test_script(
             &mock_distinct,
             &format!(
@@ -1294,7 +1284,6 @@ printf '{{"loser":true}}\n' > "$out_dir/zzz-loser.json"
             "loser's rollback must never touch winner's key"
         );
 
-        // Case 2: Concurrent loser produces the same filename as the winner's existing file.
         write_test_script(
             &mock_collide,
             r#"#!/bin/sh

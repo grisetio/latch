@@ -1,5 +1,5 @@
-//! Wire protocol, capability model, and hardware approval verification for the Latch agent
-//! authentication standard. The normative description lives in `docs/STANDARD.md`.
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 
 pub mod approval;
 pub mod b64;
@@ -12,8 +12,6 @@ pub mod vault_exec;
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_NDJSON_LINE_BYTES: usize = 65_536;
 pub const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// Default comma-separated list of environment variables that carry an agent session ID, in
-/// priority order. Clients read it when `LATCH_SESSION_ENV_VARS` is unset.
 pub const DEFAULT_SESSION_ENV_VARS: &str = "SESSION_ID";
 
 pub use approval::{

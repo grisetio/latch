@@ -6,7 +6,11 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,13 +30,13 @@ jobs:
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
       - name: Build Rust release binaries
         env:
           TARGET: ${{ matrix.target }}
@@ -91,7 +95,7 @@ jobs:
               shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
             fi
           )
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
@@ -100,9 +104,21 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the tagged commit is on main
+        run: |
+          set -euo pipefail
+          tagged_commit=$(git rev-parse --verify "${GITHUB_REF}^{commit}")
+          test "$tagged_commit" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$tagged_commit" origin/main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: dist-*
           path: dist
@@ -111,7 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          LC_ALL=C sort -k2,2 *.tar.gz.sha256 > SHA256SUMS
+          LC_ALL=C sort -k2,2 -- *.tar.gz.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Render Homebrew formula
         env:
@@ -162,8 +178,29 @@ jobs:
             end
           end
           EOF
+      - name: Extract release notes from the changelog
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v heading="## [$VERSION]" '
+            /^##[[:space:]]/ {
+              if (selected) exit
+              selected = ($0 == heading || index($0, heading " ") == 1)
+              next
+            }
+            selected {
+              if (NF) content = 1
+              print
+            }
+            END {
+              if (!content) {
+                print "Missing or empty changelog section: " heading > "/dev/stderr"
+                exit 1
+              }
+            }
+          ' CHANGELOG.md > dist/RELEASE_NOTES.md
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dist/*
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file dist/RELEASE_NOTES.md dist/latch-* dist/SHA256SUMS dist/latch.rb

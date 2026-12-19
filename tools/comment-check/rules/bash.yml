@@ -1,0 +1,13 @@
+id: shell-comments
+language: Bash
+severity: error
+message: Remove the shell comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: comment
+      not:
+        regex: '^#!'
+        range:
+          start: {line: 0, column: 0}
+          end: {line: 0}

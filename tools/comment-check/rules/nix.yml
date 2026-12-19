@@ -1,0 +1,10 @@
+id: nix-comments
+language: Nix
+severity: error
+message: Remove the Nix comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: comment
+    - kind: identifier
+      regex: '^$'

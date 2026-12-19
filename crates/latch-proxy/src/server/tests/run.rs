@@ -101,7 +101,6 @@ async fn reverse_run_checks_slot_before_spending_and_strips_credentials() -> Tes
     grant.reverse_routes.insert("key".into(), route);
     let auth = TokenAuthorizer::new(vec![("key.api", LEASE_KEY)]);
     let state = shared_state(ProxyRoutingTable::default(), loopback(), auth.clone())?;
-    // This ad hoc route has no counterpart in the daemon's static registry.
     state
         .secret_registry
         .write()
@@ -776,7 +775,6 @@ async fn revocation_during_body_upload_prevents_authorization() -> TestResult {
         "POST /_run/{TOKEN}/key/echo HTTP/1.1\r\nHost: localhost\r\nx-api-key: {KEY}\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
     );
     client.write_all(headers.as_bytes()).await?;
-    // The interim response proves the grant was resolved before revocation.
     let mut line = String::new();
     client.read_line(&mut line).await?;
     assert!(line.starts_with("HTTP/1.1 100 "), "{line}");

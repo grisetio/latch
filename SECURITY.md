@@ -40,9 +40,9 @@ The security boundaries, trust assumptions, and known residual risks are specifi
 
 - Secret confinement across `agent.sock`, `browser.sock`, `admin.sock`, `ssh-agent.sock`, and child processes started by `latch run`.
 - Policy enforcement, capability attenuation, lease expiry, revocation, and denial cooldowns.
-- Hardware signature verification (`es256-der` and `webauthn-es256`) under `latch-capability-v1\0` and enrolled key directory checks.
-- Kernel peer-credential enforcement and `(pid, start_time_us)` process-tree taint isolation.
-- HTTP reverse proxy and forward HTTPS MITM isolation, placeholder swaps, dial-time SSRF checks, outbound leak scanning, and response redaction.
+- Verification of hardware signatures (`es256-der` and `webauthn-es256`) under `latch-capability-v1\0` and checks on enrolled key directories.
+- Enforcement of kernel peer credentials and process-tree taint keyed by `(pid, start_time_us)`.
+- Isolation in the HTTP reverse proxy and forward HTTPS MITM proxy, placeholder swaps, dial-time SSRF checks, outbound leak scanning, and response redaction.
 - Vault encryption at rest (XAES-256-GCM), Bitwarden cipher verification, KDF floor enforcement, and isolation between mirrored and live vault providers.
 - Security checks in `git-credential-latch`, `docker-credential-latch`, `latch-browser-host`, `latch-approve-fido2`, and `latch-se-approver`.
 - Hash-chain integrity of the JSONL audit ledger.
@@ -54,6 +54,6 @@ Issues that fall under the explicit out-of-scope boundaries and documented resid
 - Compromise of the host kernel or root account running `latchd`.
 - Physical or side-channel extraction of keys from host RAM while a vault is unlocked.
 - Misbehavior by an upstream API that legitimately receives an authorized token on an allowlisted route.
-- On macOS, a secret-bearing child process under `latch run` that double-forks and calls `setsid` to reparent to PID 1 while sharing the same OS UID as the agent.
+- On macOS, a secret-bearing child process under `latch run` that double-forks and calls `setsid` to reparent to PID 1 while sharing the agent's OS UID.
 - On a single-UID macOS host, UI focus contention or spoofed local approval prompts drawn by another process running as the same user (cryptographic signing remains confined to the hardware key).
 - Plaintext secret files created by `latch inject` while they remain on disk at mode `0600` under the user's OS UID.

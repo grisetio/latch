@@ -1,4 +1,3 @@
-//! Connection-local browser calls. No host may reply to another host's ceremony.
 use crate::sockets::{encode_browser_reply, handle_browser_line, read_bounded_line};
 use crate::{DaemonError, DaemonState};
 use latch_platform::PeerIdentity;
@@ -193,8 +192,6 @@ pub(crate) async fn serve(
                 break;
             }
         }
-        // EOF only closes the client's write half. Finish accepted requests while
-        // the writer continues draining the bounded queue.
         drop(registration);
         while pulls.join_next().await.is_some() {}
         drop(tx);

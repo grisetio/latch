@@ -1,10 +1,4 @@
-//! Multi-target encrypted vault backup engine (`ssh`, `rclone`, `local`) for Latch.
-//!
-//! Exports go through `latchd`'s admin plane, are restore-verified in process against a fresh
-//! in-memory `VaultStore`, wrap the recovery key with a post-quantum-only `age` recipient, and
-//! upload with hash verification. `prune` and `purge` always require a Tier 3 hardware-signed
-//! approval. Socket I/O and the approval ceremony belong to the caller through
-//! [`AdminTransport`]; every operation returns a value-free report the caller prints.
+#![forbid(unsafe_code)]
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,13 +22,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zeroize::Zeroize as _;
 
-/// Admin-plane access the backup engine needs. The caller owns the socket client and the
-/// hardware approval ceremony; this crate only decides what to request.
 pub trait AdminTransport {
     fn send(&self, socket: &Path, request: AdminRequest) -> Result<AdminResponse, String>;
 
-    /// Requests, waits for, and consumes a Tier 3 hardware-signed approval for `action` on
-    /// `target`. Returns the approving key ID; fails closed when no approval is granted.
     fn hardware_approval(
         &self,
         socket: &Path,
@@ -43,12 +33,8 @@ pub trait AdminTransport {
     ) -> Result<String, String>;
 }
 
-/// Where a backup operation reads its config and which admin socket it talks to.
 pub struct BackupContext<'a> {
-    /// Resolved `latch.toml` for the profile being backed up.
     pub config_path: &'a Path,
-    /// Explicit admin socket for a profile name, overriding the config's
-    /// `[daemon].admin_socket` (for example a `--admin-socket` flag).
     pub admin_socket_for: &'a dyn Fn(&str) -> Option<PathBuf>,
     pub transport: &'a dyn AdminTransport,
 }
@@ -172,8 +158,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Pure-Rust RFC 1321 MD5 digest for `rclone hashsum md5` fallback (e.g. Google Drive remotes
-/// that do not expose SHA-256). Used solely for upload integrity checks, never for security.
 pub fn md5_hex(data: &[u8]) -> String {
     const SHIFTS: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
@@ -337,11 +321,6 @@ fn age_decrypt_with_identity(
     Ok(output.stdout)
 }
 
-/// Computes the minimum number of restored vault items required during `backup run`
-/// restore verification.
-///
-/// Honors an explicit `[backup].min_items` override verbatim; otherwise counts vault-backed
-/// capabilities excluding `approval_tier = "deny"` tombstones.
 pub fn effective_min_items(cfg: &DaemonConfig, backup_cfg: &BackupConfig) -> usize {
     backup_cfg.min_items.unwrap_or_else(|| {
         cfg.capabilities
@@ -351,7 +330,6 @@ pub fn effective_min_items(cfg: &DaemonConfig, backup_cfg: &BackupConfig) -> usi
     })
 }
 
-/// Outcome of `backup run`. `failures` lists targets that did not receive a verified copy.
 #[derive(Clone, Debug, Serialize)]
 pub struct RunReport {
     pub profile: String,
@@ -388,8 +366,6 @@ impl fmt::Display for RunReport {
     }
 }
 
-/// Exports an encrypted vault backup through `admin.sock`, restore-verifies it in process,
-/// PQ-wraps its recovery key, and uploads both files to every selected target.
 pub fn backup_run(
     ctx: &BackupContext<'_>,
     target_filter: Option<&str>,
@@ -403,11 +379,9 @@ pub fn backup_run(
     validate_pq_age_recipient(&backup_cfg.recipient).map_err(|e| e.to_string())?;
     let targets = select_targets(&backup_cfg.targets, target_filter)?;
 
-    // 1. Generate 32 random bytes in RAM (zeroized on drop)
     let mut raw_key = random_bytes::<32>().map_err(|e| e.to_string())?;
     let mut raw_key_b64 = URL_SAFE_NO_PAD.encode(raw_key);
 
-    // 2. Create 0700 tempdir and export encrypted backup via admin.sock
     let tmp = create_tempdir_0700()?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let (backup_name, key_name) = backup_filenames(&eff_profile, &stamp);
@@ -441,7 +415,6 @@ pub fn backup_run(
         ));
     }
 
-    // 3. Restore-verify the .backup file directly in-process against a fresh VaultStore.
     let backup_bytes = std::fs::read(&local_backup_path).map_err(|e| {
         raw_key.zeroize();
         raw_key_b64.zeroize();
@@ -465,7 +438,6 @@ pub fn backup_run(
         ));
     }
 
-    // 4. Wrap recovery key with PQ-only `age -e -r <recipient>` and verify the header.
     let mut key_payload = format!("{raw_key_b64}\n").into_bytes();
     let wrapped_key_res = age_encrypt_to_pq_recipient(&backup_cfg.recipient, &key_payload);
     key_payload.zeroize();
@@ -479,7 +451,6 @@ pub fn backup_run(
     let key_sha256 = sha256_hex(&wrapped_key_bytes);
     let key_md5 = md5_hex(&wrapped_key_bytes);
 
-    // 5. Upload both files to every selected target and verify integrity.
     let mut uploads = Vec::with_capacity(targets.len());
     let mut failures = Vec::new();
     for target in targets {
@@ -689,7 +660,6 @@ fn upload_rclone_verified(
         ));
     }
 
-    // Try SHA-256 first, fall back to MD5 when remote (e.g. Google Drive) does not support SHA-256.
     if let Some(remote_sha) = rclone_hashsum("sha256", &dest) {
         if remote_sha.eq_ignore_ascii_case(expected_sha256) {
             return Ok(dest);
@@ -939,9 +909,6 @@ pub fn purge_profile_backups_on_targets(
     Ok(deleted)
 }
 
-/// Plans filenames to prune for a single target (stamps sorted newest-first).
-/// Only complete `(has_backup && has_key_age)` pairs count toward `keep`, so a failed/incomplete
-/// upload can never evict the last restorable backup.
 pub fn plan_prune_stamps(profile: &str, stamps: &[BackupStampEntry], keep: usize) -> Vec<String> {
     let mut to_delete = Vec::new();
     let mut complete_kept = 0usize;
@@ -966,7 +933,6 @@ pub fn plan_prune_stamps(profile: &str, stamps: &[BackupStampEntry], keep: usize
     to_delete
 }
 
-/// Backup stamps per target for `backup list`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct ListReport(pub Vec<TargetStampInventory>);
@@ -999,7 +965,6 @@ impl fmt::Display for ListReport {
     }
 }
 
-/// Lists this profile's backup stamps on the selected targets. Needs no daemon.
 pub fn backup_list(config_path: &Path, target_filter: Option<&str>) -> Result<ListReport, String> {
     let cfg = DaemonConfig::load_from_path(config_path).map_err(|e| e.to_string())?;
     let backup_cfg = cfg.backup.as_ref().ok_or_else(|| {
@@ -1033,17 +998,13 @@ impl fmt::Display for RestoreReport {
     }
 }
 
-/// What `backup restore` downloads and how it unwraps the recovery key.
 pub struct RestoreRequest<'a> {
-    /// Stamp (`YYYYMMDDTHHMMSSZ`) or `latest`.
     pub stamp: &'a str,
     pub from_target: &'a str,
     pub identity_path: &'a Path,
-    /// Optional `age`-sealed identity unwrapped by `identity_path` first (two-stage unwrap).
     pub sealed_key_path: Option<&'a Path>,
 }
 
-/// Downloads, unwraps, and imports a backup snapshot into the profile's running daemon.
 pub fn backup_restore(
     ctx: &BackupContext<'_>,
     request: &RestoreRequest<'_>,
@@ -1088,7 +1049,6 @@ pub fn backup_restore(
     download_file_from_target(target, &backup_name, &local_backup)?;
     download_file_from_target(target, &key_name, &local_key)?;
 
-    // Unwrap the recovery key in memory (supporting an optional two-stage `--sealed-key`).
     let mut unwrapped_bytes = if let Some(sealed_path) = request.sealed_key_path {
         let mut inner_identity = age_decrypt_with_identity(request.identity_path, sealed_path)?;
         let temp_id_path = tmp.path().join("unsealed-identity.txt");
@@ -1138,11 +1098,9 @@ pub fn backup_restore(
     })
 }
 
-/// Outcome of `backup prune` or `backup purge`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum DeleteReport {
-    /// `--dry-run`: the files that would be deleted; nothing was approved or removed.
     DryRun {
         profile: String,
         action: &'static str,
@@ -1151,9 +1109,9 @@ pub enum DeleteReport {
         dry_run: bool,
         files: Vec<String>,
     },
-    /// Nothing matched, so no approval was requested.
-    Nothing { pruned: usize },
-    /// Files deleted after a hardware-signed approval.
+    Nothing {
+        pruned: usize,
+    },
     Deleted {
         profile: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1206,8 +1164,6 @@ impl fmt::Display for DeleteReport {
     }
 }
 
-/// Prunes old backup stamps keeping the newest `keep` complete pairs per target. Deleting
-/// requires a hardware-signed approval unless `dry_run`.
 pub fn backup_prune(
     ctx: &BackupContext<'_>,
     keep: usize,
@@ -1267,8 +1223,6 @@ pub fn backup_prune(
     })
 }
 
-/// Purges every backup file of this profile on the selected targets. Always requires a
-/// hardware-signed approval unless `dry_run` (there is no `--yes` bypass).
 pub fn backup_purge(
     ctx: &BackupContext<'_>,
     target_filter: Option<&str>,
@@ -1413,7 +1367,6 @@ mod tests {
         assert_eq!(prod_invs[0].stamps.len(), 1);
         assert_eq!(prod_invs[0].stamps[0].stamp, "20261211T130000Z");
 
-        // Purging `acme` MUST NOT touch `acme-prod`'s files!
         let deleted = purge_profile_backups_on_targets("acme", std::slice::from_ref(&target))?;
         assert_eq!(deleted.len(), 2);
         assert!(!dir.path().join(acme_b).exists());
@@ -1426,25 +1379,21 @@ mod tests {
     #[test]
     fn prune_counts_only_complete_backup_pairs_toward_keep() {
         let stamps = vec![
-            // Newest is an incomplete failed upload (missing .key.age)
             BackupStampEntry {
                 stamp: "20261211T150000Z".to_owned(),
                 has_backup: true,
                 has_key_age: false,
             },
-            // Only complete restorable backup
             BackupStampEntry {
                 stamp: "20261211T140000Z".to_owned(),
                 has_backup: true,
                 has_key_age: true,
             },
-            // Older complete backup
             BackupStampEntry {
                 stamp: "20261211T130000Z".to_owned(),
                 has_backup: true,
                 has_key_age: true,
             },
-            // Older incomplete orphan
             BackupStampEntry {
                 stamp: "20261211T120000Z".to_owned(),
                 has_backup: false,
@@ -1452,7 +1401,6 @@ mod tests {
             },
         ];
 
-        // keep=1 MUST keep 140000Z (last complete pair) and prune 130000Z + 120000Z!
         let del = plan_prune_stamps("acme", &stamps, 1);
         assert_eq!(
             del,
@@ -1463,14 +1411,12 @@ mod tests {
             ]
         );
 
-        // keep=2 keeps both complete pairs (140000Z and 130000Z), pruning only older 120000Z!
         let del2 = plan_prune_stamps("acme", &stamps, 2);
         assert_eq!(
             del2,
             vec!["latch-vault-acme-20261211T120000Z.key.age".to_owned()]
         );
 
-        // keep=0 prunes everything including incomplete newest
         let del0 = plan_prune_stamps("acme", &stamps, 0);
         assert_eq!(del0.len(), 6);
     }

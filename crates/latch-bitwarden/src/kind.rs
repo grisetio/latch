@@ -1,8 +1,3 @@
-//! Mapping between Bitwarden cipher types and the neutral `VaultItemKind`.
-//!
-//! Cipher type numbers are Bitwarden's own, so this mapping lives in the Bitwarden crate rather
-//! than in the vendor-neutral protocol.
-
 use latch_protocol::VaultItemKind;
 
 pub const CIPHER_TYPE_LOGIN: u8 = 1;
@@ -11,8 +6,6 @@ pub const CIPHER_TYPE_CARD: u8 = 3;
 pub const CIPHER_TYPE_IDENTITY: u8 = 4;
 pub const CIPHER_TYPE_SSH_KEY: u8 = 5;
 
-/// The cipher type a new item of `kind` is created as. A neutral `Secret` has no Bitwarden
-/// counterpart, so it is stored as a Secure Note carrying custom fields.
 pub const fn cipher_type_for_kind(kind: VaultItemKind) -> u8 {
     match kind {
         VaultItemKind::Login => CIPHER_TYPE_LOGIN,
@@ -20,8 +13,6 @@ pub const fn cipher_type_for_kind(kind: VaultItemKind) -> u8 {
     }
 }
 
-/// The neutral kind of a stored cipher. Any non-Login cipher that still carries login data is
-/// treated as a Login; everything else (Secure Note, Card, Identity, SSH key) is a Secure Note.
 pub const fn kind_from_cipher_type(cipher_type: u8, has_login: bool) -> VaultItemKind {
     if cipher_type == CIPHER_TYPE_LOGIN || has_login {
         VaultItemKind::Login
@@ -30,8 +21,6 @@ pub const fn kind_from_cipher_type(cipher_type: u8, has_login: bool) -> VaultIte
     }
 }
 
-/// The `VaultStore` kind label of a cipher type. It matches the labels `VaultStore` assigns to
-/// legacy v1 rows, so a v2 row written with it stays visible through the legacy view.
 pub const fn cipher_kind_label(cipher_type: u8) -> &'static str {
     match cipher_type {
         CIPHER_TYPE_LOGIN => "login",

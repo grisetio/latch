@@ -1,5 +1,3 @@
-//! Native async Bitwarden/Vaultwarden HTTP sync client.
-
 use crate::error::BitwardenError;
 use crate::mirror::{LEGACY_STORE_VAULT, apply_decrypted_sync, is_mirror_row};
 use crate::models::{
@@ -80,14 +78,8 @@ impl std::fmt::Debug for SyncResult {
 
 #[derive(Clone, Debug, Default)]
 pub struct SyncOptions {
-    /// Strict collection ID allowlist. Only ciphers belonging to at least one
-    /// listed collection are decrypted and persisted into the local `VaultStore`.
     pub allowed_collection_ids: HashSet<String>,
-    /// Personal folder ID allowlist. Personal (no organization) ciphers of any type in a listed
-    /// folder are decrypted with the user key alone, so no RSA-wrapped organization key is used.
     pub allowed_folder_ids: HashSet<String>,
-    /// Also include personal (no organization) Login items (`cipher_type == 1`), decrypted
-    /// with the user key. Other personal item types stay out of scope unless allowlisted.
     pub include_personal_logins: bool,
 }
 
@@ -179,7 +171,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Authenticates with a Bitwarden Personal API key (`client_credentials` grant).
     pub async fn login_api_key(
         &mut self,
         client_id: &str,
@@ -207,8 +198,6 @@ impl BitwardenClient {
         Ok(token)
     }
 
-    /// Fetches prelogin KDF params and derives the 32-byte Bitwarden master key for `email`.
-    /// Used alongside `login_api_key` so API-key authenticated sessions can decrypt the vault.
     pub async fn derive_master_key_for_email(
         &self,
         email: &str,
@@ -224,7 +213,6 @@ impl BitwardenClient {
         )?)
     }
 
-    /// Authenticates with email + master password (`password` grant), deriving master key via prelogin KDF.
     pub async fn login_password(
         &mut self,
         email: &str,
@@ -275,9 +263,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Fetches `GET /api/sync` and refuses a response whose `ciphers` field is missing, `null`,
-    /// or not an array. Deletion preflight and reconciliation use this so a truncated or
-    /// incompatible response is never mistaken for an empty vault; `fetch_sync` stays lenient.
     pub async fn sync_strict(&self) -> Result<SyncResponse, BitwardenError> {
         let url = format!("{}/api/sync", self.config.base_url);
         let resp = self
@@ -299,8 +284,6 @@ impl BitwardenClient {
         Ok(serde_json::from_value(value)?)
     }
 
-    /// Authenticates with `grant_type=client_credentials` using a fresh local bearer token and
-    /// fetches `GET /api/sync` without mutating `self` or requiring a master password.
     pub async fn fetch_sync_with_client_credentials(
         &self,
         client_id: &str,
@@ -335,7 +318,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Decrypts a fetched `SyncResponse`, returning both the `SyncReport` and derived `UserKey`.
     pub fn apply_sync_response_returning_user_key(
         sync: &SyncResponse,
         master_key: &SecretBytes,
@@ -347,9 +329,6 @@ impl BitwardenClient {
         Ok(SyncResult { report, user_key })
     }
 
-    /// Decrypts a fetched `SyncResponse` using an already-derived `UserKey` (zero master password!)
-    /// and mirrors all in-scope items into the `default` store vault as neutral v2 rows,
-    /// recording the account's `user_id` sync metadata.
     pub fn apply_sync_response_with_user_key(
         sync: &SyncResponse,
         user_key: &UserKey,
@@ -362,10 +341,6 @@ impl BitwardenClient {
         Ok(report)
     }
 
-    /// Decrypts a fetched `SyncResponse` and replaces the Bitwarden mirror in store vault
-    /// `vault_id` with its in-scope items (neutral v2 rows; see [`apply_decrypted_sync`]).
-    /// Every item is decrypted before the first write, so a partial or tampered sync never
-    /// prunes valid local items.
     pub fn apply_sync_response_to_vault(
         sync: &SyncResponse,
         user_key: &UserKey,
@@ -377,7 +352,6 @@ impl BitwardenClient {
         apply_decrypted_sync(store, vault_id, &decrypted)
     }
 
-    /// Encrypts a new cipher using v2 COSE Encrypt0 and creates it via `POST /api/ciphers`.
     pub async fn create_cipher_v2(
         &self,
         parent_key: &SymmetricKey,
@@ -419,8 +393,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Updates an existing cipher via `PUT /api/ciphers/{id}` with `encryptedFor` and
-    /// `revisionDate` conflict detection (HTTP 409 maps to `BitwardenError::RevisionConflict`).
     pub async fn update_cipher_v2(
         &self,
         parent_key: &SymmetricKey,
@@ -482,8 +454,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Moves a cipher to the trash via `PUT /api/ciphers/{id}/delete`. The server keeps the
-    /// cipher (with its folder) and sets `deletedDate`, so it can still be restored.
     pub async fn soft_delete_cipher(&self, cipher_id: &str) -> Result<(), BitwardenError> {
         validate_cipher_id(cipher_id)?;
         let url = format!("{}/api/ciphers/{cipher_id}/delete", self.config.base_url);
@@ -496,7 +466,6 @@ impl BitwardenClient {
         parse_empty_response(resp, cipher_id).await
     }
 
-    /// Permanently deletes a cipher and its attachments via `DELETE /api/ciphers/{id}`.
     pub async fn delete_cipher_permanent(&self, cipher_id: &str) -> Result<(), BitwardenError> {
         validate_cipher_id(cipher_id)?;
         let url = format!("{}/api/ciphers/{cipher_id}", self.config.base_url);
@@ -509,7 +478,6 @@ impl BitwardenClient {
         parse_empty_response(resp, cipher_id).await
     }
 
-    /// Creates a personal folder via `POST /api/folders` with `name` encrypted by the user key.
     pub async fn create_folder(
         &self,
         user_key: &UserKey,
@@ -529,10 +497,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Creates a personal v1 cipher (`organizationId: null`) in `folder_id` via `POST /api/ciphers`.
-    /// Every field is encrypted directly with the user key as Type 2, so reading it back never
-    /// touches an RSA-wrapped organization key. A v2 user key is rejected with
-    /// `BitwardenError::UnsupportedV2PersonalCreate` before any request is sent.
     pub async fn create_personal_cipher_v1(
         &self,
         user_key: &UserKey,
@@ -551,13 +515,6 @@ impl BitwardenClient {
         parse_json_response(resp).await
     }
 
-    /// Copies every active cipher in `allowed_collection_ids` into the personal folder named
-    /// `folder_name` (found by decrypted name, else created), re-encrypted with the user key.
-    ///
-    /// Non-destructive and idempotent: organization items are never modified, and a source whose
-    /// name already exists as a personal cipher in the folder is reported with `created: false`
-    /// instead of being copied again. Every source is decrypted and validated before the first
-    /// write, so an unsupported type or ambiguous name fails without creating anything.
     pub async fn migrate_collections_to_folder(
         &self,
         sync: &SyncResponse,
@@ -679,10 +636,8 @@ impl BitwardenClient {
     }
 }
 
-/// In-scope items of one `SyncResponse`, decrypted and validated, with nothing written anywhere.
 pub struct DecryptedSync {
     pub items: Vec<VaultItem>,
-    /// Counts for this sync. `items_pruned` stays 0: pruning belongs to whoever writes the items.
     pub report: SyncReport,
 }
 
@@ -695,23 +650,17 @@ impl std::fmt::Debug for DecryptedSync {
     }
 }
 
-/// Decrypts every in-scope cipher of `sync` with `user_key` and the organization keys it unwraps.
-/// Fails as a whole on any decryption error, so a caller never acts on a partial vault.
 pub fn decrypt_sync(
     sync: &SyncResponse,
     user_key: &UserKey,
     options: &SyncOptions,
 ) -> Result<DecryptedSync, BitwardenError> {
-    // Organization keys are only needed for collection-scoped items. With no allowed
-    // collections every in-scope cipher is personal, so the RSA private key is never
-    // decrypted and no RSA-wrapped organization key is unwrapped.
     let org_keys = if options.allowed_collection_ids.is_empty() {
         HashMap::new()
     } else {
         unwrap_org_keys(sync, user_key, |_| true)?
     };
 
-    // Verify folder and collection encryption integrity as part of sync.
     let mut folders_decrypted = 0usize;
     for folder in &sync.folders {
         let _ = decrypt_utf8(user_key, &folder.name)?;
@@ -762,7 +711,6 @@ pub fn decrypt_sync(
     Ok(DecryptedSync { items, report })
 }
 
-/// Reads and decrypts a `VaultItem` offline from `VaultStore` (zero network access).
 pub fn load_cached_item(
     store: &VaultStore,
     item_id: &str,
@@ -824,8 +772,6 @@ fn unlock_user_key(
     }
 }
 
-/// Unwraps the symmetric key of every organization accepted by `wanted`. The RSA private key is
-/// decrypted only when one of those organization keys is RSA-wrapped.
 fn unwrap_org_keys(
     sync: &SyncResponse,
     user_key: &UserKey,
@@ -873,8 +819,6 @@ fn decrypt_private_key(
         .map_err(|e| BitwardenError::Crypto(latch_crypto::CryptoError::Rsa(e.to_string())))
 }
 
-/// Personal ciphers are written as individually encrypted v1 fields. A v2 user key would emit
-/// Type 7 strings in that v1 layout, which Bitwarden clients do not read, so it is refused.
 fn ensure_v1_user_key(user_key: &UserKey) -> Result<(), BitwardenError> {
     match user_key {
         SymmetricKey::V1 { .. } => Ok(()),
@@ -953,8 +897,6 @@ fn encrypt_login(key: &UserKey, login: &DecryptedLogin) -> Result<LoginRequest, 
     })
 }
 
-/// Algorithm and curve keep the decrypted values. Key type and discoverability, and an algorithm
-/// or curve the source never had, take the values of the P-256 ES256 passkeys latch supports.
 fn encrypt_passkey(
     key: &UserKey,
     passkey: &DecryptedPasskey,
@@ -1022,7 +964,6 @@ fn decrypt_cipher(
         });
     }
 
-    // v1 field-level decryption (with optional per-item key)
     let item_key_owned = match &cipher.key {
         Some(wrapped) => {
             let raw = parent_key.decrypt(wrapped)?;
@@ -1119,7 +1060,6 @@ fn decrypt_passkey(
     })
 }
 
-/// Bitwarden sends an absent optional EncString as `null` or an empty string.
 fn decrypt_nonempty(key: &SymmetricKey, enc: &str) -> Result<Option<String>, BitwardenError> {
     if enc.is_empty() {
         return Ok(None);
@@ -1148,10 +1088,6 @@ fn decrypt_utf8(key: &SymmetricKey, enc: &str) -> Result<String, BitwardenError>
     String::from_utf8(bytes.into_vec()).map_err(|_| BitwardenError::InvalidUtf8)
 }
 
-/// Login items (`cipher_type == 1`) are browser-fillable by default UNLESS custom field
-/// `latch.browser_fillable` is explicitly `"false"` (case-insensitive, trimmed).
-/// Non-Login items (Secure Notes, Cards, Identities) are NOT browser-fillable unless
-/// custom field `latch.browser_fillable` is explicitly `"true"` (case-insensitive, trimmed).
 pub fn is_browser_fillable(cipher_type: u8, fields: &[DecryptedField]) -> bool {
     if let Some(explicit) = fields
         .iter()
@@ -1169,12 +1105,8 @@ pub fn is_browser_fillable(cipher_type: u8, fields: &[DecryptedField]) -> bool {
     cipher_type == CIPHER_TYPE_LOGIN
 }
 
-/// Longest cipher id accepted before it is interpolated into a request path.
 const MAX_CIPHER_ID_LEN: usize = 128;
 
-/// Accepts only ids that are safe as a single URL path segment: 1 to 128 ASCII letters, digits,
-/// `-` or `_`. Bitwarden and Vaultwarden ids are UUIDs, so this never rejects a server id, while
-/// `/`, `.`, `?`, `#`, `%`, whitespace and control characters can never reach a request URL.
 pub fn validate_cipher_id(cipher_id: &str) -> Result<(), BitwardenError> {
     let valid = !cipher_id.is_empty()
         && cipher_id.len() <= MAX_CIPHER_ID_LEN
@@ -1184,7 +1116,6 @@ pub fn validate_cipher_id(cipher_id: &str) -> Result<(), BitwardenError> {
     if valid {
         return Ok(());
     }
-    // Escape and bound the echoed id so a hostile value cannot inject into logs or messages.
     let shown: String = cipher_id
         .chars()
         .take(MAX_CIPHER_ID_LEN)
@@ -1193,9 +1124,6 @@ pub fn validate_cipher_id(cipher_id: &str) -> Result<(), BitwardenError> {
     Err(BitwardenError::InvalidCipherId(shown))
 }
 
-/// Interprets the reply to a cipher delete. Success is `200` or `204` with an empty body. A
-/// Bitwarden `404` or a Vaultwarden `400 {"message":"Cipher doesn't exist"}` means the cipher is
-/// gone; every other status, including other `400` errors, stays `ApiStatus`.
 async fn parse_empty_response(
     resp: reqwest::Response,
     cipher_id: &str,
@@ -1218,8 +1146,6 @@ async fn parse_empty_response(
     }
 }
 
-/// True when a `400` error body carries Vaultwarden's "Cipher doesn't exist" message, either at
-/// the top level or inside its `errorModel`.
 fn is_vaultwarden_cipher_missing(body: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
@@ -1514,8 +1440,6 @@ mod tests {
         let user_key = SymmetricKey::generate_v1()?;
         let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
 
-        // Pre-existing rows in the `default` store vault: a stale mirrored copy of a synced item,
-        // a mirrored item the server no longer has, and a `local` provider row sharing the vault.
         let mut stale = sample_login_item();
         stale.id = "folder-login".to_owned();
         stale.revision_date = "2026-01-01T00:00:00Z".to_owned();
@@ -1542,7 +1466,6 @@ mod tests {
         assert_eq!(report.items_pruned, 1);
         assert_eq!(store.get_sync_meta("user_id")?.as_deref(), Some("u1"));
 
-        // One row per item: stale row was replaced, gone mirror row was pruned, local row kept.
         let rows = store.list_neutral_metadata(None)?;
         let ids: Vec<_> = rows.iter().map(|r| r.item_id.as_str()).collect();
         assert_eq!(ids, ["folder-login", "folder-note", "local-1"]);
@@ -1577,7 +1500,6 @@ mod tests {
         assert!(store.get_neutral_item("default", "local-1")?.is_some());
         assert!(load_cached_item(&store, "local-1")?.is_none());
 
-        // The neutral backup carries every synced row and restores it bit-for-bit.
         let key = BackupKey::RawKey([7; 32]);
         let backup = store.export_neutral_backup(&key)?;
         let restored = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
@@ -1588,7 +1510,6 @@ mod tests {
             load_cached_item(&store, "folder-note")?
         );
 
-        // A second sync of the same state rewrites nothing it should keep.
         let again = BitwardenClient::apply_sync_response_with_user_key(
             &sync,
             &user_key,
@@ -1615,15 +1536,13 @@ mod tests {
             BitwardenItemMeta::from_bytes(&row.provider_meta_bytes)?,
             BitwardenItemMeta::of_item(&item)
         );
-        // Login, URIs with match types, passkeys, custom field types, notes, folder,
-        // organization, collections, cipher type, and revision all survive.
         assert_eq!(
             serde_json::from_slice::<VaultItem>(plaintext.as_slice())?,
-            item
+            item,
+            "Login, URIs with match types, passkeys, custom field types, notes, folder, organization, collections, cipher type, and revision all survive"
         );
         assert_eq!(load_cached_item(&store, &item.id)?, Some(item.clone()));
 
-        // A sync into one store vault never prunes a namesake in another.
         let user_key = SymmetricKey::generate_v1()?;
         let report = BitwardenClient::apply_sync_response_to_vault(
             &folder_sync(&user_key, Vec::new())?,
@@ -1799,7 +1718,6 @@ mod tests {
         let enc = as_wire(encrypt_passkey(&key, &passkey, "2026-12-14T00:00:00.000Z")?);
         assert_eq!(decrypt_passkey(&key, &enc)?, passkey);
 
-        // A passkey that never had an algorithm or curve is written as P-256 ECDSA.
         passkey.key_algorithm = None;
         passkey.key_curve = None;
         let enc = as_wire(encrypt_passkey(&key, &passkey, "2026-12-14T00:00:00.000Z")?);
@@ -1807,7 +1725,6 @@ mod tests {
         assert_eq!(back.key_algorithm.as_deref(), Some("ECDSA"));
         assert_eq!(back.key_curve.as_deref(), Some("P-256"));
 
-        // Bitwarden sends absent values as empty strings, which stay absent.
         let mut blank = enc;
         blank.key_algorithm = String::new();
         blank.key_curve = String::new();
@@ -1874,8 +1791,6 @@ mod tests {
             .await;
         assert!(matches!(blank, Err(BitwardenError::EmptyFolderName)));
 
-        // The client points at a closed port, so reaching the network would surface as
-        // `Http`; the v2 refusal must happen before the folder lookup or creation.
         sync.ciphers = vec![org_cipher("a", "latch: hf", 1)?];
         let v2_user_key = SymmetricKey::generate_v2()?;
         let v2 = client

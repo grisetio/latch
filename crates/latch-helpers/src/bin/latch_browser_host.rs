@@ -1,5 +1,4 @@
-//! `latch-browser-host` — Native Messaging host bridging Chromium/Firefox extensions onto
-//! `latchd`'s full-duplex `browser.sock`.
+#![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 

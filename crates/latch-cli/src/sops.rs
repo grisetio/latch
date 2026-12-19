@@ -1,13 +1,8 @@
-//! In-memory SOPS decryption (`<sops> -d --output-type json`) and JSON flattening for
-//! `latch secret import-sops`. The binary comes from `--sops-bin`, then `SOPS_BIN`, then
-//! `sops` on `PATH`, so alternative SOPS-compatible binaries work without Latch knowing about them.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use zeroize::Zeroize as _;
 
-/// The SOPS binary to run: `explicit`, else `$SOPS_BIN`, else `sops`.
 pub fn resolve_sops_bin(explicit: Option<&Path>, env_value: Option<OsString>) -> PathBuf {
     explicit
         .map(Path::to_path_buf)
@@ -15,8 +10,6 @@ pub fn resolve_sops_bin(explicit: Option<&Path>, env_value: Option<OsString>) ->
         .unwrap_or_else(|| PathBuf::from("sops"))
 }
 
-/// Runs `<sops_bin> -d --output-type json <file>`, capturing plaintext in memory only (zero
-/// temp files) and flattening JSON key-value pairs.
 pub fn decrypt_and_parse_sops_file(
     path: &Path,
     sops_bin: Option<&Path>,
@@ -54,8 +47,6 @@ pub fn decrypt_and_parse_sops_file(
     parsed
 }
 
-/// Parses decrypted SOPS JSON into flattened `(key, value)` string pairs.
-/// Nested JSON objects are flattened with `.` (`parent.child`).
 pub fn parse_sops_json_kv(text: &str) -> Result<Vec<(String, String)>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {

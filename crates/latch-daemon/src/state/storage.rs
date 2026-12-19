@@ -1,10 +1,7 @@
-//! Read both generations of the encrypted store using authenticated row metadata.
 use super::*;
 use latch_bitwarden::BitwardenItemMeta;
 use latch_vault::{LOCAL_PROVIDER_META, NeutralItem, VaultError, decode_row, write_local_row};
 
-// A named primary provider is an alias for the original database vault.
-// Additional named providers without a default flag keep their own rows.
 fn explicit_primary(cfg: &DaemonConfig) -> Option<&str> {
     let backend = cfg.effective_vault_backend();
     cfg.default_provider()
@@ -20,7 +17,6 @@ pub(super) fn canonical_store_vault<'a>(cfg: &DaemonConfig, id: &'a str) -> &'a 
     }
 }
 
-/// Logical provider for an omitted vault ID, before mapping aliases to stored rows.
 pub fn default_vault_id(cfg: &DaemonConfig) -> &str {
     cfg.default_provider()
         .map_or(LEGACY_STORE_VAULT, |provider| provider.entry().0)
@@ -41,8 +37,6 @@ pub(super) fn binding_vault<'a>(cfg: &DaemonConfig, id: Option<&'a str>) -> &'a 
     id.map_or(LEGACY_STORE_VAULT, |id| canonical_store_vault(cfg, id))
 }
 
-// A restored literal row shadowed by a primary alias cannot be selected
-// through that alias. Never advertise it as the primary's credential.
 pub(super) fn visible_store_vault(cfg: &DaemonConfig, vault: &str) -> bool {
     vault != OAUTH_OVERLAY_VAULT && canonical_store_vault(cfg, vault) == vault
 }
@@ -64,8 +58,6 @@ pub(super) fn restrictive_uris(meta: &BitwardenItemMeta) -> bool {
         .any(|mode| !matches!(mode, None | Some(0)))
 }
 
-// Existing policy and signer code uses VaultItem. Only Bitwarden's provider
-// metadata encodes URI match types and custom field types.
 pub(super) fn policy_item(mut item: NeutralItem) -> Result<VaultItem, VaultError> {
     if item.provider_meta == LOCAL_PROVIDER_META {
         item.provider_meta.clear();
@@ -97,8 +89,6 @@ pub(super) fn neutral_summary(item: &NeutralItem) -> VaultItemSummary {
     }
 }
 
-// Keep ordinary default IDs stable. Length-prefix vault IDs to make the pair
-// unambiguous even if a component contains separators or starts with '@'.
 pub(super) fn bound_item_id(vault: &str, id: &str) -> String {
     if vault == LEGACY_STORE_VAULT && !id.starts_with('@') {
         id.to_owned()
@@ -117,8 +107,6 @@ pub(super) fn approval_target(cfg: &DaemonConfig, vault: &str, target: String) -
 }
 
 impl DaemonState {
-    // Both sync paths replace the entire mirror while holding the store lock.
-    // Reconcile just the outstanding rotations before releasing that lock.
     pub(super) fn apply_mirror_sync<T>(
         &self,
         store: &VaultStore,
@@ -129,8 +117,6 @@ impl DaemonState {
         Ok(result)
     }
 
-    /// Import a decrypted item. Preserve Bitwarden-only facts, in particular
-    /// collection scope and restrictive URI match modes, on mirror imports.
     pub fn store_vault_item(&self, item: &VaultItem) -> Result<(), DaemonError> {
         let mirror = item.organization_id.is_some()
             || item.folder_id.is_some()
@@ -180,8 +166,6 @@ impl DaemonState {
     }
 }
 
-// An omitted vault resolves only when the default vault contains the item or a
-// single other vault can be identified.
 pub(super) fn choose_vault<'a>(
     candidates: impl Iterator<Item = &'a str>,
     default_vault: &str,

@@ -1,5 +1,3 @@
-//! Daemon process hardening: disable core dumps, block debugger attachment, and scrub parent env.
-
 use crate::PlatformError;
 
 pub const SENSITIVE_ENV_VARS: &[&str] = &[
@@ -24,11 +22,8 @@ pub const SENSITIVE_ENV_VARS: &[&str] = &[
 
 #[derive(Clone, Debug, Default)]
 pub struct HardeningOptions {
-    /// When true, skips `PT_DENY_ATTACH` / `PR_SET_DUMPABLE` so test runners and debuggers work.
     pub allow_debugger_attach: bool,
-    /// When true, skips scrubbing environment variables (for multi-threaded test processes).
     pub skip_env_scrub: bool,
-    /// Additional environment variable names to remove from the daemon process environment.
     pub extra_env_vars_to_scrub: Vec<String>,
 }
 
@@ -39,9 +34,6 @@ pub struct HardeningReport {
     pub env_vars_scrubbed: usize,
 }
 
-/// Applies OS-level process hardening on daemon startup.
-///
-/// Must be called on the main thread before spawning worker threads unless `skip_env_scrub` is true.
 pub fn harden_process(opts: &HardeningOptions) -> Result<HardeningReport, PlatformError> {
     disable_core_dumps()?;
     let debugger_attach_blocked = if opts.allow_debugger_attach {
@@ -158,7 +150,6 @@ mod tests {
         use rustix::process::{DumpableBehavior, dumpable_behavior, set_dumpable_behavior};
 
         crate::in_subprocess(|| {
-            // Start from a known value so an already hardened runner cannot mask a no-op.
             set_dumpable_behavior(DumpableBehavior::Dumpable)?;
             assert_eq!(dumpable_behavior()?, DumpableBehavior::Dumpable);
             let report = harden_process(&HardeningOptions {
@@ -166,8 +157,11 @@ mod tests {
                 ..HardeningOptions::default()
             })?;
             assert!(report.debugger_attach_blocked);
-            // rustix reads PR_GET_DUMPABLE directly from the kernel.
-            assert_eq!(dumpable_behavior()?, DumpableBehavior::NotDumpable);
+            assert_eq!(
+                dumpable_behavior()?,
+                DumpableBehavior::NotDumpable,
+                "rustix reads PR_GET_DUMPABLE directly from the kernel"
+            );
             Ok(())
         })
     }

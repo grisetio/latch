@@ -1,4 +1,4 @@
-//! `latchd` — standalone agentic secret broker daemon.
+#![forbid(unsafe_code)]
 
 mod alias_providers;
 mod browser;

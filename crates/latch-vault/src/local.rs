@@ -1,9 +1,3 @@
-//! `local` provider: Latch's own XAES-256-GCM SQLite store, with no external dependency.
-//!
-//! New items are v2 rows with a neutral payload. Legacy v1 rows (and v2 rows carrying Bitwarden
-//! cipher metadata) in the same store vault are read through the same API, so a store written by
-//! older Latch versions keeps working when this provider's store vault is `default`.
-
 use crate::error::VaultError;
 use crate::mirror::{self, LOCAL_PROVIDER_META, SharedVaultStore};
 use crate::model::{
@@ -21,14 +15,11 @@ pub struct LocalVaultProvider {
 }
 
 impl LocalVaultProvider {
-    /// A provider whose items live in store vault `id`.
     pub fn new(id: impl Into<String>, store: SharedVaultStore) -> Result<Self, VaultError> {
         let id = id.into();
         Self::with_store_vault(id.clone(), id, store)
     }
 
-    /// A provider registered as `id` whose items live in store vault `store_vault`. Use
-    /// `default` to serve rows written by earlier Latch versions.
     pub fn with_store_vault(
         id: impl Into<String>,
         store_vault: impl Into<String>,
@@ -302,8 +293,10 @@ mod tests {
             assert_eq!(row.provider_meta_bytes, LOCAL_PROVIDER_META);
             assert!(row.browser_fillable);
             assert_eq!(store.list_neutral_metadata(None)?, [row]);
-            // A local neutral row is not a Bitwarden mirror row.
-            assert!(load_cached_item(&store, &created.item_id)?.is_none());
+            assert!(
+                load_cached_item(&store, &created.item_id)?.is_none(),
+                "A local neutral row is not a Bitwarden mirror row"
+            );
             store.export_neutral_backup(&backup_key)?
         };
 
@@ -375,7 +368,6 @@ mod tests {
             "p"
         );
 
-        // New local rows coexist with Bitwarden mirror rows in the same store vault.
         local.create_item(&login_request()).await?;
         assert_eq!(local.list_items().await?.len(), 3);
         assert_eq!(
@@ -432,7 +424,7 @@ mod tests {
         assert_eq!(out.credential_id_b64url, "AQID");
         assert_eq!(out.sign_count, 9);
         let auth = URL_SAFE_NO_PAD.decode(&out.authenticator_data_b64url)?;
-        assert_eq!(auth.get(32), Some(&0x05)); // UP | UV, not backed up
+        assert_eq!(auth.get(32), Some(&0x05));
         let mut signed = auth;
         signed.extend(Sha256::digest(
             URL_SAFE_NO_PAD.decode(&out.client_data_json_b64url)?,

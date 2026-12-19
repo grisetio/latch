@@ -1,6 +1,3 @@
-//! Run-scoped proxy credentials. The registry owns the grants, while idle tunnels
-//! only retain weak references to the grant accepted at CONNECT.
-
 use crate::{CredentialInjection, ProxyError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -29,11 +26,9 @@ pub struct RunBoundRoute {
 
 #[derive(Clone)]
 pub struct EphemeralPlaceholder {
-    /// SHA-256 of the UTF-8 bytes presented by the application.
     pub placeholder_sha256: [u8; 32],
     pub placeholder_raw: SecretString,
     pub cap_id: CapId,
-    /// Service prefix for reverse routes. Forward routes bind by capability and lease.
     pub route_key: String,
     pub slot: InjectionSlot,
     pub lease_token: String,
@@ -50,7 +45,6 @@ impl EphemeralPlaceholder {
 #[derive(Clone)]
 pub struct RunProxyGrant {
     pub run_id: String,
-    /// SHA-256 of the encoded 256-bit token, as presented in the URL or Basic password.
     pub run_token_sha256: [u8; 32],
     pub session_id: String,
     pub caller_uid: u32,
@@ -61,7 +55,6 @@ pub struct RunProxyGrant {
 
 struct Registration {
     grant: Arc<RunProxyGrant>,
-    // Dropping a registration closes all opaque tunnels for exactly this run.
     lifetime: watch::Sender<()>,
 }
 
@@ -137,7 +130,6 @@ impl RunProxyRegistry {
         }
         let digest = CtOutput::<Sha256>::new(Sha256::digest(token.as_bytes()));
         let grants = self.grants.read().ok()?;
-        // Never index or short-circuit on a secret. Ambiguous credentials fail closed.
         let mut matches = grants
             .values()
             .map(|entry| &entry.grant)
@@ -146,7 +138,6 @@ impl RunProxyRegistry {
         matches.next().is_none().then(|| Arc::clone(grant))
     }
 
-    /// Resolve a URI path (without its query) to a grant, service prefix and origin path.
     pub fn lookup_reverse<'a>(
         &self,
         path: &'a str,
@@ -161,8 +152,6 @@ impl RunProxyRegistry {
         Some((grant, prefix, if rest.is_empty() { "/" } else { rest }))
     }
 
-    /// Basic username `latch` is reserved for runs. An invalid run must never fall
-    /// through to ordinary lease authorization or an unguarded tunnel.
     pub fn lookup_proxy_authorization(
         &self,
         headers: &HeaderMap,

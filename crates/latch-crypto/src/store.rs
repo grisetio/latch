@@ -1,5 +1,3 @@
-//! Encrypted local SQLite vault mirror (XAES-256-GCM at rest) and offline encrypted NAS backup.
-
 use crate::kdf::{ARGON2_LIVE_MIN_ITERATIONS, ARGON2_LIVE_MIN_MEMORY_KIB};
 use crate::secret::{SecretBytes, SecretString};
 use crate::{CryptoError, random_bytes, xaes};
@@ -14,8 +12,6 @@ use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const DEFAULT_VAULT: &str = "default";
-/// Provider metadata for historical v1 local items whose plaintext payload is a v1 `VaultItem`
-/// JSON created by Latch's local backend before neutral v2 storage.
 pub const LEGACY_LOCAL_V1_META: &[u8] = br#"{"format":"latch-local-v1"}"#;
 const BACKUP_MAGIC: &[u8; 8] = b"LATCHBK1";
 const BACKUP_MODE_RAW_KEY: u8 = 1;
@@ -43,13 +39,10 @@ pub struct NeutralItemMetadata {
     pub revision_date: String,
     pub kind: String,
     pub browser_fillable: bool,
-    /// Opaque canonical bytes owned by the vault provider (bound verbatim into v2 AAD).
     #[serde(default)]
     pub provider_meta_bytes: Vec<u8>,
 }
 
-// Canonical provider metadata JSON synthesized when projecting pre-existing v1 SQLite rows
-// or historical v1 backups into NeutralItemMetadata, and recognized on Phase-3 v2 projections.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyProviderMetadata {
@@ -79,9 +72,6 @@ enum ItemMetadata {
     V2(NeutralItemMetadata),
 }
 
-/// Returns true when an authenticated v1 record belongs to Latch's pre-v2 local vault writer
-/// rather than a Bitwarden mirror: `local-` ID, no Bitwarden org/folder/collection scope,
-/// login/secure-note cipher type, and no Bitwarden-only URI match types or field types.
 fn is_legacy_local_v1(meta: &StoredItemMetadata, plaintext: &[u8]) -> bool {
     if !meta.item_id.starts_with("local-")
         || meta.org_id.is_some()
@@ -146,9 +136,6 @@ fn is_legacy_local_v1(meta: &StoredItemMetadata, plaintext: &[u8]) -> bool {
         })
 }
 
-/// Returns true when an authenticated v2 record in the default vault is a Phase-3 projection
-/// of a pre-v2 local item (canonical four-field Bitwarden metadata with empty org/folder/collections,
-/// `local-` ID, and a personal local payload).
 fn is_legacy_local_v2(meta: &NeutralItemMetadata, plaintext: &[u8]) -> bool {
     if meta.vault_id != DEFAULT_VAULT || !meta.item_id.starts_with("local-") {
         return false;
@@ -282,7 +269,6 @@ impl Drop for BackupRecord {
     }
 }
 
-/// Encrypted SQLite vault mirror. Never writes plaintext secrets to disk.
 pub struct VaultStore {
     conn: Connection,
     master_key: VaultMasterKey,
@@ -299,9 +285,6 @@ impl VaultStore {
         Self::init(conn, master_key)
     }
 
-    /// Opens (or initializes) a vault store using a passphrase stretched via Argon2id
-    /// (`>= 32 MiB`, `>= 3 iterations`) with a persisted random 16-byte salt and verifies the
-    /// encrypted key-check record before returning.
     pub fn open_with_passphrase(
         path: &Path,
         passphrase: &SecretString,
@@ -315,7 +298,6 @@ impl VaultStore {
         )
     }
 
-    /// Opens (or initializes) a vault store using Argon2id with explicit parameters (for tests).
     pub fn open_with_passphrase_params(
         path: &Path,
         passphrase: &SecretString,
@@ -461,7 +443,6 @@ impl VaultStore {
             }
         }
 
-        // SQLite cannot ALTER a primary key. Rebuild once without touching encrypted bytes.
         if columns.get("vault_id") != Some(&1) || columns.get("item_id") != Some(&2) {
             tx.execute_batch("ALTER TABLE vault_items RENAME TO vault_items_old;")?;
             tx.execute_batch(CREATE_ITEMS)?;
@@ -488,7 +469,6 @@ impl VaultStore {
         Ok(store)
     }
 
-    /// Verifies the stored encrypted key-check sentinel (or creates one on a new vault).
     pub fn verify_or_init_key_check(&self) -> Result<(), CryptoError> {
         if let Some(pt) = self.get_sealed_meta(KEY_CHECK_META_KEY)? {
             if pt.as_slice() != KEY_CHECK_PLAINTEXT {
@@ -496,7 +476,6 @@ impl VaultStore {
             }
             return Ok(());
         }
-        // If items already exist without a key_check record, verify key can decrypt the first item.
         let mut stmt = self.conn.prepare("SELECT * FROM vault_items LIMIT 1")?;
         if let Some(row) = stmt.query([])?.next()? {
             self.decrypt_row(row)?;
@@ -505,8 +484,6 @@ impl VaultStore {
         Ok(())
     }
 
-    /// Encrypts arbitrary sensitive metadata (e.g., key-check sentinel or sync credentials)
-    /// under `self.master_key` using XAES-256-GCM with key-bound AAD.
     pub fn set_sealed_meta(&self, key: &str, plaintext: &[u8]) -> Result<(), CryptoError> {
         let nonce = random_bytes::<24>()?;
         let aad = format!("latch-meta-v1\0{key}");
@@ -520,7 +497,6 @@ impl VaultStore {
         self.set_sync_meta(key, &encoded)
     }
 
-    /// Decrypts sensitive metadata previously written via `set_sealed_meta`.
     pub fn get_sealed_meta(&self, key: &str) -> Result<Option<SecretBytes>, CryptoError> {
         let Some(encoded) = self.get_sync_meta(key)? else {
             return Ok(None);
@@ -560,8 +536,6 @@ impl VaultStore {
     }
 
     fn build_v2_aad(meta: &NeutralItemMetadata) -> Result<Vec<u8>, CryptoError> {
-        // NUL separates text fields. Letting it occur within a field would make
-        // different (item, vault) pairs authenticate under the same byte string.
         if [
             &meta.item_id,
             &meta.vault_id,
@@ -660,8 +634,6 @@ impl VaultStore {
         let provider_meta_bytes: Vec<u8> = row.get("provider_meta_bytes")?;
         match row.get::<_, i64>("aad_version")? {
             1 => {
-                // These columns did not exist in v1. Never trust a new vault binding
-                // or provider data unless the record was authenticated under v2.
                 if vault_id != DEFAULT_VAULT || kind != "login" || !provider_meta_bytes.is_empty() {
                     return Err(CryptoError::AuthenticationFailed);
                 }
@@ -674,7 +646,6 @@ impl VaultStore {
                     browser_fillable,
                     cipher_type: row.get("cipher_type")?,
                 };
-                // Authenticate the verbatim JSON (including whitespace) before parsing it.
                 let collections = row
                     .get_ref("collection_ids_json")?
                     .as_str()
@@ -724,7 +695,6 @@ impl VaultStore {
         Ok(Some((meta.into_neutral(plaintext.as_slice())?, plaintext)))
     }
 
-    // One SQLite snapshot per list/export. Authenticate before exposing any policy metadata.
     fn visit_items(
         &self,
         vault_id: Option<&str>,
@@ -787,7 +757,6 @@ impl VaultStore {
         Ok(pruned)
     }
 
-    /// Emit a v2 LATCHBK1 snapshot of all vaults, including projected pre-existing v1 records.
     pub fn export_neutral_backup(&self, recovery: &BackupKey) -> Result<Vec<u8>, CryptoError> {
         let mut items = Vec::new();
         self.visit_items(None, |meta, plaintext| {
@@ -859,7 +828,6 @@ impl VaultStore {
         self.import_backup(backup_bytes, recovery)
     }
 
-    /// Authenticate and atomically restore a v1 or v2 LATCHBK1 snapshot.
     pub fn import_backup(
         &self,
         backup_bytes: &[u8],
@@ -1044,7 +1012,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("v1.sqlite");
         let key = VaultMasterKey::from_bytes([7; 32]);
-        // Nonce and ciphertext produced by the pre-migration binary, independent of both AAD builders.
         let nonce = hex::decode("7145C37A56957579DC942CBBDE4FA62096F75F26CD5CC0C1")?;
         let ciphertext =
             hex::decode("64DB50AC06D14A0F9DD1F70E34EDDFDFFEDD85385C4D43713B520973AB32")?;
@@ -1095,7 +1062,6 @@ mod tests {
         store.put_neutral_item(&other, b"other vault")?;
         drop(store);
 
-        // Reopen and verify both the untouched v1 row and new v2 row read cleanly.
         let store = VaultStore::open_file(&path, key)?;
         assert_eq!(
             store.get_neutral_item("default", "shared")?,
@@ -1107,7 +1073,6 @@ mod tests {
         );
         assert_eq!(store.list_neutral_metadata(None)?.len(), 2);
 
-        // Tampering with verbatim JSON whitespace in a v1 row must fail AAD authentication.
         store.conn.execute(
             r#"UPDATE vault_items SET collection_ids_json = '[ "one", "two" ]' WHERE vault_id = 'default' AND item_id = 'shared'"#,
             [],
@@ -1116,7 +1081,6 @@ mod tests {
             store.get_neutral_item("default", "shared"),
             Err(CryptoError::AuthenticationFailed)
         ));
-        // Moving a v1 row to another vault_id must also fail authentication.
         store.conn.execute(
             r#"UPDATE vault_items SET collection_ids_json = '["one","two"]', vault_id = 'moved' WHERE vault_id = 'default' AND item_id = 'shared'"#,
             [],
@@ -1231,7 +1195,6 @@ mod tests {
 
     #[test]
     fn restores_historical_v1_latchbk1_as_neutral_v2_rows() -> TestResult {
-        // Captured from the historical v1 exporter using the same fixture as the v1 SQLite test.
         let old_backup = STANDARD.decode(concat!(
             "TEFUQ0hCSzEB9aeZQiT7s2Gr6eEDXD3DjaZvJDOXbTQjR8FFOn0lxpcxcjfSW3ZHtpA5bG1Sv1am1/2BVFNz5b2P",
             "ZlRCCIYl1m/3h1I6mQsiMEXxBFtkc+6N+gwoRg7ejcUmM21s90nsjzXSxnFY9GWpMXPnucu2aflErs8zDJmNa/7F",
@@ -1258,7 +1221,6 @@ mod tests {
         )?;
         assert_eq!(aad_version, 2);
 
-        // Construct historical format_version: 1 backups in both raw-key and passphrase modes.
         let note_meta = StoredItemMetadata {
             item_id: "hist-note".into(),
             revision_date: "2025-06-01T00:00:00Z".into(),
@@ -1319,7 +1281,6 @@ mod tests {
             );
         }
 
-        // Wrong passphrase must reject a historical v1 passphrase backup.
         let passphrase_blob = make_v1_backup(vec![(legacy(), b"legacy payload")], &keys[1])?;
         let wrong_key = BackupKey::Passphrase {
             passphrase: SecretString::from("wrong-passphrase"),
@@ -1354,7 +1315,6 @@ mod tests {
         store.put_neutral_item(&default_meta, secret_json)?;
         store.put_neutral_item(&neutral("work", "shared"), b"work payload")?;
 
-        // Plaintext secrets must never appear in the SQLite file on disk.
         let disk_bytes = std::fs::read(&db_path)?;
         let needle = b"SUPER_SECRET_PASSWORD_XYZ_999";
         assert!(!disk_bytes.windows(needle.len()).any(|w| w == needle));
@@ -1457,13 +1417,11 @@ mod tests {
         let good = SecretString::from("correct-horse-battery-staple");
         let bad = SecretString::from("wrong-passphrase");
 
-        // Initialize with passphrase (fast params for unit test speed; live API uses 32 MiB/3 iters)
         {
             let store = VaultStore::open_with_passphrase_params(&db_path, &good, 1024, 1, 1)?;
             store.set_sealed_meta("test_secret", b"top-secret-value")?;
         }
 
-        // Reopen with correct passphrase succeeds and decrypts sealed metadata
         {
             let store = VaultStore::open_with_passphrase_params(&db_path, &good, 1024, 1, 1)?;
             let val = store
@@ -1472,17 +1430,27 @@ mod tests {
             assert_eq!(val.as_slice(), b"top-secret-value");
         }
 
-        // Wrong passphrase fails BEFORE returning a store
-        assert!(matches!(
-            VaultStore::open_with_passphrase_params(&db_path, &bad, 1024, 1, 1),
-            Err(CryptoError::AuthenticationFailed)
-        ));
+        assert!(
+            matches!(
+                VaultStore::open_with_passphrase_params(&db_path, &bad, 1024, 1, 1),
+                Err(CryptoError::AuthenticationFailed)
+            ),
+            "Wrong passphrase fails BEFORE returning a store"
+        );
 
-        // Empty passphrase is always rejected
-        assert!(matches!(
-            VaultStore::open_with_passphrase_params(&db_path, &SecretString::from(""), 1024, 1, 1),
-            Err(CryptoError::Kdf(_))
-        ));
+        assert!(
+            matches!(
+                VaultStore::open_with_passphrase_params(
+                    &db_path,
+                    &SecretString::from(""),
+                    1024,
+                    1,
+                    1
+                ),
+                Err(CryptoError::Kdf(_))
+            ),
+            "Empty passphrase is always rejected"
+        );
         Ok(())
     }
 
@@ -1524,7 +1492,6 @@ mod tests {
             browser_fillable: true,
             cipher_type: 1,
         };
-        // Seed pre-existing aad_version=1 rows directly in a v1 schema database.
         {
             let conn = Connection::open(&path)?;
             conn.execute_batch(
@@ -1575,7 +1542,6 @@ mod tests {
             Some(LEGACY_LOCAL_V1_META)
         );
 
-        // Also check historical v1 backup restore converts local items to LEGACY_LOCAL_V1_META.
         let backup_key = BackupKey::RawKey([3; 32]);
         let snapshot = serde_json::to_vec(&serde_json::json!({
             "format_version": 1,
@@ -1603,8 +1569,6 @@ mod tests {
             Some(LEGACY_LOCAL_V1_META.to_vec())
         );
 
-        // Phase-3 v2 backup projections (format_version=2 with four-field Bitwarden metadata)
-        // also preserve local ownership while keeping restrictive-match rows as mirror rows.
         let bw_meta = serde_json::to_vec(&LegacyProviderMetadata {
             org_id: None,
             folder_id: None,

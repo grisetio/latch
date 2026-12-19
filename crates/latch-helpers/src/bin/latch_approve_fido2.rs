@@ -1,5 +1,4 @@
-//! `latch-approve-fido2` — standalone FIDO2/CTAP2 local hardware approver speaking
-//! Latch's `latch-approval-v1` NDJSON stdio protocol.
+#![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 

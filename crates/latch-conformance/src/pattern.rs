@@ -1,5 +1,3 @@
-//! Thompson construction for the regular subset of ECMAScript patterns used by
-//! the schemas. The active set visits each state at most once per input position.
 use crate::Result;
 use std::iter::Peekable;
 use std::str::Chars;
@@ -272,7 +270,6 @@ impl Pattern {
         let mut active = Vec::new();
         let mut next = Vec::new();
         for (pos, c) in text.chars().map(Some).chain([None]).enumerate() {
-            // JSON Schema patterns are searches unless explicitly anchored.
             active.push(self.start);
             while let Some(i) = active.pop() {
                 if seen[i] == pos {
@@ -305,8 +302,6 @@ impl Pattern {
     }
 }
 
-// Reflection needs a matching string even when a schema author changes a
-// range or length. Walk the compiled graph once to find an accepting path.
 #[cfg(test)]
 impl Pattern {
     pub(crate) fn example(&self) -> Result<String> {

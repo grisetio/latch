@@ -1,10 +1,3 @@
-//! Wire and approval-signature compatibility vectors for `latch-protocol`.
-//!
-//! Every vector is self-contained: keys come from fixed public test scalars, and payloads and
-//! signatures are built here (P-256 ECDSA signing is deterministic per RFC 6979). Key IDs, SPKI
-//! encodings, and comparison codes are pinned to values computed by an independent
-//! implementation.
-
 use latch_protocol::approval::{
     ApprovalResponse, CapabilityApprovalPayload, CapabilityApprovalSpec, EnrolledKey, HostInfo,
     KeyFile, LATCH_CAPABILITY_CONTEXT, WebauthnAssertion, WebauthnBinding,
@@ -39,8 +32,6 @@ use std::collections::BTreeMap;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// A domain context Latch never signs under; signatures made with it must not verify as
-/// capability approvals, and capability signatures must not verify under it.
 const FOREIGN_CONTEXT: &[u8] = b"other-context-v1\0";
 
 const USER: &str = "alice";
@@ -53,8 +44,6 @@ const ISSUED_AT: i64 = 1_793_318_400;
 const EXPIRES_AT: i64 = 1_793_318_500;
 const NOW: i64 = 1_793_318_410;
 
-/// TEST KEYS ONLY: each private scalar is one byte repeated 32 times, so they are public.
-/// `(scalar byte, SPKI DER base64url, keyId, comparison code)`, computed independently.
 const PINNED_KEYS: [(u8, &str, &str, &str); 4] = [
     (
         0x11,
@@ -125,7 +114,6 @@ impl TestKey {
         }
     }
 
-    /// Enrolls through the production key-file parser, so binding validation is exercised too.
     fn enrolled(&self, webauthn: Option<WebauthnBinding>) -> BoxResult<EnrolledKey> {
         let file = self.key_file(webauthn);
         parse_key_file(
@@ -150,8 +138,6 @@ impl TestKey {
     }
 }
 
-/// The four pinned test keys: an `es256` device, an unenrolled device, a second `es256` device,
-/// and a WebAuthn passkey bound to [`RP_ID`] / [`ORIGIN`].
 struct Keys {
     device: TestKey,
     other: TestKey,
@@ -263,7 +249,6 @@ fn capability_payload_parse_vectors() -> TestResult {
     let base = payload(&keys)?;
     let canonical = String::from_utf8(base.to_canonical_bytes()?)?;
 
-    // Hostile display text survives canonical encoding unchanged.
     let mut hostile = base.clone();
     hostile.session_id = "session-\u{202e}evil".to_owned();
     hostile.capability.id = CapId::new("deploy.app.token")?;
@@ -343,7 +328,6 @@ fn es256_verify_vectors_match() -> TestResult {
     let device_only = vec![keys.device.enrolled(None)?];
     let ok = keys.device.es256(LATCH_CAPABILITY_CONTEXT, &canonical);
 
-    // Verification accepts both low-S and high-S encodings of the same signature.
     let (low_s, high_s) = {
         let der = b64::decode(&ok.signature).ok_or("bad signature")?;
         let signature = Signature::from_der(&der)?;
@@ -380,7 +364,6 @@ fn es256_verify_vectors_match() -> TestResult {
         f(&mut response);
         response
     };
-    // (name, signed payload, response, enrolled keys, now, expected outcome)
     type Case<'a> = (
         &'a str,
         &'a [u8],
@@ -516,7 +499,6 @@ fn es256_verify_vectors_match() -> TestResult {
             NOW,
             "unsupported_alg",
         ),
-        // Contract error order: unsupported_alg -> unknown_key -> expired -> bad_signature.
         (
             "order_alg_before_key_and_expiry",
             &canonical,
@@ -555,7 +537,6 @@ fn es256_verify_vectors_match() -> TestResult {
     Ok(())
 }
 
-/// Builds one WebAuthn assertion over `payload` the way a browser and authenticator would.
 struct Assertion<'a> {
     signer: &'a TestKey,
     context: &'a [u8],
@@ -631,7 +612,6 @@ fn webauthn_verify_vectors_match() -> TestResult {
     let passkey_id = keys.passkey.key_id.as_str();
     let base = || Assertion::new(&keys.passkey, &canonical);
 
-    // (name, response, now, expected verify outcome, expected WebAuthn failure step)
     let mut cases: Vec<(&str, ApprovalResponse, i64, &str, Option<&str>)> = vec![
         ("ok", base().response(passkey_id)?, NOW, "ok", None),
         (
@@ -866,7 +846,6 @@ fn capability_approval_canonical_roundtrip_and_domain_separation() -> TestResult
         CapabilityApprovalPayload::from_canonical_bytes(&canonical)?,
         payload
     );
-    // Non-canonical whitespace must be rejected.
     let pretty = serde_json::to_vec_pretty(&payload)?;
     assert!(CapabilityApprovalPayload::from_canonical_bytes(&pretty).is_err());
 
@@ -884,7 +863,6 @@ fn capability_approval_canonical_roundtrip_and_domain_separation() -> TestResult
         Ok(keys.device.key_id.clone())
     );
 
-    // A `latch-capability-v1\0` signature MUST fail under a foreign context.
     assert_eq!(
         verify_with_context(
             FOREIGN_CONTEXT,
@@ -897,11 +875,10 @@ fn capability_approval_canonical_roundtrip_and_domain_separation() -> TestResult
         )
         .err()
         .map(|e| e.as_str()),
-        Some("bad_signature")
+        Some("bad_signature"),
+        "A `latch-capability-v1\\0` signature MUST fail under a foreign context"
     );
 
-    // A foreign-context signature MUST fail under `latch-capability-v1\0`, even though it
-    // verifies under its own context.
     let foreign_resp = keys.device.es256(FOREIGN_CONTEXT, &canonical);
     assert_eq!(
         verify_with_context(
@@ -937,7 +914,6 @@ fn key_files_parse_and_reject_inconsistent_bindings() -> TestResult {
     assert!(keys.passkey.enrolled(Some(Keys::binding())).is_ok());
     let file_name = format!("{}.json", keys.passkey.key_id);
 
-    // An origin outside the RP ID, or an es256 key carrying a WebAuthn binding, is rejected.
     let outside = WebauthnBinding {
         origin: "https://approve.other.test".to_owned(),
         ..Keys::binding()
@@ -948,7 +924,6 @@ fn key_files_parse_and_reject_inconsistent_bindings() -> TestResult {
     mixed.alg = "es256".to_owned();
     assert!(parse_key_file(&file_name, &serde_json::to_vec(&mixed)?).is_none());
 
-    // A key file whose keyId does not match its public key is rejected.
     let mut swapped = keys.device.key_file(None);
     swapped.public_key = keys.other.spki_b64.clone();
     let swapped_name = format!("{}.json", keys.device.key_id);
@@ -964,11 +939,9 @@ fn load_keys_dir_parses_valid_and_skips_mismatched_files() -> TestResult {
     let valid_path = tmp.path().join(format!("{}.json", key_file.key_id));
     std::fs::write(&valid_path, serde_json::to_vec(&key_file)?)?;
 
-    // Wrong filename must be skipped
     let mismatched_path = tmp.path().join(format!("{}.json", keys.other.key_id));
     std::fs::write(&mismatched_path, serde_json::to_vec(&key_file)?)?;
 
-    // Hidden file must be skipped
     std::fs::write(tmp.path().join(".hidden.json"), b"{}")?;
 
     let loaded = load_keys_dir(tmp.path())?;
@@ -1013,7 +986,6 @@ fn alias_provider_onboard_round_trip_redacts_otp_and_inputs() -> TestResult {
         assert!(!debug.contains("synthetic input value"));
     }
 
-    // The retired `onboard_duckduckgo` op is rejected, and `provider_kind` has no default.
     for rejected in [
         r#"{"v":1,"id":"ddg","op":"onboard_duckduckgo","username":"test_user","otp":"synthetic passphrase"}"#,
         r#"{"v":1,"id":"ddg","op":"alias_provider_onboard","username":"test_user","otp":"synthetic passphrase"}"#,
@@ -1271,7 +1243,6 @@ fn standard_wire_examples_roundtrip_exactly() -> TestResult {
         AdminEnvelope, AdminRequest, CookieReadResponse, ResolveFillResponse, SignPasskeyResponse,
     };
 
-    // `origin.list` request & response
     let list_req_json = r#"{"v":1,"id":"req-1","op":"origin.list","origin":"https://example.com","frame_origin":"https://example.com","session_id":"sess-1"}"#;
     let parsed_list: BrowserRequest = decode_ndjson_line(list_req_json)?;
     assert!(matches!(parsed_list, BrowserRequest::ListForOrigin(_)));
@@ -1281,7 +1252,6 @@ fn standard_wire_examples_roundtrip_exactly() -> TestResult {
     let parsed_list_resp: ListForOriginResponse = decode_ndjson_line(list_resp_json)?;
     assert_eq!(parsed_list_resp.items.len(), 1);
 
-    // `fill.resolve` request, success, and failure
     let fill_req_json = r#"{"v":1,"id":"req-2","op":"fill.resolve","origin":"https://example.com","frame_origin":"https://example.com","form_action_origin":"https://example.com","item_id":"bw-uuid","fields":["username","password","totp"],"purpose":"sign in to download invoice","session_id":"agent-session-id","tab_id":"tab-1","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#;
     let parsed_fill_req: BrowserRequest = decode_ndjson_line(fill_req_json)?;
     assert!(matches!(parsed_fill_req, BrowserRequest::ResolveFill(_)));
@@ -1295,7 +1265,6 @@ fn standard_wire_examples_roundtrip_exactly() -> TestResult {
     let parsed_fill_err: ResolveFillResponse = decode_ndjson_line(fill_err_json)?;
     assert!(matches!(parsed_fill_err, ResolveFillResponse::Err(_)));
 
-    // passkey.sign request & response (the broker signs; no private key crosses the socket)
     let pk_req_json = r#"{"v":1,"id":"req-3","op":"passkey.sign","origin":"https://example.com","frame_origin":"https://example.com","rp_id":"example.com","item_id":"bw-uuid","challenge_b64url":"Y2hhbGxlbmdl","purpose":"sign in","session_id":"s","nonce":"n"}"#;
     let parsed_pk_req: BrowserRequest = decode_ndjson_line(pk_req_json)?;
     assert!(matches!(parsed_pk_req, BrowserRequest::SignPasskey(_)));
@@ -1305,7 +1274,6 @@ fn standard_wire_examples_roundtrip_exactly() -> TestResult {
     assert!(matches!(parsed_pk_ok, SignPasskeyResponse::Ok(_)));
     assert!(!format!("{parsed_pk_ok:?}").contains("BAUG"));
 
-    // Cookie read request & response
     let cookie_req_json = r#"{"v":1,"id":"req-4","op":"session.read_cookies","domain":"example.com","allowed_cookie_names":["sid"]}"#;
     let parsed_cookie_req: BrowserRequest = decode_ndjson_line(cookie_req_json)?;
     assert!(matches!(
@@ -1319,7 +1287,6 @@ fn standard_wire_examples_roundtrip_exactly() -> TestResult {
     assert!(matches!(parsed_cookie_ok, CookieReadResponse::Ok(_)));
     assert!(!format!("{parsed_cookie_ok:?}").contains("cookie-secret-val"));
 
-    // Agent & Admin socket envelopes
     let agent_env = AgentEnvelope {
         v: 1,
         id: "a-1".to_owned(),
@@ -1341,7 +1308,6 @@ fn standard_wire_examples_roundtrip_exactly() -> TestResult {
     Ok(())
 }
 
-/// Re-encode `value` and compare it to `expected` as JSON values, so key order is irrelevant.
 fn assert_wire_eq<T: serde::Serialize>(value: &T, expected: &str) -> TestResult {
     let line = encode_ndjson_line(value)?;
     let actual: serde_json::Value = serde_json::from_str(&line)?;
@@ -1350,7 +1316,6 @@ fn assert_wire_eq<T: serde::Serialize>(value: &T, expected: &str) -> TestResult 
     Ok(())
 }
 
-/// Released-secret delivery fields of a `run_open` request; every other field takes its default.
 #[derive(Default)]
 struct RunOpenDelivery {
     cap_ids: Vec<CapId>,
@@ -1385,7 +1350,6 @@ impl RunOpenDelivery {
     }
 }
 
-/// The retired per-source exec ops must not decode on the agent socket.
 fn assert_agent_line_rejected(line: &str) {
     assert!(
         decode_ndjson_line::<AgentEnvelope>(line).is_err(),
@@ -1395,7 +1359,6 @@ fn assert_agent_line_rejected(line: &str) {
 
 #[test]
 fn browser_v1_extensions_are_backward_compatible() -> TestResult {
-    // A minimal origin.list request (no `fields`) parses, and re-encodes without new keys.
     let list_req_json = r#"{"v":1,"id":"req-1","op":"origin.list","origin":"https://example.com","frame_origin":"https://example.com","session_id":"sess-1"}"#;
     let parsed: BrowserRequest = decode_ndjson_line(list_req_json)?;
     let BrowserRequest::ListForOrigin(list_req) = &parsed else {
@@ -1406,7 +1369,6 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
     assert_eq!(list_req.rp_id, None);
     assert_wire_eq(&parsed, list_req_json)?;
 
-    // Populated `fields` round-trips.
     let list_req_new = ListForOriginRequest {
         fields: vec!["username".to_owned(), "password".to_owned()],
         ..list_req.clone()
@@ -1418,7 +1380,6 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
         BrowserRequest::ListForOrigin(list_req_new)
     );
 
-    // A populated passkey `rp_id` filter round-trips.
     let list_req_rp = BrowserRequest::ListForOrigin(ListForOriginRequest {
         rp_id: Some("example.com".to_owned()),
         ..list_req.clone()
@@ -1430,14 +1391,12 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
     let line = encode_ndjson_line(&list_req_rp)?;
     assert_eq!(decode_ndjson_line::<BrowserRequest>(&line)?, list_req_rp);
 
-    // Unknown future keys are still tolerated (no deny_unknown_fields).
     let future_json = r#"{"v":1,"id":"req-1","op":"origin.list","origin":"https://example.com","frame_origin":"https://example.com","session_id":"sess-1","future_key":true}"#;
     assert!(matches!(
         decode_ndjson_line::<BrowserRequest>(future_json)?,
         BrowserRequest::ListForOrigin(_)
     ));
 
-    // Legacy item summary parses with all metadata absent and re-encodes identically.
     let legacy_item_json = r#"{"item_id":"bw-uuid","name":"Example","origin":"https://example.com","fields":["username","password","totp"],"has_passkey":false,"requires_approval":true}"#;
     let legacy_item: OriginItemSummary = serde_json::from_str(legacy_item_json)?;
     assert_eq!(legacy_item.match_kind, None);
@@ -1453,7 +1412,6 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
     let legacy_resp: ListForOriginResponse = decode_ndjson_line(&legacy_resp_json)?;
     assert_eq!(legacy_resp.items, vec![legacy_item.clone()]);
 
-    // Populated metadata round-trips.
     let item = OriginItemSummary {
         match_kind: Some("parent".to_owned()),
         saved_host: Some("login.example.com".to_owned()),
@@ -1468,7 +1426,6 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
     let item_line = encode_ndjson_line(&item)?;
     assert_eq!(decode_ndjson_line::<OriginItemSummary>(&item_line)?, item);
 
-    // A vault-qualified item with RP-tagged passkeys round-trips next to the legacy ID list.
     let passkey_item = OriginItemSummary {
         has_passkey: true,
         passkey_credential_ids: vec!["AAEC".to_owned()],
@@ -1488,10 +1445,11 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
         decode_ndjson_line::<OriginItemSummary>(&item_line)?,
         passkey_item
     );
-    // A passkey summary missing its `rp_id` is malformed.
-    assert!(serde_json::from_str::<OriginPasskeySummary>(r#"{"credential_id":"AAEC"}"#).is_err());
+    assert!(
+        serde_json::from_str::<OriginPasskeySummary>(r#"{"credential_id":"AAEC"}"#).is_err(),
+        "A passkey summary missing its `rp_id` is malformed"
+    );
 
-    // A fill.resolve request without a wait re-encodes identically, and a wait round-trips.
     let fill_req_json = r#"{"v":1,"id":"req-2","op":"fill.resolve","origin":"https://example.com","frame_origin":"https://example.com","form_action_origin":"https://example.com","item_id":"bw-uuid","fields":["username","password"],"purpose":"sign in","session_id":"s","tab_id":"tab-1","nonce":"n"}"#;
     let parsed: BrowserRequest = decode_ndjson_line(fill_req_json)?;
     let BrowserRequest::ResolveFill(fill_req) = &parsed else {
@@ -1513,7 +1471,6 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
         BrowserRequest::ResolveFill(fill_req_new)
     );
 
-    // passkey.sign: an absent wait re-encodes without the key, a set wait round-trips.
     let pk_req_json = r#"{"v":1,"id":"req-3","op":"passkey.sign","origin":"https://example.com","frame_origin":"https://example.com","rp_id":"example.com","item_id":"bw-uuid","challenge_b64url":"Y2g","user_verification":"preferred","purpose":"sign in","session_id":"s","nonce":"n"}"#;
     let parsed: BrowserRequest = decode_ndjson_line(pk_req_json)?;
     let BrowserRequest::SignPasskey(pk_req) = &parsed else {
@@ -1539,7 +1496,6 @@ fn browser_v1_extensions_are_backward_compatible() -> TestResult {
 
 #[test]
 fn agent_v1_extensions_are_backward_compatible() -> TestResult {
-    // Legacy status payload (no last_sync_unix) parses and re-encodes identically.
     let status_json = r#"{"v":1,"id":"a-1","code":"ok","payload":{"kind":"status","locked":false,"active_leases":2,"reverse_proxy_addr":"127.0.0.1:7777"}}"#;
     let status: AgentResponse = decode_ndjson_line(status_json)?;
     let Some(AgentResponsePayload::Status { last_sync_unix, .. }) = &status.payload else {
@@ -1548,7 +1504,6 @@ fn agent_v1_extensions_are_backward_compatible() -> TestResult {
     assert_eq!(*last_sync_unix, None);
     assert_wire_eq(&status, status_json)?;
 
-    // Populated last_sync_unix round-trips.
     let status_new = AgentResponse {
         payload: Some(AgentResponsePayload::Status {
             locked: false,
@@ -1568,7 +1523,6 @@ fn agent_v1_extensions_are_backward_compatible() -> TestResult {
     let line = encode_ndjson_line(&status_new)?;
     assert_eq!(decode_ndjson_line::<AgentResponse>(&line)?, status_new);
 
-    // list_origin_logins: minimal request defaults fields/refresh, and empty fields are omitted.
     let minimal_json = r#"{"v":1,"id":"a-2","session_id":"thread-1","op":"list_origin_logins","origin":"https://example.com"}"#;
     let minimal: AgentEnvelope = decode_ndjson_line(minimal_json)?;
     assert_eq!(
@@ -1599,7 +1553,6 @@ fn agent_v1_extensions_are_backward_compatible() -> TestResult {
     let line = encode_ndjson_line(&full)?;
     assert_eq!(decode_ndjson_line::<AgentEnvelope>(&line)?, full);
 
-    // origin_logins response round-trips with value-free item summaries.
     let logins = AgentResponse {
         v: 1,
         id: "a-2".to_owned(),
@@ -1636,7 +1589,6 @@ fn agent_v1_extensions_are_backward_compatible() -> TestResult {
 
 #[test]
 fn browser_capture_messages_roundtrip_and_redact() -> TestResult {
-    // capture.check request and both response shapes.
     let check_json = r#"{"op":"capture.check","v":1,"id":"c-1","origin":"https://example.com","frame_origin":"https://example.com","session_id":"thread-1"}"#;
     let check: BrowserRequest = decode_ndjson_line(check_json)?;
     assert_eq!(
@@ -1675,7 +1627,6 @@ fn browser_capture_messages_roundtrip_and_redact() -> TestResult {
     assert_eq!(*code, FillFailureCode::OriginMismatch);
     assert_wire_eq(&check_err, check_err_json)?;
 
-    // capture.submit request: label is optional, value never appears in Debug.
     let secret_json = r#"{"op":"capture.submit","v":1,"id":"c-2","origin":"https://example.com","frame_origin":"https://example.com","session_id":"thread-1","tab_id":"tab-9","value":"hunter2-capture"}"#;
     let secret: BrowserRequest = decode_ndjson_line(secret_json)?;
     let BrowserRequest::CaptureSecret(secret_req) = &secret else {
@@ -1705,7 +1656,6 @@ fn browser_capture_messages_roundtrip_and_redact() -> TestResult {
         assert!(debug.contains("tab-9"));
     }
 
-    // capture.submit responses carry metadata only.
     let secret_ok = CaptureSecretResponse::Ok(CaptureSecretSuccess {
         v: 1,
         id: "c-2".to_owned(),
@@ -1755,7 +1705,6 @@ fn run_opened_exec_env_stdin_secret_is_optional_and_redacted() -> TestResult {
         })),
     };
 
-    // An exec_env without stdin_secret parses and re-encodes identically.
     let env_only_json = r#"{"v":1,"id":"a-1","code":"ok","payload":{"kind":"run_opened","run_id":"run-1","mode":"base_url","env":{},"exec_env":{"env":{"TOKEN":"tok-env"},"scrub_values":["tok-env"]}}}"#;
     let env_only: AgentResponse = decode_ndjson_line(env_only_json)?;
     let Some(AgentResponsePayload::RunOpened(opened)) = &env_only.payload else {
@@ -1788,12 +1737,11 @@ fn run_opened_exec_env_stdin_secret_is_optional_and_redacted() -> TestResult {
     let line = encode_ndjson_line(&resp)?;
     assert_eq!(decode_ndjson_line::<AgentResponse>(&line)?, resp);
 
-    // The retired standalone `exec_env` response payload no longer decodes.
     assert!(
         decode_ndjson_line::<AgentResponse>(
             r#"{"v":1,"id":"a-1","code":"ok","payload":{"kind":"exec_env","env":{"TOKEN":"tok-env"},"scrub_values":["tok-env"]}}"#,
         )
-        .is_err()
+        .is_err(), "The retired standalone `exec_env` response payload no longer decodes"
     );
     Ok(())
 }
@@ -1882,7 +1830,6 @@ fn agent_capture_ops_roundtrip() -> TestResult {
         assert_eq!(&decode_ndjson_line::<AgentEnvelope>(wire)?, req);
     }
 
-    // Minimal wire forms default the bool flags.
     let minimal_exec = r#"{"v":1,"id":"a-7","session_id":"thread-1","op":"run_open","cap_ids":[],"capture_id":"cap-1","command":["env"]}"#;
     let parsed: AgentEnvelope = decode_ndjson_line(minimal_exec)?;
     assert_eq!(
@@ -2201,14 +2148,13 @@ fn agent_generate_ops_roundtrip() -> TestResult {
     for (req, wire) in &cases {
         assert_wire_eq(req, wire)?;
         assert_eq!(&decode_ndjson_line::<AgentEnvelope>(wire)?, req);
-        // The envelope owns the session id; it appears exactly once on the wire.
         assert_eq!(
             encode_ndjson_line(req)?.matches("\"session_id\"").count(),
-            1
+            1,
+            "The envelope owns the session id; it appears exactly once on the wire"
         );
     }
 
-    // Minimal generate_login defaults the identifier slot and capture flag.
     let minimal = r#"{"v":1,"id":"g-14","session_id":"thread-1","op":"generate_login","origin":"https://example.com","name":"n"}"#;
     let parsed: AgentEnvelope = decode_ndjson_line(minimal)?;
     assert!(matches!(
@@ -2350,22 +2296,18 @@ fn agent_generate_ops_roundtrip() -> TestResult {
 fn generate_specs_reject_unknown_and_misspelled_fields() -> TestResult {
     let prefix = r#"{"v":1,"id":"g-1","session_id":"thread-1","op":"generate_login","origin":"https://example.com","name":"n","#;
     let rejected = [
-        // Typo inside a newtype-tagged variant's struct.
         r#""password":{"mode":"random","lenght":30}}"#,
         r#""password":{"mode":"passphrase","word":6}}"#,
-        // Unknown field on struct variants.
         r#""password":{"mode":"preset","preset":"strong","length":30}}"#,
         r#""username":{"mode":"literal","value":"otter","extra":1}}"#,
         r#""username":{"mode":"words","maxlen":10}}"#,
         r#""username":{"mode":"handle","len":8}}"#,
         r#""email":{"mode":"provider","provder":"addy"}}"#,
         r#""email":{"mode":"literal","value":"a@b.c","domain":"b.c"}}"#,
-        // Unknown modes and enum values.
         r#""password":{"mode":"bytes","encoding":"hex"}}"#,
         r#""password":{"mode":"preset","preset":"token"}}"#,
         r#""password":{"mode":"passphrase","capitalize":"upper"}}"#,
         r#""login_with":"phone"}"#,
-        // Missing mode tag.
         r#""password":{"length":30}}"#,
     ];
     for tail in rejected {
@@ -2392,7 +2334,6 @@ fn generate_specs_reject_unknown_and_misspelled_fields() -> TestResult {
         );
     }
 
-    // The same specs without the typos are accepted.
     let ok = format!(r#"{prefix}"password":{{"mode":"random","length":30}}}}"#);
     let parsed: AgentEnvelope = decode_ndjson_line(&ok)?;
     assert!(matches!(
@@ -2406,7 +2347,6 @@ fn generate_specs_reject_unknown_and_misspelled_fields() -> TestResult {
         }
     ));
 
-    // Provider summaries never serialize an absent status detail.
     let summary: AliasProviderSummary = serde_json::from_str(
         r#"{"id":"a","kind":"addy","external":true,"default":false,"approval_tier":"deny","ready":true}"#,
     )?;
@@ -2417,7 +2357,6 @@ fn generate_specs_reject_unknown_and_misspelled_fields() -> TestResult {
 
 #[test]
 fn run_open_exec_stdin_flag_is_optional_on_the_wire() -> TestResult {
-    // A run_open without "stdin" decodes as stdin=false and re-encodes without the key.
     let env_json = r#"{"v":1,"id":"a-1","session_id":"thread-1","op":"run_open","cap_ids":["github.token"],"mode":"auto","lease_token":"lt-1","command":["gh","api","user"]}"#;
     let env_req: AgentEnvelope = decode_ndjson_line(env_json)?;
     assert_eq!(
@@ -2432,13 +2371,11 @@ fn run_open_exec_stdin_flag_is_optional_on_the_wire() -> TestResult {
     );
     assert_wire_eq(&env_req, env_json)?;
 
-    // An explicit "stdin":false is accepted and then omitted on re-encode.
     let explicit_false: AgentEnvelope = decode_ndjson_line(
         r#"{"v":1,"id":"a-1","session_id":"thread-1","op":"run_open","cap_ids":["github.token"],"mode":"auto","lease_token":"lt-1","stdin":false,"command":["gh","api","user"]}"#,
     )?;
     assert_eq!(explicit_false, env_req);
 
-    // stdin=true is carried on the wire and round-trips.
     let with_stdin = AgentEnvelope {
         request: RunOpenDelivery {
             cap_ids: vec![CapId::new("github.token")?],
@@ -2456,7 +2393,6 @@ fn run_open_exec_stdin_flag_is_optional_on_the_wire() -> TestResult {
     let line = encode_ndjson_line(&with_stdin)?;
     assert_eq!(decode_ndjson_line::<AgentEnvelope>(&line)?, with_stdin);
 
-    // The retired `exec_env` op no longer decodes, with or without stdin.
     assert_agent_line_rejected(
         r#"{"v":1,"id":"a-1","session_id":"thread-1","op":"exec_env","cap_ids":["github.token"],"command":["gh","api","user"],"lease_token":"lt-1"}"#,
     );
@@ -2545,7 +2481,6 @@ fn agent_vault_exec_and_list_ops_roundtrip() -> TestResult {
         assert_eq!(&decode_ndjson_line::<AgentEnvelope>(&line)?, request);
     }
 
-    // Minimal requests default every optional field; the session lives only on the envelope.
     let minimal_exec: AgentEnvelope = decode_ndjson_line(
         r#"{"v":1,"id":"a-5","session_id":"thread-1","op":"run_open","cap_ids":[],"item_id":"item-gh","command":["env"]}"#,
     )?;
@@ -2570,7 +2505,6 @@ fn agent_vault_exec_and_list_ops_roundtrip() -> TestResult {
         }
     );
 
-    // The retired `vault_exec_env` op no longer decodes.
     assert_agent_line_rejected(
         r#"{"v":1,"id":"a-5","session_id":"thread-1","op":"vault_exec_env","item_id":"item-gh","command":["env"]}"#,
     );
@@ -2625,7 +2559,6 @@ fn vault_items_payload_roundtrips_value_free() -> TestResult {
     let line = encode_ndjson_line(&response)?;
     assert_eq!(decode_ndjson_line::<AgentResponse>(&line)?, response);
 
-    // Empty fields/hosts and absent revision_date decode to their defaults.
     let minimal: VaultItemListEntry = serde_json::from_str(
         r#"{"item_id":"i","name":"n","kind":"secure_note","approval_tier":"deny"}"#,
     )?;
@@ -2634,7 +2567,6 @@ fn vault_items_payload_roundtrips_value_free() -> TestResult {
     assert_eq!(minimal.vault_id, None);
     assert_eq!(minimal.approval_tier, ApprovalTier::Deny);
 
-    // A vault-qualified entry round-trips its `vault_id`.
     let qualified = VaultItemListEntry {
         vault_id: Some("work".to_owned()),
         ..minimal
@@ -2646,12 +2578,12 @@ fn vault_items_payload_roundtrips_value_free() -> TestResult {
     let line = encode_ndjson_line(&qualified)?;
     assert_eq!(decode_ndjson_line::<VaultItemListEntry>(&line)?, qualified);
 
-    // An unknown kind is rejected rather than silently mapped.
     assert!(
         serde_json::from_str::<VaultItemListEntry>(
             r#"{"item_id":"i","name":"n","kind":"card","approval_tier":"auto"}"#,
         )
-        .is_err()
+        .is_err(),
+        "An unknown kind is rejected rather than silently mapped"
     );
     Ok(())
 }

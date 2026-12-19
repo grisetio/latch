@@ -1,0 +1,9 @@
+id: swift-comments
+language: Swift
+severity: error
+message: Remove the Swift comment or fix the syntax error.
+rule:
+  any:
+    - kind: ERROR
+    - kind: comment
+    - kind: multiline_comment

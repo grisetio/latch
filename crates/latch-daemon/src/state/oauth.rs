@@ -1,5 +1,3 @@
-//! All routes for one grant share the proxy's refresh lock. The callback
-//! commits the new token set before the proxy exposes the access token.
 use super::*;
 use latch_proxy::OAuth2TokenUpdate;
 use latch_vault::{
@@ -22,8 +20,6 @@ pub(super) struct Entry {
     fingerprint: Fingerprint,
 }
 
-// Grant already keys the exchange by token URL and client ID. Only the
-// remaining OAuth inputs can change its token set or refresh credentials.
 #[derive(PartialEq, Eq)]
 pub(super) struct Fingerprint {
     client_secret: Option<String>,
@@ -89,8 +85,6 @@ impl DaemonState {
                 let store = store.upgrade().ok_or_else(failed)?;
                 let registry = registry.upgrade().ok_or_else(failed)?;
                 let exchanges = exchanges.upgrade().ok_or_else(failed)?;
-                // Same order as route construction. A late refresh cannot
-                // write into a replacement item, policy or unlocked store.
                 let store = store.lock().map_err(|_| failed())?;
                 let mut registry = registry.write().map_err(|_| failed())?;
                 let mut cache = exchanges.lock().map_err(|_| failed())?;
@@ -121,8 +115,6 @@ impl DaemonState {
         Some(view)
     }
 
-    // Without a fresh server snapshot (unlock or restore), also recover a
-    // crash between writing the encrypted rotation and updating its mirror.
     pub(super) fn reconcile_rotations(
         &self,
         store: &VaultStore,
@@ -135,7 +127,6 @@ impl DaemonState {
                 continue;
             }
             let Some(neutral) = load_row(store, &vault, id)? else {
-                // Out-of-scope ciphers can reappear with the same spent token.
                 continue;
             };
             if neutral.provider_meta == LOCAL_PROVIDER_META {
@@ -163,8 +154,6 @@ impl DaemonState {
             } else if synced_vault.is_some()
                 || current != Some(token_hash(overlay_value(&overlay, "refresh_token")?))
             {
-                // A new server grant or an unrelated replacement supersedes
-                // every view over the old one.
                 store.delete_neutral_item(OAUTH_OVERLAY_VAULT, &row.item_id)?;
                 self.oauth2_auth_code_exchangers
                     .lock()
@@ -206,8 +195,6 @@ fn save_rotation(
     let vault = vault.replace('%', "%25").replace(':', "%3A");
     let id = format!("{vault}:{}", item.id);
     let previous = refresh_hash(item).ok_or_else(invalid_overlay)?;
-    // The mirror already contains the last rotation. Keep the original
-    // server hash across successive refreshes, including after a restart.
     let old = load_row(store, OAUTH_OVERLAY_VAULT, &id)?;
     let base = match &old {
         Some(overlay) => overlay_value(overlay, "base_refresh_hash")?,
@@ -269,8 +256,6 @@ impl Entry {
     ) -> Option<()> {
         let mut neutral = load_row(store, &key.vault, &key.item_id).ok()??;
         let mut item = policy_item(neutral.clone()).ok()?;
-        // Sync reapplies outstanding rotations before releasing the store lock.
-        // Compare against the token we spent, then merge into the latest row.
         if refresh_hash(&item) != self.fingerprint.refresh {
             return None;
         }
@@ -280,7 +265,6 @@ impl Entry {
         }
         apply_tokens(&mut item, update);
         if local {
-            // Retain the native kind, passkey sync flags and unrelated fields.
             neutral.fields = item
                 .fields
                 .iter()

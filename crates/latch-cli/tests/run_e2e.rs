@@ -1,6 +1,3 @@
-//! End-to-end tests for the decoupled `latch run` facades, `latch inject`, and
-//! `latch browser fill`, each against a real in-process `latchd` or a canned socket.
-
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
@@ -54,7 +51,7 @@ fn daemon_config(dir: &Path) -> TestResult<DaemonConfig> {
             keys_dirs: vec![keys_dir],
             backup_dir: None,
             user: "alice".to_owned(),
-            hostname: "macbook-pro".to_owned(),
+            hostname: "workstation".to_owned(),
             machine_id: b64::encode(&[0x44u8; 32]),
             browser_cookie_socket: None,
             allow_synced_passkeys: false,
@@ -131,8 +128,6 @@ fn login_item(id: &str, uri: &str, password: &str, auto: bool) -> VaultItem {
     }
 }
 
-/// Enrolls a software P-256 key and serves an approver relay that signs every request with
-/// it, counting the prompts.
 fn approving_relay(dir: &Path) -> TestResult<(ApproverConfig, Arc<AtomicUsize>)> {
     use std::io::{BufRead as _, BufReader, Write as _};
     let sk = SigningKey::random(&mut rand::rngs::OsRng);
@@ -212,7 +207,6 @@ async fn start(cfg: DaemonConfig) -> TestResult<DaemonHandle> {
     .await?)
 }
 
-/// A loopback upstream that answers 200 only to the real bearer secret.
 async fn spawn_upstream() -> TestResult<(u16, tokio::task::JoinHandle<()>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -256,8 +250,6 @@ placeholder_prefix = "key-"
     ))?)
 }
 
-/// A child that records its environment and whether `latch catalog` works from inside the
-/// run, then blocks until the test creates `$OUT/go`.
 const CHILD_SCRIPT: &str = r#"
 env > "$OUT/env"
 "$LATCH_BIN" --agent-socket "$SOCK" catalog >/dev/null 2>&1
@@ -364,8 +356,11 @@ async fn run_http_capability_base_url_mode_reaches_upstream_only_during_run() ->
     assert!(env.get("NO_PROXY").is_some_and(|v| v.contains("127.0.0.1")));
     assert!(!env.contains_key("HTTPS_PROXY"));
     assert!(!env.values().any(|v| v.contains(UPSTREAM_SECRET)));
-    // The run's process tree is tainted: agent calls other than status are refused.
-    assert_eq!(std::fs::read_to_string(out.join("catalog.rc"))?.trim(), "4");
+    assert_eq!(
+        std::fs::read_to_string(out.join("catalog.rc"))?.trim(),
+        "4",
+        "The run's process tree is tainted: agent calls other than status are refused"
+    );
 
     let client = reqwest::Client::builder().no_proxy().build()?;
     let whoami = format!("{}/v1/whoami", base.trim_end_matches('/'));
@@ -384,10 +379,8 @@ async fn run_http_capability_base_url_mode_reaches_upstream_only_during_run() ->
     assert!(!stdout.contains(token_path), "run token leaked: {stdout}");
     assert!(!stdout.contains(UPSTREAM_SECRET));
 
-    // The grant ended with the run: the same base URL no longer reaches the upstream.
     let after = client.get(&whoami).bearer_auth(&key).send().await;
     assert!(after.is_err() || after.is_ok_and(|r| r.status() != 200));
-    // A fresh catalog from outside the run works again.
     let catalog = Command::new(LATCH_BIN)
         .args([
             "--agent-socket",
@@ -464,7 +457,6 @@ async fn run_http_capability_proxy_mode_sets_proxy_and_combined_ca_bundle() -> T
     assert_eq!(std::fs::read_to_string(&extra)?.trim(), ca_pem);
     assert_eq!(std::fs::read_to_string(out.join("catalog.rc"))?.trim(), "4");
 
-    // A request through the run proxy reaches the upstream with the real credential.
     let via_proxy = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(proxy.as_str())?)
         .build()?;
@@ -561,7 +553,6 @@ fn inject_cmd(daemon: &DaemonHandle, home: &Path) -> Command {
 async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let mut cfg = daemon_config(tmp.path())?;
-    // A file render is a reveal: latchd always asks the approver, once per render.
     let (approver, prompts) = approving_relay(tmp.path())?;
     cfg.approvers = vec![approver];
     let daemon = start(cfg).await?;
@@ -583,7 +574,6 @@ async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force()
     let tpl_arg = template.display().to_string();
     let out_arg = rendered.display().to_string();
 
-    // First render creates a 0600 file and prints no secret.
     let first = inject_cmd(&daemon, &home)
         .args(["-i", &tpl_arg, "-o", &out_arg])
         .output()?;
@@ -601,13 +591,11 @@ async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force()
         .collect();
     assert!(leftovers.is_empty(), "temp file left behind");
 
-    // Re-rendering a file latch wrote and nobody changed is allowed.
     let again = inject_cmd(&daemon, &home)
         .args(["-i", &tpl_arg, "-o", &out_arg])
         .output()?;
     assert_eq!(again.status.code(), Some(0), "{again:?}");
 
-    // A foreign edit is refused without --force and left untouched.
     std::fs::write(&rendered, "edited by hand\n")?;
     let refused = inject_cmd(&daemon, &home)
         .args(["-i", &tpl_arg, "-o", &out_arg])
@@ -623,7 +611,6 @@ async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force()
     assert_eq!(std::fs::read_to_string(&rendered)?, expected);
     assert_eq!(mode(&rendered)?, 0o600);
 
-    // A pre-existing file latch never wrote is refused too, and a symlink is never followed.
     let foreign = tmp.path().join("foreign.toml");
     std::fs::write(&foreign, "keep me\n")?;
     let foreign_out = inject_cmd(&daemon, &home)
@@ -639,8 +626,6 @@ async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force()
     assert_ne!(link_out.status.code(), Some(0));
     assert_eq!(std::fs::read_to_string(&foreign)?, "keep me\n");
 
-    // Without -o (and with -o -), rendering goes to stdout and never loads, creates, or modifies
-    // `injected.json`.
     let stdout_home = tmp.path().join("stdout-home");
     std::fs::create_dir(&stdout_home)?;
     let stdout_state_path = stdout_home.join(".local/share/latch/injected.json");
@@ -670,8 +655,6 @@ async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force()
         "stdout render must not create injected.json"
     );
 
-    // Pre-seed a malformed `injected.json` in the state dir and verify BOTH omitted `-o` and
-    // `-o -` succeed without reading or altering its exact bytes.
     let malformed_bytes: &[u8] = b"{malformed-injected-json\x00\n";
     let stdout_state_dir = stdout_state_path.parent().ok_or("missing state dir")?;
     std::fs::create_dir_all(stdout_state_dir)?;
@@ -693,15 +676,16 @@ async fn inject_writes_0600_atomically_and_refuses_foreign_edits_without_force()
             "stdout inject ({extra_args:?}) must leave pre-existing injected.json untouched"
         );
     }
-    // Six renders reached latchd (three file renders + three stdout renders); the three refused
-    // writes never asked the approver.
-    assert_eq!(prompts.load(Ordering::SeqCst), 6);
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        6,
+        "Six renders reached latchd (three file renders + three stdout renders); the three refused writes never asked the approver"
+    );
 
     daemon.shutdown().await;
     Ok(())
 }
 
-/// Serves each canned reply in turn and records every request line on a fake `agent.sock`.
 fn spawn_scripted_agent_socket(
     path: &Path,
     replies: Vec<serde_json::Value>,
@@ -799,8 +783,6 @@ const RUN_CAPTURE_SECRET: &str = "captured-run-secret-24680";
 const RUN_ITEM_SECRET: &str = "item-run-secret-13579";
 const RUN_EXEC_SECRET: &str = "exec-cap-secret-97531";
 
-/// A child that records whether `latch catalog` works from inside the run, then saves the
-/// secret it received (`$1` names the variable, or `stdin`) and echoes it for masking.
 const RELEASED_CHILD: &str = r#"
 "$LATCH_BIN" --agent-socket "$SOCK" catalog >/dev/null 2>&1
 echo $? > "$OUT/catalog.rc"
@@ -808,9 +790,6 @@ if [ "$1" = stdin ]; then cat > "$OUT/secret"; else printenv "$1" | tr -d '\n' >
 printf 'secret=%s\n' "$(cat "$OUT/secret")"
 "#;
 
-/// `--capture`, `--item`, and `<CAP> --stdin` all run through `run_open` → `run_begin` →
-/// `run_close` on one held connection: the child's process tree is tainted while it runs,
-/// and the taint is gone once `latch run` returns, including when the command cannot spawn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_capture_item_and_cap_stdin_share_the_run_lifecycle() -> TestResult {
     use latch_protocol::{BrowserRequest, CaptureSecretRequest, CaptureSecretResponse};
@@ -847,7 +826,6 @@ env_var = "SVC_TOKEN"
         true,
     ))?;
 
-    // browser host hands latchd a blind capture owned by the run's session.
     let mut stream = std::os::unix::net::UnixStream::connect(&browser_sock)?;
     stream.write_all(
         encode_ndjson_line(&BrowserRequest::CaptureSecret(CaptureSecretRequest {
@@ -919,7 +897,6 @@ env_var = "SVC_TOKEN"
         let out = tmp.path().join(name);
         let output = run(&out, &source, &child(delivery))?;
         assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
-        // The child got the secret, its echo was masked, and nothing else leaked.
         assert_eq!(
             std::fs::read_to_string(out.join("secret"))?,
             secret,
@@ -932,21 +909,17 @@ env_var = "SVC_TOKEN"
             "{name}"
         );
         assert!(output.stderr.is_empty(), "{name}: {output:?}");
-        // `run_begin` tainted the child's process tree: agent calls are refused inside it.
         assert_eq!(
             std::fs::read_to_string(out.join("catalog.rc"))?.trim(),
             "4",
             "{name}"
         );
-        // `run_close` released the taint before `latch run` returned.
         assert!(
             !state.taint_table.has_active_for_uid(uid),
             "{name} left taint"
         );
     }
 
-    // The capture was dropped over the same connection after `run_close`; a tainted
-    // caller could not have dropped it.
     let list = Command::new(LATCH_BIN)
         .args([
             "--agent-socket",
@@ -963,7 +936,6 @@ env_var = "SVC_TOKEN"
         "{list:?}"
     );
 
-    // A command that cannot spawn still closes its run and leaves no taint behind.
     let missing = tmp.path().join("no-such-binary");
     let missing = missing.display().to_string();
     let out = tmp.path().join("spawn-failure");
@@ -987,8 +959,6 @@ env_var = "SVC_TOKEN"
     Ok(())
 }
 
-/// Serves one held `agent.sock` connection: answers each request line with the next canned
-/// reply and records the op of every request.
 fn spawn_held_agent_socket(
     path: &Path,
     replies: Vec<serde_json::Value>,
@@ -1017,10 +987,6 @@ fn spawn_held_agent_socket(
     }))
 }
 
-/// `run_close` follows every failure after `run_open`: a delivery the daemon did not honor
-/// (wrong mode, or no secret at all from a daemon that predates released sources), a refused
-/// `run_begin`, and a command that cannot spawn. A capture is dropped only
-/// after `run_close` succeeds.
 #[test]
 fn run_close_is_sent_after_every_failure_once_a_run_is_open() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -1046,7 +1012,6 @@ fn run_close_is_sent_after_every_failure_once_a_run_is_open() -> TestResult {
     });
     let missing = tmp.path().join("no-such-binary").display().to_string();
 
-    // (case, `latch run` source flags, program, daemon replies, exit code, ops latchd saw)
     type Case<'a> = (
         &'a str,
         Vec<&'a str>,

@@ -1,5 +1,3 @@
-//! One validated transport for preset and declarative forwarding services.
-
 use crate::config::{AliasProviderConfig, AliasProviderKind as Kind};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, header};
@@ -151,9 +149,6 @@ fn header_name(raw: &str) -> Result<HeaderName> {
     Ok(name)
 }
 
-// Parse JSON first, substitute only inside string values in one pass, and
-// serialize again. A supplied name can neither change JSON structure nor
-// introduce another placeholder.
 fn render(value: &mut Value, origin: &str, host: &str, name: &str) -> Result<()> {
     let invalid = "invalid JSON template placeholder";
     match value {
@@ -588,7 +583,6 @@ impl Endpoint {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| "HTTP handshake failed")?;
-        // Poll the driver in the request task so a timeout drops the socket too.
         let response = async {
             let response = sender
                 .send_request(req)
@@ -659,8 +653,6 @@ pub(crate) async fn duckduckgo_request_otp(
     Ok(())
 }
 
-// Deserialize only the credential we need. Never propagate JSON diagnostics,
-// which can include data from the response.
 fn ddg_token<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Zeroizing<String>, D::Error> {

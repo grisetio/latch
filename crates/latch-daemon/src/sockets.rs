@@ -1,6 +1,3 @@
-//! Three isolated Unix domain NDJSON socket servers (`agent.sock`, `browser.sock`, `admin.sock`)
-//! with OS peer credential enforcement via `latch-platform`.
-
 use crate::DaemonError;
 use crate::config::DYNAMIC_BROWSER_PREFIX;
 use crate::state::{
@@ -109,8 +106,6 @@ fn is_peer_allowed(kind: SocketKind, peer: &PeerIdentity, state: &DaemonState) -
     }
 }
 
-// Read directly into a fixed-capacity, zeroizing buffer. A BufReader would
-// retain a second copy of the previous secret while the connection is idle.
 pub(crate) async fn read_bounded_line(
     reader: &mut tokio::net::unix::OwnedReadHalf,
     buf: &mut Zeroizing<Vec<u8>>,
@@ -441,8 +436,6 @@ async fn handle_agent_line(
             fields,
             refresh,
         } => {
-            // Only a validated origin may appear in the audit log. A malformed
-            // request can contain userinfo, paths or query parameters.
             let parsed = state
                 .config
                 .read()
@@ -879,7 +872,6 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                 id: "err".to_owned(),
                 ok: false,
                 code: DecisionCode::Denied,
-                // Serde errors may quote a secret from the input.
                 message: Some("malformed admin request".to_owned()),
                 details: BTreeMap::new(),
                 payload: None,
@@ -1013,7 +1005,6 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         AdminRequest::SessionRevoke {
             session_id: thread_id,
         } => {
-            // Unsigned revocation is always permitted immediately on thread settle!
             let revoked = state.revoke_thread(&thread_id);
             state.append_audit(AuditEvent {
                 seq: 0,

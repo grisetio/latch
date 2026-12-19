@@ -1,5 +1,3 @@
-//! Closed, enum-dispatched vault providers and the registry that routes secret references.
-
 use crate::bitwarden::BitwardenVaultProvider;
 use crate::deadbolt::DeadboltVaultProvider;
 use crate::error::VaultError;
@@ -16,7 +14,6 @@ use std::sync::Arc;
 
 pub enum VaultProvider {
     Local(LocalVaultProvider),
-    /// Boxed: its client and scope make it several times larger than the other providers.
     Bitwarden(Box<BitwardenVaultProvider>),
     Deadbolt(DeadboltVaultProvider),
     Exec(ExecVaultProvider),
@@ -83,7 +80,6 @@ impl VaultProvider {
         }
     }
 
-    /// Every decrypted item. Live providers never export items and return `Unsupported`.
     pub async fn list_items(&self) -> Result<Vec<NeutralItem>, VaultError> {
         match self {
             Self::Local(p) => p.list_items().await,
@@ -92,7 +88,6 @@ impl VaultProvider {
         }
     }
 
-    /// Value-free item descriptions.
     pub async fn list_metadata(&self) -> Result<Vec<NeutralItemMeta>, VaultError> {
         match self {
             Self::Local(p) => p.list_metadata().await,
@@ -102,7 +97,6 @@ impl VaultProvider {
         }
     }
 
-    /// One decrypted item by exact ID. Live providers return `Unsupported`.
     pub async fn get_item(&self, item_id: &str) -> Result<Option<NeutralItem>, VaultError> {
         match self {
             Self::Local(p) => p.get_item(item_id).await,
@@ -111,10 +105,6 @@ impl VaultProvider {
         }
     }
 
-    /// Resolves one field (`username`, `password`, `totp`, `field:<name>`) for disclosure.
-    ///
-    /// This does not apply the service-credential exclusion: agent-facing references must be
-    /// resolved through [`VaultRegistry::resolve`].
     pub async fn resolve_field(
         &self,
         item_id_or_title: &str,
@@ -147,7 +137,6 @@ impl VaultProvider {
         }
     }
 
-    /// Signs a WebAuthn assertion inside the provider; the private key never leaves it.
     pub async fn sign_passkey(
         &self,
         req: &PasskeySignRequest,
@@ -171,7 +160,6 @@ impl VaultProvider {
         ))
     }
 
-    /// The store and store vault a Mirrored provider writes, for overlap checks.
     fn mirror_binding(&self) -> Option<(&SharedVaultStore, &str)> {
         match self {
             Self::Local(p) => Some((p.store(), p.store_vault())),
@@ -180,8 +168,6 @@ impl VaultProvider {
         }
     }
 
-    /// Resolves under `is_service`: an item it flags is refused before its value is read
-    /// (Mirrored) or dropped unseen as soon as the provider names it (Live).
     async fn resolve_checked(
         &self,
         deadbolt_vault: Option<&str>,
@@ -222,10 +208,8 @@ impl VaultProvider {
     }
 }
 
-/// The item a reference resolved to, offered to the service-credential exclusion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceCredentialCheck<'a> {
-    /// Latch vault ID (registry ID).
     pub vault_id: &'a str,
     pub item_id: &'a str,
     pub name: &'a str,
@@ -233,7 +217,6 @@ pub struct ServiceCredentialCheck<'a> {
 
 type ServiceCredentialFilter = Arc<dyn Fn(&ServiceCredentialCheck<'_>) -> bool + Send + Sync>;
 
-/// Maps Latch vault IDs to providers and resolves secret references across them.
 pub struct VaultRegistry {
     providers: Vec<VaultProvider>,
     default_vault: String,
@@ -250,8 +233,6 @@ impl fmt::Debug for VaultRegistry {
 }
 
 impl VaultRegistry {
-    /// `is_service_credential` flags items bound to a static capability or alias provider.
-    /// Those are never resolvable by reference, which keeps capability confinement intact.
     pub fn new(
         default_vault: impl Into<String>,
         is_service_credential: impl Fn(&ServiceCredentialCheck<'_>) -> bool + Send + Sync + 'static,
@@ -263,8 +244,6 @@ impl VaultRegistry {
         }
     }
 
-    /// Adds a provider. Vault IDs are unique, and two Mirrored providers never share one store
-    /// vault (a sync of one would prune the other's items).
     pub fn register(&mut self, provider: VaultProvider) -> Result<(), VaultError> {
         if self.get(provider.id()).is_some() {
             return Err(VaultError::Config(format!(
@@ -288,7 +267,6 @@ impl VaultRegistry {
         Ok(())
     }
 
-    /// Fails unless the default vault is registered.
     pub fn validate(&self) -> Result<(), VaultError> {
         if self.get(&self.default_vault).is_none() {
             return Err(VaultError::Config(format!(
@@ -315,7 +293,6 @@ impl VaultRegistry {
         (self.is_service_credential)(check)
     }
 
-    /// Parses and resolves `latch://` or `deadbolt://` text.
     pub async fn resolve_str(
         &self,
         reference: &str,
@@ -325,12 +302,6 @@ impl VaultRegistry {
             .await
     }
 
-    /// Resolves a reference, refusing service credentials.
-    ///
-    /// `latch://` vaults are Latch vault IDs (default: the default vault). A `deadbolt://` vault
-    /// that is not a Latch vault ID is a Deadbolt vault name, served by the one registered
-    /// Deadbolt provider; without a vault, `deadbolt://` goes to that provider (Deadbolt's
-    /// default vault), or to the default vault when no Deadbolt provider is registered.
     pub async fn resolve(
         &self,
         reference: &SecretUriRef,
@@ -506,7 +477,6 @@ mod tests {
         assert_eq!(value.value.as_str(), "work-pw");
         assert_eq!(value.vault_id, "work");
 
-        // Service credentials are refused by title, by ID prefix, and by full ID.
         for reference in [
             "latch://Anthropic/field:key".to_owned(),
             format!("latch://personal/{}/field:key", service.item_id),
@@ -521,7 +491,6 @@ mod tests {
                 "{reference}: {err:?}"
             );
         }
-        // Direct provider access is the broker's own path and is not filtered.
         let direct = registry
             .get("personal")
             .ok_or("personal")?
@@ -535,7 +504,6 @@ mod tests {
                 .await,
             Err(VaultError::NotFound(_))
         ));
-        // Without a Deadbolt provider, vault-less deadbolt:// refs use the default vault.
         let value = registry
             .resolve_str("deadbolt://API/key", ResolvePurpose::Read)
             .await?;
@@ -568,7 +536,6 @@ mod tests {
                 ResolvePurpose::Inject,
             )
             .await;
-        // `personal` is a Latch vault ID, so the local vault answers (and has no GitHub item).
         assert!(matches!(value, Err(VaultError::NotFound(_))), "{value:?}");
 
         let value = registry
@@ -583,7 +550,6 @@ mod tests {
         assert_eq!(request["refs"], json!(["deadbolt://team/GitHub/password"]));
         assert_eq!(request["purpose"], "inject");
 
-        // An item Deadbolt names as a service credential is dropped before it is returned.
         std::fs::remove_file(&path)?;
         let (_, _server) = mock_deadbolt(dir.path())?;
         let err = registry
@@ -657,7 +623,6 @@ mod tests {
             )?)),
             Err(VaultError::Config(_))
         ));
-        // The same store vault name in a different store is fine.
         registry.register(VaultProvider::Local(LocalVaultProvider::with_store_vault(
             "c",
             "a",

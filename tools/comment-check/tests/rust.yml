@@ -1,0 +1,26 @@
+id: rust-comments
+valid:
+  - |
+    #![attr]
+    #![doc = include_str!("../README.md")]
+    const A: &str = r#"// not a comment"#;
+    const B: &[u8] = br##"/* "quoted" */"##;
+    const C: char = '\"';
+  - '#[derive(Debug)] struct A;'
+  - '#[cfg(doc)] fn visible() {}'
+  - '#[cfg_attr(doc, allow(unused))] fn visible() {}'
+  - 'quote! { [doc] "#[doc(hidden)]" }'
+invalid:
+  - '// comment'
+  - '/// documentation'
+  - '/* outer /* nested */ */'
+  - '#[doc = "hidden"] struct A;'
+  - '#![doc = "hidden"]'
+  - '#[doc(hidden)] struct A;'
+  - '#[cfg_attr(unix, doc = "hidden")] fn f() {}'
+  - '#[cfg_attr(doc, cfg_attr(unix, doc(hidden)))] fn f() {}'
+  - 'macro_rules! example { () => { #[doc = "hidden"] fn f() {} } }'
+  - 'quote! { #![doc = "hidden"] }'
+  - '#![doc = include_str!("other.md")]'
+  - '#[doc = include_str!("../README.md")] struct A;'
+  - 'fn broken( {'

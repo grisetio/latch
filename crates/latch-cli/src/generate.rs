@@ -1,9 +1,3 @@
-//! `latch generate`: blind login, secret, and email-alias generation inside latchd.
-//!
-//! Every subcommand only describes how latchd should generate a value. The generated
-//! password or secret never reaches this process: logins go straight into the vault (and
-//! optionally a blind capture), and secrets become blind captures for `latch run --capture`.
-
 use crate::client::{send_admin_request, send_agent_request};
 use crate::{
     EXIT_ERROR, EXIT_USAGE, MAX_WAIT_SECS, admin_decision_exit_code, decision_to_exit_code,
@@ -22,52 +16,61 @@ use std::io::{BufRead as _, IsTerminal as _, Read as _};
 use std::path::Path;
 use zeroize::Zeroizing;
 
-/// Alias provider kind for DuckDuckGo Email Protection.
 pub(crate) const DUCKDUCKGO_PROVIDER: &str = "duckduckgo";
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum GenerateCommand {
-    /// Generate a login for an HTTPS origin and save it to the vault (the password is never shown).
+    #[command(
+        about = "Generate a login for an HTTPS origin and save it to the vault (the password is never shown)"
+    )]
     Login(LoginArgs),
-    /// Generate a secret into a blind capture for `latch run --capture` (the value is never shown).
+    #[command(
+        about = "Generate a secret into a blind capture for `latch run --capture` (the value is never shown)"
+    )]
     Secret(SecretArgs),
-    /// Mint an email alias through a configured alias provider.
+    #[command(about = "Mint an email alias through a configured alias provider")]
     Alias(AliasArgs),
-    /// Shorthand for `latch alias onboard duckduckgo`: request a DuckDuckGo Email Protection
-    /// passphrase or save the API token directly to the vault.
+    #[command(
+        about = "Shorthand for `latch alias onboard duckduckgo`: request a DuckDuckGo Email Protection passphrase or save the API token directly to the vault"
+    )]
     OnboardDdg {
-        /// DuckDuckGo username or full @duck.com address.
-        #[arg(long)]
+        #[arg(long, help = "DuckDuckGo username or full @duck.com address")]
         user: String,
-        /// Read the emailed one-time passphrase from stdin to finish onboarding.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Read the emailed one-time passphrase from stdin to finish onboarding"
+        )]
         otp_stdin: bool,
-        /// New Secure Note name (default DuckDuckGo Email Protection).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "New Secure Note name (default DuckDuckGo Email Protection)"
+        )]
         name: Option<String>,
-        /// Hidden custom field for the token (default token).
-        #[arg(long)]
+        #[arg(long, help = "Hidden custom field for the token (default token)")]
         field: Option<String>,
     },
-    /// List configured alias providers and the generation security floor.
+    #[command(about = "List configured alias providers and the generation security floor")]
     Providers,
 }
 
-/// Inline approval flags shared by the subcommands that can need hardware approval.
 #[derive(Args, Debug, Default, Clone, PartialEq, Eq)]
 #[group(skip)]
 pub(crate) struct ApprovalArgs {
-    /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
     #[arg(
         long,
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "300",
-        value_name = "SECS"
+        value_name = "SECS",
+        help = "When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
     )]
     pub(crate) wait: Option<u64>,
-    /// Lease token from `latch wait` after approving a pending request.
-    #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        allow_hyphen_values = true,
+        help = "Lease token from `latch wait` after approving a pending request"
+    )]
     pub(crate) lease: Option<String>,
 }
 
@@ -77,50 +80,44 @@ impl ApprovalArgs {
     }
 }
 
-/// Character-class password flags. Any of them selects random mode.
 #[derive(Args, Debug, Default, Clone, PartialEq, Eq)]
 #[group(id = "random_flags", multiple = true)]
 pub(crate) struct RandomArgs {
-    /// Password length (default 24).
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help = "Password length (default 24)")]
     pub(crate) length: Option<u16>,
-    /// Leave out lowercase letters.
-    #[arg(long)]
+    #[arg(long, help = "Leave out lowercase letters")]
     pub(crate) no_lowercase: bool,
-    /// Leave out uppercase letters.
-    #[arg(long)]
+    #[arg(long, help = "Leave out uppercase letters")]
     pub(crate) no_uppercase: bool,
-    /// Leave out digits.
-    #[arg(long)]
+    #[arg(long, help = "Leave out digits")]
     pub(crate) no_digits: bool,
-    /// Leave out symbols.
-    #[arg(long, conflicts_with = "symbols")]
+    #[arg(long, conflicts_with = "symbols", help = "Leave out symbols")]
     pub(crate) no_symbols: bool,
-    /// Use this symbol alphabet instead of the default `!#$%&*+-=?@^_~`.
-    #[arg(long, value_name = "SET")]
+    #[arg(
+        long,
+        value_name = "SET",
+        help = "Use this symbol alphabet instead of the default `!#$%&*+-=?@^_~`"
+    )]
     pub(crate) symbols: Option<String>,
-    /// Characters removed from every enabled class.
-    #[arg(long, value_name = "CHARS")]
+    #[arg(
+        long,
+        value_name = "CHARS",
+        help = "Characters removed from every enabled class"
+    )]
     pub(crate) exclude: Option<String>,
-    /// Remove look-alike characters (`0O1lI|`).
-    #[arg(long)]
+    #[arg(long, help = "Remove look-alike characters (`0O1lI|`)")]
     pub(crate) avoid_ambiguous: bool,
-    /// Minimum number of lowercase letters.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help = "Minimum number of lowercase letters")]
     pub(crate) min_lowercase: Option<u8>,
-    /// Minimum number of uppercase letters.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help = "Minimum number of uppercase letters")]
     pub(crate) min_uppercase: Option<u8>,
-    /// Minimum number of digits.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help = "Minimum number of digits")]
     pub(crate) min_digits: Option<u8>,
-    /// Minimum number of symbols.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help = "Minimum number of symbols")]
     pub(crate) min_symbols: Option<u8>,
 }
 
 impl RandomArgs {
-    /// The random-mode spec, or `None` when no random flag was given.
     fn spec(&self) -> Option<RandomPasswordSpec> {
         let spec = RandomPasswordSpec {
             length: self.length,
@@ -161,7 +158,6 @@ impl CapitalizeArg {
     }
 }
 
-/// EFF Large Wordlist passphrase flags; the tuning flags need `--passphrase`.
 #[derive(Args, Debug, Default, Clone, PartialEq, Eq)]
 #[group(
     id = "passphrase_flags",
@@ -169,20 +165,37 @@ impl CapitalizeArg {
     conflicts_with = "random_flags"
 )]
 pub(crate) struct PassphraseArgs {
-    /// Generate an EFF Large Wordlist passphrase instead of a random password.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Generate an EFF Large Wordlist passphrase instead of a random password"
+    )]
     pub(crate) passphrase: bool,
-    /// Number of words (default 8, minimum 7).
-    #[arg(long, value_name = "N", requires = "passphrase")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "passphrase",
+        help = "Number of words (default 8, minimum 7)"
+    )]
     pub(crate) words: Option<u8>,
-    /// Word separator (default `-`).
-    #[arg(long, value_name = "SEP", requires = "passphrase")]
+    #[arg(
+        long,
+        value_name = "SEP",
+        requires = "passphrase",
+        help = "Word separator (default `-`)"
+    )]
     pub(crate) separator: Option<String>,
-    /// Word capitalization (default `title`).
-    #[arg(long, value_enum, requires = "passphrase")]
+    #[arg(
+        long,
+        value_enum,
+        requires = "passphrase",
+        help = "Word capitalization (default `title`)"
+    )]
     pub(crate) capitalize: Option<CapitalizeArg>,
-    /// Append a random digit to one word.
-    #[arg(long, requires = "passphrase")]
+    #[arg(
+        long,
+        requires = "passphrase",
+        help = "Append a random digit to one word"
+    )]
     pub(crate) include_number: bool,
 }
 
@@ -274,59 +287,112 @@ impl LoginWithArg {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoginArgs {
-    /// Strict page origin, e.g. `https://newsite.example`.
+    #[arg(help = "Strict page origin, e.g. `https://newsite.example`")]
     pub(crate) origin: String,
-    /// Vault item name.
-    #[arg(long)]
+    #[arg(long, help = "Vault item name")]
     pub(crate) name: String,
-    /// Use this exact username.
-    #[arg(long, value_name = "VALUE", group = "username_mode")]
+    #[arg(
+        long,
+        value_name = "VALUE",
+        group = "username_mode",
+        help = "Use this exact username"
+    )]
     pub(crate) username: Option<String>,
-    /// Generate a word-based username (the default when no email is chosen).
-    #[arg(long, group = "username_mode")]
+    #[arg(
+        long,
+        group = "username_mode",
+        help = "Generate a word-based username (the default when no email is chosen)"
+    )]
     pub(crate) username_words: bool,
-    /// Number of words in a `--username-words` username.
-    #[arg(long, value_name = "N", requires = "username_words")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "username_words",
+        help = "Number of words in a `--username-words` username"
+    )]
     pub(crate) username_words_count: Option<u8>,
-    /// Number of trailing digits in a `--username-words` username.
-    #[arg(long, value_name = "N", requires = "username_words")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "username_words",
+        help = "Number of trailing digits in a `--username-words` username"
+    )]
     pub(crate) username_digits: Option<u8>,
-    /// Separator between `--username-words` words.
-    #[arg(long, value_name = "SEP", requires = "username_words")]
+    #[arg(
+        long,
+        value_name = "SEP",
+        requires = "username_words",
+        help = "Separator between `--username-words` words"
+    )]
     pub(crate) username_separator: Option<String>,
-    /// Maximum length of a `--username-words` username.
-    #[arg(long, value_name = "N", requires = "username_words")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "username_words",
+        help = "Maximum length of a `--username-words` username"
+    )]
     pub(crate) username_max_len: Option<u8>,
-    /// Generate a random lowercase handle username.
-    #[arg(long, group = "username_mode")]
+    #[arg(
+        long,
+        group = "username_mode",
+        help = "Generate a random lowercase handle username"
+    )]
     pub(crate) username_handle: bool,
-    /// Length of a `--username-handle` username.
-    #[arg(long, value_name = "N", requires = "username_handle")]
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "username_handle",
+        help = "Length of a `--username-handle` username"
+    )]
     pub(crate) handle_length: Option<u8>,
-    /// Use this exact email address.
-    #[arg(long, value_name = "VALUE", group = "email_mode")]
+    #[arg(
+        long,
+        value_name = "VALUE",
+        group = "email_mode",
+        help = "Use this exact email address"
+    )]
     pub(crate) email: Option<String>,
-    /// Mint the email as an alias from this configured provider (see `latch generate providers`).
-    #[arg(long, value_name = "ID", group = "email_mode")]
+    #[arg(
+        long,
+        value_name = "ID",
+        group = "email_mode",
+        help = "Mint the email as an alias from this configured provider (see `latch generate providers`)"
+    )]
     pub(crate) email_provider: Option<String>,
-    /// Mint the email as an alias from the default alias provider.
-    #[arg(long, group = "email_mode")]
+    #[arg(
+        long,
+        group = "email_mode",
+        help = "Mint the email as an alias from the default alias provider"
+    )]
     pub(crate) email_alias: bool,
-    /// Which identifier the site's login form takes.
-    #[arg(long, value_enum, default_value_t = LoginWithArg::Username)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = LoginWithArg::Username,
+        help = "Which identifier the site's login form takes",
+    )]
     pub(crate) login_with: LoginWithArg,
-    /// Named password policy (default: 24-character random).
-    #[arg(long, value_enum, conflicts_with_all = ["random_flags", "passphrase_flags"])]
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["random_flags", "passphrase_flags"],
+        help = "Named password policy (default: 24-character random)",
+    )]
     pub(crate) preset: Option<PasswordPresetArg>,
     #[command(flatten)]
     pub(crate) passphrase: PassphraseArgs,
     #[command(flatten)]
     pub(crate) random: RandomArgs,
-    /// Also hold the password as a blind capture for `latch run --capture`.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Also hold the password as a blind capture for `latch run --capture`"
+    )]
     pub(crate) capture: bool,
-    /// Retry a failed create by its `generation_id`, reusing the staged alias and password.
-    #[arg(long, value_name = "GEN_ID")]
+    #[arg(
+        long,
+        value_name = "GEN_ID",
+        help = "Retry a failed create by its `generation_id`, reusing the staged alias and password"
+    )]
     pub(crate) resume: Option<String>,
     #[command(flatten)]
     pub(crate) approval: ApprovalArgs,
@@ -395,7 +461,6 @@ impl LoginArgs {
     }
 }
 
-/// Random-byte secret flags; `--encoding` alone keeps the default 32 bytes.
 #[derive(Args, Debug, Default, Clone, PartialEq, Eq)]
 #[group(
     id = "bytes_flags",
@@ -403,27 +468,31 @@ impl LoginArgs {
     conflicts_with_all = ["random_flags", "passphrase_flags"]
 )]
 pub(crate) struct BytesArgs {
-    /// Random byte count (default 32, minimum 16).
-    #[arg(long, value_name = "N")]
+    #[arg(
+        long,
+        value_name = "N",
+        help = "Random byte count (default 32, minimum 16)"
+    )]
     pub(crate) bytes: Option<u16>,
-    /// Text encoding for `--bytes` (default `base64url`).
-    #[arg(long, value_enum)]
+    #[arg(
+        long,
+        value_enum,
+        help = "Text encoding for `--bytes` (default `base64url`)"
+    )]
     pub(crate) encoding: Option<EncodingArg>,
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SecretArgs {
-    /// Capture label shown by `latch capture list`.
-    #[arg(long)]
+    #[arg(long, help = "Capture label shown by `latch capture list`")]
     pub(crate) label: Option<String>,
-    /// Strict HTTPS origin the secret belongs to.
-    #[arg(long)]
+    #[arg(long, help = "Strict HTTPS origin the secret belongs to")]
     pub(crate) origin: Option<String>,
-    /// Named secret policy (default: 24-character random password).
     #[arg(
         long,
         value_enum,
-        conflicts_with_all = ["random_flags", "passphrase_flags", "bytes_flags"]
+        conflicts_with_all = ["random_flags", "passphrase_flags", "bytes_flags"],
+        help = "Named secret policy (default: 24-character random password)"
     )]
     pub(crate) preset: Option<SecretPresetArg>,
     #[command(flatten)]
@@ -457,8 +526,6 @@ impl SecretArgs {
         self.random.spec().map(SecretSpec::Random)
     }
 
-    // latchd never prompts for a secret and refuses a lease on this call, so
-    // the request carries neither a wait nor a lease.
     pub(crate) fn request(&self) -> AgentRequest {
         AgentRequest::GenerateSecret {
             label: self.label.clone(),
@@ -472,14 +539,21 @@ impl SecretArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AliasArgs {
-    /// Alias provider ID (default: the configured default provider).
-    #[arg(long, value_name = "ID")]
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Alias provider ID (default: the configured default provider)"
+    )]
     pub(crate) provider: Option<String>,
-    /// Strict HTTPS origin the alias is for (some providers use it as a hint).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Strict HTTPS origin the alias is for (some providers use it as a hint)"
+    )]
     pub(crate) origin: Option<String>,
-    /// Site or account name passed to the provider as a description.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Site or account name passed to the provider as a description"
+    )]
     pub(crate) name: Option<String>,
     #[command(flatten)]
     pub(crate) approval: ApprovalArgs,
@@ -502,7 +576,6 @@ fn read_onboard_otp() -> Option<Zeroizing<String>> {
     let line = if stdin.is_terminal() {
         Zeroizing::new(latch_platform::read_secret_line("One-time passphrase: ").ok()?)
     } else {
-        // Allow a 256-byte passphrase plus CRLF and detect truncation.
         let mut line = Zeroizing::new(String::with_capacity(259));
         stdin.lock().take(259).read_line(&mut line).ok()?;
         if line.len() > 258 {
@@ -516,9 +589,6 @@ fn read_onboard_otp() -> Option<Zeroizing<String>> {
     (1..=256).contains(&line.trim().len()).then_some(line)
 }
 
-/// `latch alias onboard <provider>` (and the `latch generate onboard-ddg` shorthand): an
-/// email-alias provider exchange that runs entirely inside latchd. Tokens and one-time
-/// passphrases never come back to this process; the passphrase is read from stdin only.
 pub(crate) struct OnboardArgs<'a> {
     pub(crate) provider: &'a str,
     pub(crate) username: &'a str,
@@ -637,7 +707,6 @@ pub(crate) fn generate_command(
     }
 }
 
-/// Prints a value-free human summary; `None` when the payload is not a generation reply.
 fn print_generated(resp: &AgentResponse) -> Option<()> {
     match resp.payload.as_ref()? {
         AgentResponsePayload::LoginGenerated {
@@ -765,7 +834,6 @@ fn print_generated(resp: &AgentResponse) -> Option<()> {
     Some(())
 }
 
-/// Next steps for a capture, on stderr so stdout stays one record.
 fn print_capture_hints(capture: &CaptureSummary, save_name: Option<&str>) {
     let id = &capture.capture_id;
     eprintln!("capture: {}", format_capture_summary(capture));

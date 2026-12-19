@@ -11,7 +11,6 @@ use rand::rngs::OsRng;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-// Only the backup-profile tests use these.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -35,8 +34,6 @@ fn write_executable(path: &Path, content: &str) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Installs deterministic POSIX `/bin/sh` shims for `age-keygen`, `age`, `ssh`, `rclone`, and
-/// `sops-pq` so tests run cleanly inside the hermetic Nix build sandbox without external binaries.
 fn install_test_shims(bin_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(bin_dir)?;
 
@@ -290,8 +287,6 @@ async fn spawn_toggleable_relay(
     Ok(tx)
 }
 
-/// Shuts a daemon down and waits until every task holding its state has finished, so a
-/// restarted daemon is the only writer of the profile's audit ledger.
 #[cfg(feature = "backup")]
 async fn stop_daemon(daemon: latch_daemon::DaemonHandle) {
     let state = Arc::clone(daemon.state());
@@ -304,8 +299,6 @@ async fn stop_daemon(daemon: latch_daemon::DaemonHandle) {
     }
 }
 
-/// Starts the in-process `acme` daemon from its on-disk config with test-only overrides. The
-/// same master key reopens the local vault across restarts.
 #[cfg(feature = "backup")]
 async fn start_acme_daemon(
     cfg_path: &Path,
@@ -349,8 +342,6 @@ fn latch_cmd(
     cmd
 }
 
-// Built around backup-enabled profiles: `profile create --backup-mode`, `latch backup`,
-// and a `profile destroy` that purges backups all need the `backup` feature.
 #[cfg(feature = "backup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destruction() -> TestResult {
@@ -384,7 +375,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
 
     let latch_bin = env!("CARGO_BIN_EXE_latch");
 
-    // 1. `latch profile create acme --backend local --backup-mode crypto-shred ...`
     let create_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "profile",
@@ -436,17 +426,14 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         0o600
     );
 
-    // Duplicate `profile create acme` must fail
     let dup_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["profile", "create", "acme", "--backend", "local"])
         .output()?;
     assert!(!dup_out.status.success());
 
-    // Load created config (enable allow_non_root_keys_dir + ephemeral proxy ports for test) and start daemon!
     let master_key = VaultMasterKey::generate()?;
     let mut daemon = start_acme_daemon(&cfg_path, &shim_bin, &master_key).await?;
 
-    // 2. `latch --profile acme secret set`, `import-sops`, `list` (value-free!), `delete`
     let mut set_child = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "--profile",
@@ -467,7 +454,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
 
     let sops_file = tmp.path().join("secrets.yaml");
     std::fs::write(&sops_file, b"encrypted-sops-stub")?;
-    // `--sops-bin` wins over `SOPS_BIN`, which wins over plain `sops` on PATH.
     let bogus_sops = shim_bin.join("missing-sops");
     let sops_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .env("SOPS_BIN", &bogus_sops)
@@ -518,7 +504,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     assert!(!list_stdout.contains("SUPER_SECRET_PROD_API_KEY_999"));
     assert!(!list_stdout.contains("sk_live_sops_secret_123"));
 
-    // 3. `latch profile list` reports `acme` running (unlocked)
     let plist_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["profile", "list", "--json"])
         .output()?;
@@ -531,7 +516,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     assert_eq!(acme_entry["running"], true);
     assert_eq!(acme_entry["locked"], false);
 
-    // 4. `backup run` MUST reject classical age headers!
     let bad_hdr = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .env("FAKE_AGE_EMIT_CLASSICAL", "1")
         .args(["--profile", "acme", "backup", "run"])
@@ -543,7 +527,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         String::from_utf8_lossy(&bad_hdr.stderr)
     );
 
-    // 5. `backup run` succeeds across local1 + local2 + ssh + rclone (testing MD5 fallback too!)
     let bkup_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .env("FAKE_RCLONE_MD5_ONLY", "1")
         .args(["--profile", "acme", "backup", "run", "--json"])
@@ -557,7 +540,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     assert_eq!(bkup_json["items_restored_verified"], 3);
     assert_eq!(bkup_json["uploads"].as_array().map(Vec::len), Some(4));
 
-    // 6. `backup list` sees the backup on all 4 targets
     let blist_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["--profile", "acme", "backup", "list", "--json"])
         .output()?;
@@ -568,7 +550,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         assert_eq!(target_inv["stamps"].as_array().map(Vec::len), Some(1));
     }
 
-    // 7. Delete all secrets, then `backup restore latest --from nas` recovers all 3 items!
     for name in ["prod-api", "stripe_sops_key", "db_sops_pass"] {
         assert!(
             latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
@@ -600,7 +581,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     let restore_json: serde_json::Value = serde_json::from_slice(&restore_out.stdout)?;
     assert_eq!(restore_json["items_imported"], 3);
 
-    // 8. `backup purge --dry-run` touches nothing; denied `backup purge` fails closed; approved purges all!
     let purge_dry = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["--profile", "acme", "backup", "purge", "--dry-run"])
         .output()?;
@@ -611,11 +591,12 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         .args(["--profile", "acme", "backup", "purge"])
         .output()?;
     assert!(!purge_denied.status.success());
-    // Files MUST still exist after denied purge!
-    assert_eq!(std::fs::read_dir(&local1)?.count(), 2);
+    assert_eq!(
+        std::fs::read_dir(&local1)?.count(),
+        2,
+        "Files MUST still exist after denied purge"
+    );
 
-    // A denial silences the same admin action for the daemon's cooldown: the retry is refused
-    // without prompting the approver again, even once the approver would say yes.
     approve_flag.store(true, Ordering::SeqCst);
     let prompts_before = observed.lock().await.len();
     let purge_cooldown = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
@@ -626,7 +607,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     assert_eq!(observed.lock().await.len(), prompts_before);
     assert_eq!(std::fs::read_dir(&local1)?.count(), 2);
 
-    // The cooldown lives in daemon memory; restart rather than wait it out.
     stop_daemon(daemon).await;
     daemon = start_acme_daemon(&cfg_path, &shim_bin, &master_key)
         .await
@@ -647,13 +627,13 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         0
     );
 
-    // 9. Re-run backup so `profile destroy` also exercises remote target purge, and test `profile handover --export-to`
     assert!(
         latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
             .args(["--profile", "acme", "backup", "run"])
             .output()?
             .status
-            .success()
+            .success(),
+        "Re-run backup so `profile destroy` also exercises remote target purge, and test `profile handover --export-to`"
     );
     let handover_bundle = tmp.path().join("acme-handover.age");
     let handover_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
@@ -680,13 +660,13 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         0o600
     );
 
-    // 10. `profile destroy acme`: dry-run touches nothing, denied fails closed, approved wipes ALL!
     assert!(
         latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
             .args(["profile", "destroy", "acme", "--dry-run"])
             .output()?
             .status
-            .success()
+            .success(),
+        "`profile destroy acme`: dry-run touches nothing, denied fails closed, approved wipes ALL"
     );
     assert!(cfg_path.exists());
 
@@ -721,7 +701,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         0
     );
 
-    // Verify relay received `[acme]` host.name label and explicit S10 destruction targets!
     {
         let obs = observed.lock().await;
         assert!(obs.iter().any(|p| p.host.name.ends_with(" [acme]")));
@@ -754,7 +733,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
 
     daemon.shutdown().await;
 
-    // 11. Stopped profile destroy: fails closed when NO daemon is running, succeeds via `personal` daemon fallback!
     assert!(
         latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
             .args([
@@ -770,19 +748,18 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
             ])
             .output()?
             .status
-            .success()
+            .success(),
+        "Stopped profile destroy: fails closed when NO daemon is running, succeeds via `personal` daemon fallback"
     );
     let beta_cfg = home.join(".config/latch/profiles/beta/latch.toml");
     assert!(beta_cfg.exists());
 
-    // No daemon running at all -> MUST fail closed!
     let no_daemon_destroy = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["profile", "destroy", "beta"])
         .output()?;
     assert!(!no_daemon_destroy.status.success());
     assert!(beta_cfg.exists());
 
-    // Start `personal` daemon at default XDG_RUNTIME_DIR/latch/admin.sock -> fallback approval succeeds!
     let personal_rt = xdg_runtime.join("latch");
     std::fs::create_dir_all(&personal_rt)?;
     let personal_cfg = DaemonConfig {
@@ -805,7 +782,7 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
             keys_dirs: vec![keys_dir.clone()],
             backup_dir: None,
             user: "alice".to_owned(),
-            hostname: "macbook-pro".to_owned(),
+            hostname: "workstation".to_owned(),
             machine_id: b64::encode(&[0x77u8; 32]),
             browser_cookie_socket: None,
             allow_synced_passkeys: false,
@@ -872,8 +849,6 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
     Ok(())
 }
 
-// Built around backup-enabled profiles: `profile create --backup-mode`, `latch backup`,
-// and a `profile destroy` that purges backups all need the `backup` feature.
 #[cfg(feature = "backup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
@@ -906,7 +881,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
 
     let latch_bin = env!("CARGO_BIN_EXE_latch");
 
-    // S16: `profile create` resolves username from USER / LOGNAME (never hardcoded "kgriset")
     let create_acme = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .env("USER", "")
         .env("LOGNAME", "alice-ci")
@@ -938,7 +912,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     let mut acme_cfg = DaemonConfig::load_from_path(&acme_cfg_path)?;
     assert_eq!(acme_cfg.daemon.user, "alice-ci");
 
-    // Create a second profile `acme-prod` sharing the SAME backup directory!
     let create_prod = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .env("USER", "bob-ci")
         .args([
@@ -962,7 +935,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     let prod_json: serde_json::Value = serde_json::from_slice(&create_prod.stdout)?;
     let prod_cfg_path = PathBuf::from(prod_json["config_path"].as_str().ok_or("no prod cfg")?);
 
-    // S10: `profile destroy acme --config <acme-prod.toml>` MUST be refused!
     let mismatch_destroy = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "profile",
@@ -981,7 +953,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     assert!(acme_cfg_path.exists());
     assert!(prod_cfg_path.exists());
 
-    // Start `acme` daemon
     acme_cfg.daemon.allow_non_root_keys_dir = true;
     acme_cfg.daemon.age_bin = Some(shim_bin.join("age"));
     acme_cfg.daemon.reverse_proxy_addr = Some("127.0.0.1:0".parse()?);
@@ -994,7 +965,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     )
     .await?;
 
-    // S15: `--field-stdin` reads custom field value from stdin (never argv) and merges on update!
     let mut set1 = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "--profile",
@@ -1018,7 +988,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     }
     assert!(set1.wait_with_output()?.status.success());
 
-    // Merge update adding second field via `--field-stdin` preserves first field & username!
     let mut set2 = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "--profile",
@@ -1047,7 +1016,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     assert!(!list_sec_text.contains("tok-from-stdin"));
     assert!(!list_sec_text.contains("whsec-stdin"));
 
-    // S11: `profile handover --export-to` rejects classical recipient without `--allow-classical-recipient`
     let classical_key = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
     let handover_classical_out = tmp.path().join("handover-classical.age");
     let rejected_handover = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
@@ -1063,7 +1031,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     assert!(!rejected_handover.status.success());
     assert!(!handover_classical_out.exists());
 
-    // Succeeds when `--allow-classical-recipient` is explicitly passed!
     let allowed_handover = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "profile",
@@ -1082,10 +1049,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     );
     assert!(handover_classical_out.exists());
 
-    // S1 & S14: Create real backup for `acme`, plus seed:
-    // - `acme-prod` complete backup in the SAME directory
-    // - an older `acme` complete backup
-    // - a newer INCOMPLETE `acme` backup (missing `.key.age`)
     let run_bk = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["--profile", "acme", "backup", "run"])
         .output()?;
@@ -1104,7 +1067,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     let incomplete_new_acme_b = shared_backup_dir.join("latch-vault-acme-20991231T235959Z.backup");
     std::fs::write(&incomplete_new_acme_b, b"partial-failed-upload")?;
 
-    // S1: `acme`'s `backup list` must NEVER include `acme-prod`!
     let acme_list = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["--profile", "acme", "backup", "list", "--json"])
         .output()?;
@@ -1113,7 +1075,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     assert!(!acme_list_text.contains("acme-prod"));
     assert!(!acme_list_text.contains("20261211T160000Z"));
 
-    // S1: `backup restore ../escape` MUST be rejected!
     let bad_restore = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "--profile",
@@ -1134,9 +1095,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
         String::from_utf8_lossy(&bad_restore.stderr)
     );
 
-    // S1 & S14: `acme`'s `backup prune --keep 1` keeps the real complete backup (not evicted by
-    // the newer incomplete 20991231T235959Z upload!), prunes the older 20200101T000000Z pair,
-    // and NEVER touches `acme-prod`!
     let prune_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["--profile", "acme", "backup", "prune", "--keep", "1"])
         .output()?;
@@ -1150,7 +1108,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     assert!(prod_b.exists());
     assert!(prod_k.exists());
 
-    // S1: `acme`'s `backup restore latest` restores the preserved complete backup cleanly!
     let restore_ok = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args([
             "--profile",
@@ -1172,7 +1129,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     assert!(prod_b.exists());
     assert!(prod_k.exists());
 
-    // S1: `acme`'s `backup purge` and `profile destroy acme` NEVER touch `acme-prod`'s files!
     let purge_out = latch_cmd(latch_bin, &home, &xdg_runtime, &shim_bin, &rclone_root)
         .args(["--profile", "acme", "backup", "purge"])
         .output()?;
@@ -1192,10 +1148,6 @@ async fn s1_s10_s11_s14_s15_s16_cli_regressions() -> TestResult {
     Ok(())
 }
 
-/// Installs fake `launchctl`, `systemctl`, and `age-plugin-se` shims. The service managers run
-/// whatever `latchd` command line the rendered plist or unit names, record every invocation in
-/// `$FAKE_SERVICE_DIR`, and stop the daemon by pid, so the real user's LaunchAgents and systemd
-/// user units are never touched.
 fn install_service_shims(bin_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(bin_dir)?;
     write_executable(
@@ -1305,7 +1257,6 @@ exit 1
     Ok(())
 }
 
-/// Kills the shim-launched `latchd` if a test step fails before `profile stop`/`destroy`.
 struct ServicePidGuard(PathBuf);
 
 impl Drop for ServicePidGuard {
@@ -1327,8 +1278,6 @@ fn wait_for(timeout: std::time::Duration, mut done: impl FnMut() -> bool) -> boo
     done()
 }
 
-/// Helper entrypoint used by the standalone `latchd` shim when `cargo test -p latch-cli`
-/// runs in a fresh target directory without a prebuilt `latchd` binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "invoked by standalone latchd test shim"]
 async fn latchd_test_helper() -> TestResult {
@@ -1419,8 +1368,6 @@ async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult
     };
     let uid = latch_platform::current_uid();
 
-    // `personal` is allowed in `profile start` and `profile stop` (start reports missing config,
-    // stop succeeds cleanly when not running), while `profile destroy personal` remains refused.
     let personal_start_missing = run(&["profile", "start", "personal"], &[])?;
     assert!(!personal_start_missing.status.success());
     assert!(String::from_utf8_lossy(&personal_start_missing.stderr).contains("config not found"));
@@ -1438,7 +1385,6 @@ async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult
             .contains("refusing to destroy reserved `personal` profile")
     );
 
-    // `profile create --backend bitwarden` requires `--bitwarden-url` (refuses to emit invalid config).
     let bad_bw = run(
         &["profile", "create", "bw-bad", "--backend", "bitwarden"],
         &[],
@@ -1649,8 +1595,6 @@ async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult
     assert_eq!(restarted_json["secure_enclave_provisioned"], false);
     assert_eq!(restarted_json["locked"], !macos);
 
-    // If the service manager fails unexpectedly during uninstall, `profile destroy` propagates the
-    // error and refuses to delete profile data or config.
     let failed_uninstall = run(
         &["profile", "destroy", "svc"],
         &[("FAKE_SERVICE_UNINSTALL_FAIL", "1")],
@@ -1665,7 +1609,6 @@ async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult
         "data dir must not be deleted on uninstall error"
     );
 
-    // Restart so `svc` can approve its own clean destruction, then destroy cleanly.
     let restarted_again = run(&["profile", "start", "svc", "--json"], &[])?;
     assert!(
         restarted_again.status.success(),
@@ -1699,8 +1642,6 @@ async fn profile_start_stop_destroy_drive_one_service_definition() -> TestResult
         std::os::unix::net::UnixStream::connect(&cfg.daemon.agent_socket).is_err()
     }));
 
-    // `latch init --start` initializes and starts the `personal` profile service, and
-    // `latch profile stop personal` stops it cleanly.
     let init_started = run(
         &[
             "init",
@@ -1762,7 +1703,6 @@ fn profile_create_bitwarden_email_flag_and_omission_note() -> TestResult {
             .output()
     };
 
-    // `--bitwarden-email` is rejected with `--backend local`.
     let bad = run(&[
         "profile",
         "create",
@@ -1775,7 +1715,6 @@ fn profile_create_bitwarden_email_flag_and_omission_note() -> TestResult {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("--bitwarden-email"));
 
-    // With `--bitwarden-email`, `[bitwarden].email` is populated and no note is emitted.
     let with_email = run(&[
         "profile",
         "create",
@@ -1806,7 +1745,6 @@ fn profile_create_bitwarden_email_flag_and_omission_note() -> TestResult {
         Some("bob@example.com")
     );
 
-    // Without `--bitwarden-email`, `[bitwarden].email` is omitted and the guidance note is printed.
     let without_email = run(&[
         "profile",
         "create",
@@ -1839,7 +1777,6 @@ fn profile_create_bitwarden_email_flag_and_omission_note() -> TestResult {
         None
     );
 
-    // Non-JSON text output also prints the guidance note.
     let without_email_text = run(&[
         "profile",
         "create",
@@ -1898,7 +1835,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
         cmd.output()
     };
 
-    // Create a custom personal config outside `~/.config/latch/latch.toml` so default does NOT exist.
     let custom_cfg = tmp.path().join("alt-personal/latch.toml");
     let custom_cfg_arg = custom_cfg.display().to_string();
     let inited = run(
@@ -1923,8 +1859,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
         !home.join(".config/latch/latch.toml").exists(),
         "default personal config must not exist for this test"
     );
-    // Point sockets into a dedicated directory outside the default runtime dir so we prove
-    // `profile stop personal` resolves sockets from `LATCH_CONFIG`, not the fallback path.
     let alt_rt = tmp.path().join("alt-run");
     std::fs::create_dir_all(&alt_rt)?;
     let mut parsed_cfg = DaemonConfig::load_from_path(&custom_cfg)?;
@@ -1934,7 +1868,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
     std::fs::write(&custom_cfg, toml::to_string_pretty(&parsed_cfg)?)?;
     let canonical_custom = std::fs::canonicalize(&custom_cfg)?;
 
-    // A11: `profile start personal` and `profile stop personal` honor `LATCH_CONFIG`.
     let started = run(
         &["profile", "start", "personal", "--json"],
         &[("LATCH_CONFIG", &custom_cfg_arg)],
@@ -1956,7 +1889,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
         parsed_cfg.daemon.agent_socket.display().to_string()
     );
 
-    // Named profiles MUST ignore ambient `LATCH_CONFIG`.
     let named_ignored = run(
         &["profile", "start", "ghost"],
         &[("LATCH_CONFIG", &custom_cfg_arg)],
@@ -1988,8 +1920,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
         "custom agent socket must be closed after stop"
     );
 
-    // A12: If a previous listener keeps `agent_socket` open, `profile start` must abort instead
-    // of continuing to readiness and falsely succeeding.
     let stuck_cfg_path = tmp.path().join("stuck/latch.toml");
     let stuck_cfg_arg = stuck_cfg_path.display().to_string();
     let stuck_init = run(
@@ -2017,7 +1947,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
     stuck_cfg.daemon.admin_socket = stuck_rt.join("admin.sock");
     std::fs::write(&stuck_cfg_path, toml::to_string_pretty(&stuck_cfg)?)?;
 
-    // Bind a stubborn listener that keeps accepting connections on `agent_socket`.
     let stubborn = std::os::unix::net::UnixListener::bind(&stuck_cfg.daemon.agent_socket)?;
     stubborn.set_nonblocking(true)?;
     let keep_listening = Arc::new(AtomicBool::new(true));
@@ -2048,8 +1977,6 @@ async fn profile_start_stop_personal_honors_latch_config_and_aborts_when_socket_
     Ok(())
 }
 
-/// `latch vault delete` against a real in-process latchd whose Bitwarden backend is an
-/// axum mock: the plan, the pending approval, and both completions (token and `--wait`).
 mod vault_delete {
     use super::*;
     use axum::extract::{Path as ApiPath, State};
@@ -2086,7 +2013,6 @@ mod vault_delete {
 
     struct Remote {
         sync: SyncResponse,
-        /// `(permanent, cipher_id)` per remote mutation.
         writes: Vec<(bool, String)>,
     }
 
@@ -2272,7 +2198,6 @@ mod vault_delete {
         Ok(decode_ndjson_line(&reply)?)
     }
 
-    /// Runs the real `latch` binary off the runtime so latchd keeps serving meanwhile.
     async fn latch(admin_sock: &Path, args: &[&str]) -> Result<Output, Box<dyn std::error::Error>> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_latch"));
         cmd.arg("--admin-socket").arg(admin_sock).args(args);
@@ -2286,8 +2211,6 @@ mod vault_delete {
         )
     }
 
-    /// Asserts exit `code`, that neither stream carries a vault value, and that terminal
-    /// text has no bidi overrides or tabs.
     fn expect(out: &Output, code: i32) -> (String, String) {
         let (stdout, stderr) = text(out);
         assert_eq!(
@@ -2301,7 +2224,6 @@ mod vault_delete {
                 "{value:?} leaked:\nstdout={stdout:?}\nstderr={stderr:?}"
             );
         }
-        // `--json` keeps vault text verbatim for machines; terminal text must be safe.
         let human = if stdout.starts_with('{') {
             stderr.clone()
         } else {
@@ -2389,7 +2311,6 @@ mod vault_delete {
             .await?;
         let admin_sock = daemon.admin_socket_path().to_path_buf();
 
-        // Dry run: value-free, terminal-safe plan; nothing pending, nothing written.
         let (plan, _) = expect(
             &latch(&admin_sock, &["vault", "delete", ITEM, "--dry-run"]).await?,
             0,
@@ -2448,7 +2369,6 @@ mod vault_delete {
         );
         assert!(remote.lock().await.writes.is_empty());
 
-        // Trash, step 1: no wait and no token -> needs_approval, exit 4, nothing written.
         let (stdout, stderr) = expect(&latch(&admin_sock, &["vault", "delete", ITEM]).await?, 4);
         let request_id = stdout
             .trim()
@@ -2479,7 +2399,6 @@ mod vault_delete {
         );
         assert!(remote.lock().await.writes.is_empty());
 
-        // Trash, step 2: the approver signs the request; its token completes the deletion.
         let granted = admin_rpc(
             &admin_sock,
             AdminRequest::WaitAdminApproval {
@@ -2513,7 +2432,6 @@ mod vault_delete {
             assert!(has_line(&stdout, line), "missing {line:?} in:\n{stdout}");
         }
         assert_eq!(remote.lock().await.writes, [(false, ITEM.to_owned())]);
-        // The token was single-use.
         let (_, stderr) = expect(
             &latch(
                 &admin_sock,
@@ -2524,7 +2442,6 @@ mod vault_delete {
         );
         assert!(stderr.starts_with("latch: "), "{stderr}");
 
-        // Purge, step 1 in JSON mode: the full response on stdout, guidance on stderr, exit 4.
         let out = latch(
             &admin_sock,
             &["--json", "vault", "delete", ITEM, "--permanent"],
@@ -2546,8 +2463,6 @@ mod vault_delete {
             "{stderr}"
         );
 
-        // Purge, step 2: `--request-id` waits on the existing pending request in-process without
-        // exposing a raw approval token, and finishes the purge.
         let (stdout, stderr) = expect(
             &latch(
                 &admin_sock,
@@ -2595,7 +2510,6 @@ mod vault_delete {
             Some(&["permanent_delete".to_owned()][..])
         );
 
-        // The item is gone from the plan source too; a retry reports it and changes nothing.
         let (stdout, _) = expect(
             &latch(
                 &admin_sock,

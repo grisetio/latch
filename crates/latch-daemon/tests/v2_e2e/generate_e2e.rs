@@ -860,11 +860,10 @@ async fn onboard_ddg_bitwarden_secure_note_survives_sync_and_mints_alias() -> Te
         json!({"status":"otp_sent","username":"test_user"})
     );
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
-    // Personal Login sync alone does not include notes.
-    assert!(matches!(
-        onboard(Some(OTP)).await,
-        Err((DecisionCode::Denied, _))
-    ));
+    assert!(
+        matches!(onboard(Some(OTP)).await, Err((DecisionCode::Denied, _))),
+        "Personal Login sync alone does not include notes"
+    );
     assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
     state
         .config
@@ -920,13 +919,11 @@ async fn onboard_ddg_bitwarden_secure_note_survives_sync_and_mints_alias() -> Te
                 .any(|value| value == TOKEN.as_bytes())
         );
     }
-    // A cached duplicate fails before the OTP is spent.
-    assert!(matches!(
-        onboard(Some(OTP)).await,
-        Err((DecisionCode::Denied, _))
-    ));
+    assert!(
+        matches!(onboard(Some(OTP)).await, Err((DecisionCode::Denied, _))),
+        "A cached duplicate fails before the OTP is spent"
+    );
     assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
-    // A fresh remote snapshot must catch duplicates missing from the mirror too.
     assert!(
         state
             .vault_store
@@ -936,7 +933,8 @@ async fn onboard_ddg_bitwarden_secure_note_survives_sync_and_mints_alias() -> Te
             .ok_or("locked")?
             .lock()
             .map_err(|_| "poison")?
-            .delete_neutral_item(latch_bitwarden::LEGACY_STORE_VAULT, id)?
+            .delete_neutral_item(latch_bitwarden::LEGACY_STORE_VAULT, id)?,
+        "A fresh remote snapshot must catch duplicates missing from the mirror too"
     );
     assert!(matches!(
         onboard(Some(OTP)).await,
@@ -1071,7 +1069,6 @@ async fn onboard_ddg_rechecks_vault_after_exchange_without_blocking_writers() ->
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    // Malformed OTP (control char) must fail upfront with Denied, never BrokerDown.
     let bad_otp = state
         .onboard_duckduckgo_with_base(
             &base,
@@ -1137,7 +1134,6 @@ async fn onboard_ddg_rechecks_vault_after_exchange_without_blocking_writers() ->
                 .all(|v| v != TOKEN.as_bytes())
         );
     }
-    // Agent revoke_thread("admin") must NOT abort an in-flight admin onboarding.
     {
         let exchange = state.onboard_duckduckgo_with_base(
             &base,
@@ -1251,8 +1247,6 @@ async fn bitwarden_round_trip_retry_adoption_and_serialized_sync() -> TestResult
     }
     assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
 
-    // One 500 happens before persistence, the other after. Only the former
-    // should retry the POST, and neither should request a second alias.
     for (i, lost_reply) in [false, true].into_iter().enumerate() {
         let mut request = with_duck(&format!("retry-{i}"), &format!("https://retry-{i}.example"));
         {
@@ -1280,7 +1274,6 @@ async fn bitwarden_round_trip_retry_adoption_and_serialized_sync() -> TestResult
                     .code,
                 DecisionCode::Denied
             );
-            // The mirror can already contain the committed duplicate after sync.
             state.sync_bitwarden(None, false).await?;
         } else if let AgentRequest::GenerateLogin { name, .. } = &mut request {
             *name = "  RETRY-0 ".to_owned();
@@ -1296,8 +1289,6 @@ async fn bitwarden_round_trip_retry_adoption_and_serialized_sync() -> TestResult
         assert_eq!(remote.lock().await.cipher_posts.len(), i + 2);
         assert_eq!(rpc_agent(agent, request).await?.code, DecisionCode::Denied);
     }
-    // Hold a pre-create sync response after snapshotting. No login can POST
-    // or reach the mirror until that stale snapshot has been applied.
     let (started, waiting) = oneshot::channel();
     let (resume, release) = oneshot::channel();
     remote.lock().await.pause_sync = Some((started, release));
@@ -1567,10 +1558,10 @@ async fn unready_provider_and_exhausted_quota_fail_before_signed_approval() -> T
     duck["approval_tier"] = json!("signed_approval");
     configure(&daemon, json!([duck]))?;
 
-    // Missing provider token must fail closed before requesting signed approval.
     assert_eq!(
         rpc_agent(sock, alias(None)).await?.code,
-        DecisionCode::Denied
+        DecisionCode::Denied,
+        "Missing provider token must fail closed before requesting signed approval"
     );
     assert_eq!(
         rpc_agent(sock, with_duck("missing-tok", ORIGIN))
@@ -1580,15 +1571,12 @@ async fn unready_provider_and_exhausted_quota_fail_before_signed_approval() -> T
     );
     assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
 
-    // Reject `domain` on providers that only accept `allowed_domains`.
     let bad_domain = configure(
         &daemon,
         json!([{"id":"sl","kind":"simplelogin","vault_item_id":"provider","domain":"simplelogin.com"}]),
     );
     assert!(bad_domain.is_err());
 
-    // After exhausting the external burst limit (capacity 2), a signed-approval call
-    // must fail immediately with Denied instead of prompting the user again.
     configure(&daemon, json!([mock.duck()]))?;
     install_token(&daemon)?;
     assert_eq!(rpc_agent(sock, alias(None)).await?.code, DecisionCode::Ok);

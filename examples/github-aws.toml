@@ -1,6 +1,3 @@
-# GitHub App and AWS SigV4 protocol signer configuration.
-# Read capabilities are auto-approved; write capabilities require a signed hardware approval.
-
 config_version = 2
 
 [vault]

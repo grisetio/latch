@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use clap::{ArgGroup, Parser, ValueEnum};
 use latch_conformance::{
     Result, schema_gen,
@@ -24,8 +26,6 @@ enum Format {
         "target_approver", "target_vault_exec",
     ])),
     group(ArgGroup::new("exec").args(["target_approver", "target_vault_exec"])),
-    // Require groups because clap waives a direct requirement if the
-    // requested flag conflicts with an already-selected mode.
     group(ArgGroup::new("offline").arg("vectors")),
     group(ArgGroup::new("generate").arg("generate_schemas")),
     group(ArgGroup::new("agent").arg("target_agent")),
@@ -33,45 +33,118 @@ enum Format {
     group(ArgGroup::new("vault").arg("target_vault_exec")),
 )]
 struct Cli {
-    #[arg(long)]
+    #[arg(long, help = "Check the offline test vectors and schemas")]
     vectors: bool,
-    #[arg(long, requires = "offline", default_value = "spec/v1/vectors")]
+    #[arg(
+        long,
+        requires = "offline",
+        default_value = "spec/v1/vectors",
+        help = "Test vector directory for `--vectors`"
+    )]
     vectors_dir: PathBuf,
-    #[arg(long, requires = "offline", default_value = "schemas/v1")]
+    #[arg(
+        long,
+        requires = "offline",
+        default_value = "schemas/v1",
+        help = "JSON Schema directory for `--vectors`"
+    )]
     schemas_dir: PathBuf,
-    #[arg(long, requires = "out")]
+    #[arg(
+        long,
+        requires = "out",
+        help = "Write the v1 wire JSON Schemas into `--out`"
+    )]
     generate_schemas: bool,
-    #[arg(long, requires = "generate", value_name = "DIR")]
+    #[arg(
+        long,
+        requires = "generate",
+        value_name = "DIR",
+        help = "Output directory for `--generate-schemas`"
+    )]
     out: Option<PathBuf>,
-    #[arg(long, value_name = "SOCK")]
+    #[arg(long, value_name = "SOCK", help = "Check a broker's `agent-v1` socket")]
     target_agent: Option<PathBuf>,
-    #[arg(long, requires = "agent", default_value = "conformance")]
+    #[arg(
+        long,
+        requires = "agent",
+        default_value = "conformance",
+        help = "Session ID for `--target-agent` requests"
+    )]
     session_id: String,
-    /// Require this capability in the catalog without requesting a lease.
-    #[arg(long, requires = "agent", value_parser = parse_cap)]
+    #[arg(
+        long,
+        requires = "agent",
+        value_parser = parse_cap,
+        help = "Require this capability in the catalog without requesting a lease",
+    )]
     test_cap: Option<CapId>,
-    #[arg(long, value_name = "SOCK")]
+    #[arg(
+        long,
+        value_name = "SOCK",
+        help = "Check a browser adapter `browser-v1` socket"
+    )]
     target_browser: Option<PathBuf>,
-    #[arg(long, requires = "keys_dir", value_name = "CMD")]
+    #[arg(
+        long,
+        requires = "keys_dir",
+        value_name = "CMD",
+        help = "Check an `approval-v1` hardware approver command"
+    )]
     target_approver: Option<PathBuf>,
-    #[arg(long, requires = "approver", value_name = "DIR")]
+    #[arg(
+        long,
+        requires = "approver",
+        value_name = "DIR",
+        help = "Enrolled approval key directory for `--target-approver`"
+    )]
     keys_dir: Option<PathBuf>,
-    #[arg(long, requires = "approver", value_parser = clap::value_parser!(i64).range(0..))]
+    #[arg(
+        long,
+        requires = "approver",
+        value_parser = clap::value_parser!(i64).range(0..),
+        help = "Unix time for `--target-approver` payloads (default: the current time)",
+    )]
     now: Option<i64>,
-    #[arg(long, value_name = "CMD")]
+    #[arg(
+        long,
+        value_name = "CMD",
+        help = "Check a `vault-exec-v1` provider command"
+    )]
     target_vault_exec: Option<PathBuf>,
-    /// Resolve only this explicitly selected test item.
-    #[arg(long, requires = "vault")]
+    #[arg(
+        long,
+        requires = "vault",
+        help = "Resolve only this explicitly selected test item"
+    )]
     item: Option<String>,
-    #[arg(long, requires = "vault", default_value = "password")]
+    #[arg(
+        long,
+        requires = "vault",
+        default_value = "password",
+        help = "Field to resolve for `--item`"
+    )]
     field: String,
-    #[arg(long, requires = "vault")]
+    #[arg(
+        long,
+        requires = "vault",
+        help = "Item ID that must resolve as `not_found`"
+    )]
     missing_item: Option<String>,
-    #[arg(long, requires = "exec", allow_hyphen_values = true)]
+    #[arg(
+        long,
+        requires = "exec",
+        allow_hyphen_values = true,
+        help = "Argument for the `--target-approver` or `--target-vault-exec` command; repeatable"
+    )]
     arg: Vec<String>,
-    #[arg(long, value_enum, default_value_t = Format::Text)]
+    #[arg(long, value_enum, default_value_t = Format::Text, help = "Report format")]
     format: Format,
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(
+        long,
+        default_value_t = 10,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Deadline in seconds for the whole selected probe",
+    )]
     timeout_secs: u64,
 }
 

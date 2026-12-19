@@ -1,5 +1,3 @@
-//! Bitwarden KDF primitives (PBKDF2-HMAC-SHA256, Argon2id) and HKDF-SHA256 key stretching.
-
 use crate::CryptoError;
 use crate::secret::SecretBytes;
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -11,11 +9,8 @@ use sha2::{Digest as _, Sha256};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Minimum PBKDF2-HMAC-SHA256 iterations enforced for live Bitwarden vaults.
 pub const PBKDF2_LIVE_MIN_ITERATIONS: u32 = 600_000;
-/// Minimum Argon2id memory (32 MiB in KiB) enforced for live Bitwarden vaults.
 pub const ARGON2_LIVE_MIN_MEMORY_KIB: u32 = 32 * 1024;
-/// Minimum Argon2id iterations enforced for live Bitwarden vaults.
 pub const ARGON2_LIVE_MIN_ITERATIONS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +33,6 @@ pub struct KdfPolicy {
 }
 
 impl KdfPolicy {
-    /// Strict production KDF floors for live vaults.
     pub const fn live() -> Self {
         Self {
             min_pbkdf2_iterations: PBKDF2_LIVE_MIN_ITERATIONS,
@@ -47,7 +41,6 @@ impl KdfPolicy {
         }
     }
 
-    /// Explicit relaxed bounds for fast automated test suites only.
     pub const fn custom_for_tests(
         min_pbkdf2_iterations: u32,
         min_argon2_memory_kib: u32,
@@ -61,7 +54,6 @@ impl KdfPolicy {
     }
 }
 
-/// 64-byte stretched Bitwarden master key split into 32-byte `enc` and 32-byte `mac` keys.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StretchedMasterKey {
     enc: [u8; 32],
@@ -88,7 +80,6 @@ fn normalize_email(email: &str) -> String {
     email.trim().to_ascii_lowercase()
 }
 
-/// Derives a 32-byte Bitwarden master key using strict live KDF floors.
 pub fn derive_master_key(
     password: &[u8],
     email: &str,
@@ -97,7 +88,6 @@ pub fn derive_master_key(
     derive_master_key_with_policy(password, email, spec, KdfPolicy::live())
 }
 
-/// Derives a 32-byte Bitwarden master key validating against an explicit `KdfPolicy`.
 pub fn derive_master_key_with_policy(
     password: &[u8],
     email: &str,
@@ -152,7 +142,6 @@ pub fn derive_master_key_with_policy(
     }
 }
 
-/// Computes Bitwarden's 1-iteration PBKDF2-HMAC-SHA256 master password hash (base64).
 pub fn derive_master_password_hash(
     master_key: &SecretBytes,
     password: &[u8],
@@ -170,7 +159,6 @@ pub fn derive_master_password_hash(
     Ok(encoded)
 }
 
-/// Stretches a 32-byte master key via HKDF-SHA256-Expand (`info = "enc"` / `"mac"`).
 pub fn stretch_master_key(master_key: &SecretBytes) -> Result<StretchedMasterKey, CryptoError> {
     if master_key.len() != 32 {
         return Err(CryptoError::InvalidKeyLength {

@@ -1,6 +1,3 @@
-//! Unix domain socket peer identity (`LOCAL_PEERCRED`/`LOCAL_PEERPID`/`LOCAL_PEERTOKEN` on macOS,
-//! `SO_PEERCRED` on Linux) and socket file permissions.
-
 use crate::PlatformError;
 use std::ffi::CString;
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
@@ -35,7 +32,6 @@ pub fn set_socket_permissions(path: &Path, mode: u32) -> Result<(), PlatformErro
     Ok(())
 }
 
-/// Resolves a group name or numeric GID string to a POSIX `gid_t` (`u32`).
 pub fn resolve_group_gid(group: &str) -> Result<u32, PlatformError> {
     let trimmed = group.trim();
     if trimmed.is_empty() {
@@ -76,14 +72,11 @@ pub fn resolve_group_gid(group: &str) -> Result<u32, PlatformError> {
     }
 }
 
-/// Changes the group ownership of `path` to `gid` while leaving owner UID unchanged.
 pub fn chown_socket_group(path: &Path, gid: u32) -> Result<(), PlatformError> {
     chown(path, None, Some(gid))?;
     Ok(())
 }
 
-/// Ensures `dir` exists with mode `0700` (private) or `0750` (when `group_gid` is set),
-/// optionally chowning the directory's group as well.
 pub fn ensure_socket_dir(dir: &Path, group_gid: Option<u32>) -> Result<(), PlatformError> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
@@ -105,9 +98,6 @@ pub fn ensure_socket_dir(dir: &Path, group_gid: Option<u32>) -> Result<(), Platf
     Ok(())
 }
 
-/// Binds a Unix domain listener without exposing default-umask permissions before `chmod`/`chown`.
-/// Stages the socket inside a private `0700` subdirectory when path length permits, sets mode and
-/// optional group ownership, then atomically renames the socket into place.
 pub fn bind_unix_socket_secure(
     path: &Path,
     mode: u32,
@@ -128,7 +118,6 @@ pub fn bind_unix_socket_secure(
     let stage_dir: PathBuf = parent.join(format!(".s{rand_suffix}"));
     let stage_sock = stage_dir.join("s");
 
-    // macOS sun_path limit is 104 bytes; use staging dir whenever the staged path fits safely.
     if stage_sock.as_os_str().len() < 96 && std::fs::create_dir(&stage_dir).is_ok() {
         let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
         let bind_res = StdUnixListener::bind(&stage_sock);
@@ -162,7 +151,6 @@ pub fn bind_unix_socket_secure(
     Ok(listener)
 }
 
-/// Verifies that `path` is a real Unix socket (not a symlink) owned by `expected_uid`.
 pub fn verify_socket_owner(path: &Path, expected_uid: u32) -> Result<(), PlatformError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| PlatformError::InsecurePath {
         path: path.display().to_string(),
@@ -203,7 +191,6 @@ impl Drop for TermiosEchoGuard {
     }
 }
 
-/// Reads a secret passphrase from stdin without echoing when attached to a TTY.
 pub fn read_secret_line(prompt: &str) -> Result<String, PlatformError> {
     let stdin = std::io::stdin();
     let is_tty = stdin.is_terminal();
@@ -252,7 +239,6 @@ pub fn read_secret_line(prompt: &str) -> Result<String, PlatformError> {
     Ok(line)
 }
 
-/// Extracts OS-verified peer credentials from a connected Unix domain socket.
 pub fn peer_identity(stream: &impl AsRawFd) -> Result<PeerIdentity, PlatformError> {
     peer_identity_raw(stream.as_raw_fd())
 }

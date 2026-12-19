@@ -1,6 +1,3 @@
-# Minimal local-only Latch broker configuration.
-# Uses an encrypted local SQLite vault and binds only agent.sock and admin.sock.
-
 config_version = 2
 
 [vault]

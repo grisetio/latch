@@ -1,16 +1,3 @@
-//! `latch run`: runs an unmodified command with credentials it never has to know how to
-//! fetch. Every source ends in the same masked runner:
-//!
-//! configured `http` / `exec` capabilities, `--broker --route` ad-hoc routes,
-//! `--env NAME=latch://...` references, `--capture`, `--item`, and `<CAP> --stdin` all open a
-//! daemon-owned run grant (`run_open`) on one held `agent.sock` connection, register
-//! process-tree taint (`run_begin`) before the child spawns, and close the grant
-//! (`run_close`) when it exits or when anything before the spawn fails.
-//!
-//! The child sees only standard facades: env vars, `*_BASE_URL`, `HTTPS_PROXY` plus a
-//! per-run CA bundle, or stdin. Its stdout/stderr are chunk-buffered and masked against
-//! every released secret with a 100ms tail hold.
-
 use crate::client::{AgentControlSession, ClientError};
 use latch_protocol::{
     AdhocRouteSpec, AgentRequest, AgentResponsePayload, AuthScheme, DecisionCode, EnvRefSpec,
@@ -28,15 +15,10 @@ use std::thread;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// URI schemes that name a vault field (`latch://[vault/]item/field`). `deadbolt://` is a
-/// first-class alias.
 const SECRET_REF_SCHEMES: [&str; 2] = ["latch://", "deadbolt://"];
 
-/// Default `NO_PROXY` for the forward-proxy facade: loopback never goes through the proxy.
 const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
 
-/// CA bundle variables honored by OpenSSL, Python `requests`, curl, the AWS SDKs, git, and
-/// cargo. They point at system roots plus the per-run CA, so tunnelled hosts stay trusted.
 const CA_BUNDLE_VARS: [&str; 6] = [
     "SSL_CERT_FILE",
     "REQUESTS_CA_BUNDLE",
@@ -46,7 +28,6 @@ const CA_BUNDLE_VARS: [&str; 6] = [
     "CARGO_HTTP_CAINFO",
 ];
 
-/// Additive CA variables (Node, Deno) that take only the extra certificate.
 const CA_EXTRA_VARS: [&str; 2] = ["NODE_EXTRA_CA_CERTS", "DENO_CERT"];
 
 const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
@@ -57,12 +38,6 @@ pub fn is_secret_ref(value: &str) -> bool {
         .any(|scheme| value.starts_with(scheme) && value.len() > scheme.len())
 }
 
-/// Parses one `--route ALIAS=URL[,KEY=VALUE...]` (Deadbolt-compatible).
-///
-/// Credential keys: `bearer=REF`; `header=NAME,secret=REF` or `header=NAME=REF`;
-/// `sigv4=REGION/SERVICE,access-key=REF,secret-key=REF[,session-token=REF]`.
-/// Shape keys: `env=NAME`, `base-env=NAME`, `method=M`, `prefix=P`, `glob=G`,
-/// `max-body=BYTES` (`method`, `prefix`, and `glob` repeat).
 pub fn parse_route(spec: &str) -> Result<AdhocRouteSpec, String> {
     let bad = |detail: &str| format!("invalid `--route {spec}`: {detail}");
     let mut parts = spec.split(',');
@@ -208,10 +183,6 @@ pub fn parse_route(spec: &str) -> Result<AdhocRouteSpec, String> {
     Ok(route)
 }
 
-/// Parses a `.env`-style template literally: `KEY=VALUE` lines, `#` comment lines, blank
-/// lines, an optional `export ` prefix, and one pair of matching single or double quotes
-/// around the whole value. Nothing is expanded: `$VAR`, `$(cmd)`, backticks, and escapes stay
-/// exactly as written.
 pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
     for (index, raw) in text.lines().enumerate() {
@@ -246,7 +217,6 @@ pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// POSIX portable environment variable name.
 pub fn is_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
@@ -255,9 +225,6 @@ pub fn is_env_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// `NAME=VALUE` bindings for one run, split into vault references (resolved by latchd) and
-/// literals (passed straight to the child). Later bindings win, so `--env` overrides
-/// `--env-file`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EnvBindings {
     pub refs: Vec<EnvRefSpec>,
@@ -288,7 +255,6 @@ impl EnvBindings {
     }
 }
 
-/// Why a run did not produce a child exit code.
 #[derive(Debug)]
 pub enum RunError {
     Broker(ClientError),
@@ -308,7 +274,6 @@ impl std::fmt::Display for RunError {
     }
 }
 
-/// Per-run CA files for the forward-proxy facade, removed when dropped (after the child exits).
 struct RunCaFiles {
     dir: tempfile::TempDir,
     bundle: PathBuf,
@@ -348,10 +313,6 @@ fn write_new_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("failed writing `{}`: {e}", path.display()))
 }
 
-/// The child's environment for an opened run: value-free daemon entries (placeholders,
-/// `*_BASE_URL`), released `exec` secrets, the proxy and CA facade, and `literals`. A name
-/// set twice is refused rather than silently shadowed. Returned with the values to mask, in
-/// a container that zeroizes both on drop.
 fn run_env(
     opened: &RunOpenedPayload,
     ca_files: Option<&RunCaFiles>,
@@ -402,9 +363,6 @@ fn run_env(
         }
         add("NODE_USE_ENV_PROXY", "1", "proxy facade")?;
     }
-    // Loopback must bypass any ambient proxy in base-URL mode and the run proxy itself in
-    // forward mode. The child sees one list in both spellings: the run's own entries (from
-    // latchd or --env), then the caller's ambient entries, then loopback.
     if opened.proxy_url.is_some() || env.contains_key("NO_PROXY") || env.contains_key("no_proxy") {
         let no_proxy = merge_no_proxy(
             [
@@ -424,7 +382,6 @@ fn run_env(
     Ok(out)
 }
 
-/// Joins comma-separated `NO_PROXY` lists in order, dropping blanks and repeats.
 fn merge_no_proxy<'a>(lists: impl Iterator<Item = &'a str>) -> String {
     let mut seen: Vec<&str> = Vec::new();
     for entry in lists.flat_map(|list| list.split(',')).map(str::trim) {
@@ -435,8 +392,6 @@ fn merge_no_proxy<'a>(lists: impl Iterator<Item = &'a str>) -> String {
     seen.join(",")
 }
 
-/// Strings that must never reach the agent through the child's output: released secrets,
-/// and the per-run proxy token (it authorizes requests through this run's grant).
 fn run_scrub_values(opened: &RunOpenedPayload) -> Vec<String> {
     let mut scrub = opened
         .exec_env
@@ -468,32 +423,18 @@ fn run_scrub_values(opened: &RunOpenedPayload) -> Vec<String> {
     scrub
 }
 
-/// How the child receives what latchd released for the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
-    /// Capabilities, routes, and env refs: any released `exec` secrets arrive as env vars.
     Brokered,
-    /// A capture or vault item secret in one env var.
     Env,
-    /// One secret on the child's stdin.
     Stdin,
 }
 
-/// How an opened run ended: the child's exit code (or why nothing ran), and whether latchd
-/// confirmed `run_close`, which releases the caller's taint.
 pub struct RunOutcome {
     pub exit: Result<i32, RunError>,
     pub closed: Result<(), String>,
 }
 
-/// Runs `cmd` under an opened run grant held by `session`, for every `latch run` source.
-///
-/// Checks that latchd honored the requested delivery (`stdin` or env), writes the
-/// forward-proxy CA files (if any), builds the child environment, registers this process as
-/// the run's taint root (`run_begin`) BEFORE spawning, and runs the child with masked output.
-/// `run_close` is sent whatever happened, so a refused delivery, a failed `run_begin`, or a
-/// command that cannot spawn still releases the grant and the taint at once. The CA directory
-/// is removed when this returns; latchd also revokes the grant if `session` drops first.
 pub fn run_opened(
     session: &mut AgentControlSession,
     opened: &RunOpenedPayload,
@@ -533,9 +474,6 @@ fn begin_and_run(
     delivery: Delivery,
     ca_dir: &mut Option<RunCaFiles>,
 ) -> Result<i32, RunError> {
-    // A daemon that ignored the delivery mode or the source (version skew) would put a
-    // secret meant for stdin into the environment, the reverse, or release nothing at all.
-    // Refuse rather than run the command any of those ways.
     let exec = opened.exec_env.as_ref();
     let on_stdin = exec.is_some_and(|e| e.stdin_secret.is_some());
     let in_env = exec.is_some_and(|e| !e.env.is_empty());
@@ -578,7 +516,6 @@ fn begin_and_run(
     let exec_env = run_env(opened, ca_files, literals, &|name| std::env::var_os(name))
         .map_err(RunError::Setup)?;
 
-    // Best effort: on Linux, orphaned grandchildren stay inside this process tree.
     let _ = latch_platform::enable_child_subreaper();
     let begin = session
         .request(AgentRequest::RunBegin {
@@ -595,7 +532,6 @@ fn begin_and_run(
                 .unwrap_or_else(|| "latchd did not activate the run".to_owned()),
         ));
     }
-    // `exec_env` is consumed and zeroized on drop once the command exits.
     run_with_masked_output(
         cmd,
         &exec_env.env,
@@ -607,12 +543,6 @@ fn begin_and_run(
 
 const TAIL_HOLD_MS: u64 = 100;
 
-/// Runs `cmd` with ephemeral in-memory `env` injection and masks any occurrences of
-/// `scrub_values` (raw, URL-encoded, base64, JSON-escaped) across arbitrary stdout/stderr
-/// chunk boundaries with a 100ms tail hold.
-///
-/// With `stdin_secret`, the child's stdin is a pipe that receives exactly those bytes
-/// (no trailing newline) followed by EOF; otherwise the child inherits our stdin.
 fn run_with_masked_output(
     cmd: &[String],
     env: &BTreeMap<String, String>,
@@ -662,14 +592,10 @@ where
         .stderr(Stdio::piped())
         .spawn()?;
 
-    // Feed stdin on its own thread so a secret larger than the pipe buffer, or a child
-    // that never reads stdin, can never deadlock against the stdout/stderr pumps or
-    // `wait()`. Dropping the pipe right after the write delivers EOF.
     let stdin_writer = match (stdin_secret, child.stdin.take()) {
         (Some(secret), Some(mut pipe)) => {
             let bytes = Zeroizing::new(secret.as_bytes().to_vec());
             Some(thread::spawn(move || {
-                // EPIPE here only means the child exited or closed stdin early.
                 let _ = pipe.write_all(&bytes);
                 let _ = pipe.flush();
                 drop(pipe);
@@ -697,8 +623,6 @@ where
     if let Some(h) = stderr_handle {
         let _ = h.join();
     }
-    // A background grandchild may still hold stdin open without reading it. Never block
-    // on that writer: join it only once it has finished, otherwise leave it detached.
     if let Some(h) = stdin_writer
         && h.is_finished()
     {
@@ -966,12 +890,13 @@ mod tests {
             exec.env.get("TOOL_SECRET").map(String::as_str),
             Some("exec-secret-1")
         );
-        // The run token and every released secret are masked in output.
-        assert!(exec.scrub_values.contains(&"ab".repeat(32)));
+        assert!(
+            exec.scrub_values.contains(&"ab".repeat(32)),
+            "The run token and every released secret are masked in output"
+        );
         assert!(exec.scrub_values.contains(&proxy_url));
         assert!(exec.scrub_values.contains(&"exec-secret-1".to_owned()));
 
-        // An ambient NO_PROXY is merged ahead of loopback and mirrored.
         let exec = run_env(&opened, Some(&files), &BTreeMap::new(), &|name| {
             (name == "no_proxy").then(|| "corp.internal, localhost".into())
         })?;
@@ -1019,7 +944,6 @@ mod tests {
         assert_eq!(out, format!("before {} after", "*".repeat(secret.len())));
     }
 
-    /// Clonable in-memory sink standing in for the parent's stdout/stderr.
     #[derive(Clone, Default)]
     struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -1100,7 +1024,6 @@ mod tests {
 
     #[test]
     fn child_that_never_reads_large_stdin_secret_completes() -> Result<(), std::io::Error> {
-        // Far larger than any OS pipe buffer: a blocking inline write would deadlock.
         let secret = "q".repeat(1 << 20);
         let (code, out, _) = run_capturing(
             &sh("printf done; exit 0"),

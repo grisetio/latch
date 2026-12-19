@@ -1,8 +1,4 @@
-//! Vault provider plane: a neutral item model, `latch://` / `deadbolt://` secret references,
-//! and closed, enum-dispatched providers (`local`, `bitwarden`, `deadbolt`, `exec`).
-//!
-//! Mirrored providers (`local`, `bitwarden`) keep items in Latch's encrypted `VaultStore`. Live
-//! providers (`deadbolt`, `exec`) are queried on demand and never write a value to Latch's disk.
+#![forbid(unsafe_code)]
 
 pub mod bitwarden;
 pub mod deadbolt;

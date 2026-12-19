@@ -1,4 +1,4 @@
-//! Capability lease management, strict HTTP/origin policy matchers, and hash-chained audit logging.
+#![forbid(unsafe_code)]
 
 pub mod audit;
 pub mod cap_table;

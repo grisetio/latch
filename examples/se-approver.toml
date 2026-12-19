@@ -1,0 +1,55 @@
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "/run/user/1000/latch/agent.sock"
+admin_socket = "/run/user/1000/latch/admin.sock"
+ssh_agent_socket = "/run/user/1000/latch/ssh-agent.sock"
+reverse_proxy_addr = "127.0.0.1:8788"
+vault_db_path = "/var/lib/latch/vault.db"
+audit_log_path = "/var/lib/latch/audit.jsonl"
+audit_head_path = "/var/lib/latch/audit.head"
+keys_dirs = ["/etc/latch/keys/alice"]
+user = "alice"
+hostname = "workstation"
+allow_synced_passkeys = false
+
+[[approvers]]
+kind = "local_fido2"
+name = "yubikey"
+
+[[approvers]]
+kind = "local_secure_enclave"
+name = "touch-id"
+binary = "/usr/local/bin/latch-se-approver"
+key_file = "/var/lib/latch/se-approver.key"
+
+[[capabilities]]
+id = "prod.deploy.api"
+verb = "http"
+auth_scheme = "bearer"
+description = "Trigger production deployments with single-use hardware approval"
+approval_tier = "signed_approval"
+default_ttl_secs = 120
+default_max_uses = 1
+vault_item_id = "prod-deploy-token"
+service_prefix = "prod-deploy"
+base_url_env = "DEPLOY_API_BASE_URL"
+scheme = "https"
+host = "deploy.example.com"
+path_glob = "/v1/releases/**"
+methods = ["POST"]
+
+[[capabilities]]
+id = "prod.ssh.bastion"
+verb = "ssh"
+description = "OpenSSH bastion login gated by hardware approval"
+approval_tier = "signed_approval"
+default_ttl_secs = 300
+default_max_uses = 1
+vault_item_id = "prod-bastion-ssh-key"
+ssh_allow_login = true
+ssh_allow_sshsig = false
+ssh_require_session_bind = true

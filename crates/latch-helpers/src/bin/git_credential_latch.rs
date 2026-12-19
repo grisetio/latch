@@ -1,4 +1,4 @@
-//! `git-credential-latch` — standard Git credential helper speaking `agent.sock`.
+#![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 

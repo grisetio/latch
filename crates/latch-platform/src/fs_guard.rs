@@ -1,13 +1,7 @@
-//! Ownership and permission hardening for enrolled approval key directories
-//! (`/etc/latch/keys/<user>`).
-
 use crate::PlatformError;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-/// Verifies that `dir` is a real directory (not a symlink), not group- or world-writable,
-/// and (unless `allow_non_root_in_test` is true) owned by root (`uid == 0`) along with all
-/// enrolled `.json` key files inside it.
 pub fn verify_root_owned_dir(
     dir: &Path,
     allow_non_root_in_test: bool,
@@ -107,20 +101,19 @@ mod tests {
         std::fs::write(&key_file, b"{}")?;
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644))?;
 
-        // Test mode allows non-root ownership when permissions are tight
-        assert!(verify_root_owned_dir(&key_dir, true).is_ok());
+        assert!(
+            verify_root_owned_dir(&key_dir, true).is_ok(),
+            "Test mode allows non-root ownership when permissions are tight"
+        );
 
-        // Production mode rejects non-root directory (assuming tests do not run as uid 0)
         if crate::current_uid() != 0 {
             assert!(verify_root_owned_dir(&key_dir, false).is_err());
         }
 
-        // World-writable key file is rejected even in test mode
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o666))?;
         assert!(verify_root_owned_dir(&key_dir, true).is_err());
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644))?;
 
-        // Symlinked directory is rejected even in test mode
         let link = dir.path().join("keys-link");
         std::os::unix::fs::symlink(&key_dir, &link)?;
         assert!(verify_root_owned_dir(&link, true).is_err());

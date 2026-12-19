@@ -1,4 +1,4 @@
-//! `latch` CLI — synchronous agent and admin interface to `latchd`.
+#![forbid(unsafe_code)]
 
 mod approve;
 mod client;
@@ -34,32 +34,43 @@ use zeroize::Zeroize as _;
 
 const EXIT_OK: u8 = 0;
 const EXIT_ERROR: u8 = 1;
-/// Command-line usage error (same code clap uses).
 const EXIT_USAGE: u8 = 2;
 const EXIT_LOCKED: u8 = 3;
 const EXIT_DENIED: u8 = 4;
-/// Upper bound for inline approval waits; latchd clamps to the same range.
 const MAX_WAIT_SECS: u64 = 300;
 
 #[derive(Parser, Debug)]
 #[command(name = "latch", version, about = "Agentic secret broker CLI")]
 struct Cli {
-    /// Named profile (defaults to `personal`).
-    #[arg(long, env = "LATCH_PROFILE", global = true)]
+    #[arg(
+        long,
+        env = "LATCH_PROFILE",
+        global = true,
+        help = "Named profile (defaults to `personal`)"
+    )]
     profile: Option<String>,
-    /// Path to `agent.sock`.
-    #[arg(long, env = "LATCH_AGENT_SOCKET", global = true)]
+    #[arg(
+        long,
+        env = "LATCH_AGENT_SOCKET",
+        global = true,
+        help = "Path to `agent.sock`"
+    )]
     agent_socket: Option<PathBuf>,
-    /// Path to `admin.sock`.
-    #[arg(long, env = "LATCH_ADMIN_SOCKET", global = true)]
+    #[arg(
+        long,
+        env = "LATCH_ADMIN_SOCKET",
+        global = true,
+        help = "Path to `admin.sock`"
+    )]
     admin_socket: Option<PathBuf>,
-    /// Session ID that owns leases and captures. Defaults to `LATCH_SESSION_ID`, then the first
-    /// set variable named in `LATCH_SESSION_ENV_VARS` (default `SESSION_ID`),
-    /// then `cli-<parent pid>` so commands from one shell share a session.
-    #[arg(long, env = "LATCH_SESSION_ID", global = true)]
+    #[arg(
+        long,
+        env = "LATCH_SESSION_ID",
+        global = true,
+        help = "Session ID that owns leases and captures. Defaults to `LATCH_SESSION_ID`, then the first set variable named in `LATCH_SESSION_ENV_VARS` (default `SESSION_ID`), then `cli-<parent pid>` so commands from one shell share a session"
+    )]
     session_id: Option<String>,
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "Emit machine-readable JSON output")]
     json: bool,
     #[command(subcommand)]
     command: Commands,
@@ -67,280 +78,406 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Initialize a starter `latch.toml` and optionally enroll an approval key and start the service.
+    #[command(
+        about = "Initialize a starter `latch.toml` and optionally enroll an approval key and start the service"
+    )]
     Init {
-        /// Vault backend (`local`, `bitwarden`, or `deadbolt`).
-        #[arg(long, value_enum, default_value_t = init::VaultArg::Local)]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = init::VaultArg::Local,
+            help = "Vault backend (`local`, `bitwarden`, or `deadbolt`)",
+        )]
         vault: init::VaultArg,
-        /// Bitwarden server base URL (required with `--vault bitwarden`).
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long,
+            value_name = "URL",
+            help = "Bitwarden server base URL (required with `--vault bitwarden`)"
+        )]
         bitwarden_url: Option<String>,
-        /// Bitwarden account email (optional with `--vault bitwarden`; required before `latch vault sync`).
-        #[arg(long, value_name = "EMAIL")]
+        #[arg(
+            long,
+            value_name = "EMAIL",
+            help = "Bitwarden account email (optional with `--vault bitwarden`; required before `latch vault sync`)"
+        )]
         bitwarden_email: Option<String>,
-        /// Hardware approver mode (`auto`, `se`, `fido2`, or `none`).
-        #[arg(long, value_enum, default_value_t = init::ApproverArg::Auto)]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = init::ApproverArg::Auto,
+            help = "Hardware approver mode (`auto`, `se`, `fido2`, or `none`)",
+        )]
         approver: init::ApproverArg,
-        /// Optional relay approver socket (`[[approvers]] kind = "relay_socket"`).
-        #[arg(long, value_name = "PATH")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Optional relay approver socket (`[[approvers]] kind = \"relay_socket\"`)"
+        )]
         approver_socket: Option<PathBuf>,
-        /// Enrolled approval key directory (`keys_dirs`); repeatable.
-        #[arg(long = "keys-dir", value_name = "DIR")]
+        #[arg(
+            long = "keys-dir",
+            value_name = "DIR",
+            help = "Enrolled approval key directory (`keys_dirs`); repeatable"
+        )]
         keys_dirs: Vec<PathBuf>,
-        /// Vault master key unseal mode (`auto`, `se`, or `passphrase`).
-        #[arg(long, value_enum, default_value_t = init::UnsealArg::Auto)]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = init::UnsealArg::Auto,
+            help = "Vault master key unseal mode (`auto`, `se`, or `passphrase`)",
+        )]
         unseal: init::UnsealArg,
-        /// Override the profile's `latch.toml` path.
-        #[arg(long, value_name = "PATH")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Override the profile's `latch.toml` path"
+        )]
         config: Option<PathBuf>,
-        /// Install and start the user service after writing `latch.toml`.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Install and start the user service after writing `latch.toml`"
+        )]
         start: bool,
-        /// Print the plan and rendered `latch.toml` without writing anything to disk.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Print the plan and rendered `latch.toml` without writing anything to disk"
+        )]
         dry_run: bool,
-        /// Never prompt; fail clearly if a required input is missing.
-        #[arg(long, visible_alias = "non-interactive")]
+        #[arg(
+            long,
+            visible_alias = "non-interactive",
+            help = "Never prompt; fail clearly if a required input is missing"
+        )]
         yes: bool,
     },
-    /// List value-free capabilities in the catalog.
+    #[command(about = "List value-free capabilities in the catalog")]
     Catalog,
-    /// Show daemon status, lock state, active leases, and proxy addresses.
+    #[command(about = "Show daemon status, lock state, active leases, and proxy addresses")]
     Status,
-    /// Request an attenuated capability lease.
+    #[command(about = "Request an attenuated capability lease")]
     Request {
+        #[arg(help = "Capability ID from `latch catalog`")]
         cap: String,
-        #[arg(long)]
+        #[arg(long, help = "Why the lease is needed (shown on the approval request)")]
         why: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Capability verb (default: the catalog verb, else `http`)"
+        )]
         verb: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Narrow the lease to this upstream host")]
         host: Option<String>,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "Narrow the lease to these HTTP methods (comma-separated)"
+        )]
         methods: Option<Vec<String>>,
-        #[arg(long)]
+        #[arg(long, help = "Requested lease lifetime in seconds")]
         ttl: Option<u64>,
-        #[arg(long)]
+        #[arg(long, help = "Requested maximum number of uses")]
         max_uses: Option<u32>,
-        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
         #[arg(
             long,
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "300",
-            value_name = "SECS"
+            value_name = "SECS",
+            help = "When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
         )]
         wait: Option<u64>,
     },
-    /// List value-free summaries of vault logins saved for an HTTPS page origin.
+    #[command(about = "List value-free summaries of vault logins saved for an HTTPS page origin")]
     Logins {
-        /// Strict page origin, e.g. `https://dash.cloudflare.com`.
+        #[arg(help = "Strict page origin, e.g. `https://dash.cloudflare.com`")]
         origin: String,
-        /// Only list logins that have this field (`username`, `password`, `totp`, `passkey`); repeatable.
-        #[arg(long = "field", value_name = "FIELD")]
+        #[arg(
+            long = "field",
+            value_name = "FIELD",
+            help = "Only list logins that have this field (`username`, `password`, `totp`, `passkey`); repeatable"
+        )]
         fields: Vec<String>,
-        /// Sync from Bitwarden first (rate-limited by latchd).
-        #[arg(long)]
+        #[arg(long, help = "Sync from Bitwarden first (rate-limited by latchd)")]
         refresh: bool,
     },
-    /// Wait for a pending hardware-signed approval request.
+    #[command(about = "Wait for a pending hardware-signed approval request")]
     Wait {
+        #[arg(help = "Pending request ID printed by `latch request`")]
         request_id: String,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, help = "Seconds to wait before giving up")]
         timeout: u64,
     },
-    /// Run an unmodified command with credentials and masked stdout/stderr.
-    ///
-    /// Sources: configured `http`/`exec` capabilities (`latch run [--proxy] <CAP>... -- <cmd>`),
-    /// ad-hoc routes (`--broker --route ALIAS=URL,...`), vault references
-    /// (`--env NAME=latch://...`, `--env-file .env.tpl`), a blind capture (`--capture`), or one
-    /// field of an unbound vault item (`--item`). HTTP capabilities reach the child as
-    /// `*_BASE_URL` plus a placeholder key, or with `--proxy` as `HTTPS_PROXY` plus a per-run CA
-    /// bundle; the child never needs Latch-specific code.
-    #[command(group(ArgGroup::new("delivery").args(["env", "stdin"]).multiple(true)))]
+    #[command(
+        group(ArgGroup::new("delivery").args(["env", "stdin"]).multiple(true)),
+        about = "Run an unmodified command with credentials and masked stdout/stderr",
+        long_about = "Run an unmodified command with credentials and masked stdout/stderr.\n\nSources: configured `http`/`exec` capabilities (`latch run [--proxy] <CAP>... -- <cmd>`), ad-hoc routes (`--broker --route ALIAS=URL,...`), vault references (`--env NAME=latch://...`, `--env-file .env.tpl`), a blind capture (`--capture`), or one field of an unbound vault item (`--item`). HTTP capabilities reach the child as `*_BASE_URL` plus a placeholder key, or with `--proxy` as `HTTPS_PROXY` plus a per-run CA bundle; the child never needs Latch-specific code.",
+    )]
     Run {
-        /// Configured capabilities to use (omit with `--capture` or `--item`).
-        #[arg(value_name = "CAP", conflicts_with_all = ["capture", "item"])]
+        #[arg(
+            value_name = "CAP",
+            conflicts_with_all = ["capture", "item"],
+            help = "Configured capabilities to use (omit with `--capture` or `--item`)",
+        )]
         caps: Vec<String>,
-        /// Deliver a blind browser capture (see `latch capture list`) instead of a capability.
         #[arg(
             long,
             value_name = "CAPTURE_ID",
             conflicts_with = "item",
-            requires = "delivery"
+            requires = "delivery",
+            help = "Deliver a blind browser capture (see `latch capture list`) instead of a capability"
         )]
         capture: Option<String>,
-        /// Deliver one field of an unbound vault item (see `latch items`) instead of a capability.
-        #[arg(long, value_name = "ITEM_ID", requires = "delivery")]
+        #[arg(
+            long,
+            value_name = "ITEM_ID",
+            requires = "delivery",
+            help = "Deliver one field of an unbound vault item (see `latch items`) instead of a capability"
+        )]
         item: Option<String>,
-        /// Vault that owns `--item`, when several vaults hold the same item ID.
-        #[arg(long, value_name = "VAULT_ID", requires = "item")]
+        #[arg(
+            long,
+            value_name = "VAULT_ID",
+            requires = "item",
+            help = "Vault that owns `--item`, when several vaults hold the same item ID"
+        )]
         vault: Option<String>,
-        /// Vault item field for `--item`: `password` (login default), `username`, `totp`, or
-        /// `field:<NAME>` (a secure note's single field by default).
-        #[arg(long, value_name = "FIELD")]
+        #[arg(
+            long,
+            value_name = "FIELD",
+            help = "Vault item field for `--item`: `password` (login default), `username`, `totp`, or `field:<NAME>` (a secure note's single field by default)"
+        )]
         field: Option<String>,
-        /// With `--capture`/`--item`: the variable that receives the secret (`--env VAR`).
-        /// Otherwise `NAME=latch://[vault/]item/field` (or `deadbolt://...`) resolved by latchd,
-        /// or `NAME=literal` passed through unchanged. Repeatable.
-        #[arg(long, value_name = "VAR | NAME=VALUE", conflicts_with = "stdin")]
+        #[arg(
+            long,
+            value_name = "VAR | NAME=VALUE",
+            conflicts_with = "stdin",
+            help = "With `--capture`/`--item`: the variable that receives the secret (`--env VAR`). Otherwise `NAME=latch://[vault/]item/field` (or `deadbolt://...`) resolved by latchd, or `NAME=literal` passed through unchanged. Repeatable"
+        )]
         env: Vec<String>,
-        /// Read `NAME=VALUE` bindings like `--env` from a `.env`-style file: `#` comments,
-        /// optional `export `, simple quotes, no shell expansion. Repeatable; `--env` wins.
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["capture", "item", "stdin"])]
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = ["capture", "item", "stdin"],
+            help = "Read `NAME=VALUE` bindings like `--env` from a `.env`-style file: `#` comments, optional `export `, simple quotes, no shell expansion. Repeatable; `--env` wins",
+        )]
         env_file: Vec<PathBuf>,
-        /// Deliver the secret on the command's stdin (exact bytes, then EOF). With
-        /// capabilities, exactly one `exec` `<CAP>` is allowed.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Deliver the secret on the command's stdin (exact bytes, then EOF). With capabilities, exactly one `exec` `<CAP>` is allowed"
+        )]
         stdin: bool,
-        /// Expose HTTP capabilities through the forward proxy (`HTTPS_PROXY` plus a per-run CA
-        /// bundle) even when a base-URL route is available.
-        #[arg(long, conflicts_with_all = ["capture", "item", "stdin"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["capture", "item", "stdin"],
+            help = "Expose HTTP capabilities through the forward proxy (`HTTPS_PROXY` plus a per-run CA bundle) even when a base-URL route is available",
+        )]
         proxy: bool,
-        /// Open a per-run broker for `--route` (Deadbolt-compatible).
-        #[arg(long, requires = "routes", conflicts_with_all = ["capture", "item", "stdin"])]
+        #[arg(
+            long,
+            requires = "routes",
+            conflicts_with_all = ["capture", "item", "stdin"],
+            help = "Open a per-run broker for `--route` (Deadbolt-compatible)",
+        )]
         broker: bool,
-        /// Ad-hoc HTTP route `ALIAS=URL[,bearer=REF|header=NAME=REF|sigv4=REGION/SERVICE,...]`
-        /// `[,env=NAME][,base-env=NAME][,method=M][,prefix=P][,glob=G][,max-body=BYTES]`.
         #[arg(
             long = "route",
             value_name = "ALIAS=URL[,KEY=VALUE...]",
-            requires = "broker"
+            requires = "broker",
+            help = "Ad-hoc HTTP route `ALIAS=URL[,bearer=REF|header=NAME=REF|sigv4=REGION/SERVICE,...]` `[,env=NAME][,base-env=NAME][,method=M][,prefix=P][,glob=G][,max-body=BYTES]`"
         )]
         routes: Vec<String>,
-        /// Keep the capture after a successful run (default: drop it when the command exits 0).
-        #[arg(long, conflicts_with = "item")]
+        #[arg(
+            long,
+            conflicts_with = "item",
+            help = "Keep the capture after a successful run (default: drop it when the command exits 0)"
+        )]
         keep: bool,
-        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
         #[arg(
             long,
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "300",
-            value_name = "SECS"
+            value_name = "SECS",
+            help = "When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
         )]
         wait: Option<u64>,
-        #[arg(long, env = "LATCH_LEASE_TOKEN", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            env = "LATCH_LEASE_TOKEN",
+            allow_hyphen_values = true,
+            help = "Lease token from `latch wait` (capabilities also read `LATCH_LEASE_TOKEN`)"
+        )]
         lease: Option<String>,
-        #[arg(last = true, required = true)]
+        #[arg(
+            last = true,
+            required = true,
+            help = "Command and arguments to run, after `--`"
+        )]
         cmd: Vec<String>,
     },
-    /// Render `{{ latch://... }}` / `{{ deadbolt://... }}` placeholders in a template into an
-    /// atomic `0600` file (or stdout). A file changed since latch rendered it is never
-    /// overwritten without `--force`.
+    #[command(
+        about = "Render `{{ latch://... }}` / `{{ deadbolt://... }}` placeholders in a template into an atomic `0600` file (or stdout). A file changed since latch rendered it is never overwritten without `--force`"
+    )]
     Inject {
-        /// Template path (default stdin).
-        #[arg(short = 'i', long = "input", value_name = "INPUT")]
+        #[arg(
+            short = 'i',
+            long = "input",
+            value_name = "INPUT",
+            help = "Template path (default stdin)"
+        )]
         input: Option<PathBuf>,
-        /// Output path (default or `-`: stdout).
-        #[arg(short = 'o', long = "output", value_name = "OUTPUT")]
+        #[arg(
+            short = 'o',
+            long = "output",
+            value_name = "OUTPUT",
+            help = "Output path (default or `-`: stdout)"
+        )]
         output: Option<PathBuf>,
-        /// Overwrite an output file latch did not render or that changed since.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Overwrite an output file latch did not render or that changed since"
+        )]
         force: bool,
-        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
         #[arg(
             long,
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "300",
-            value_name = "SECS"
+            value_name = "SECS",
+            help = "When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
         )]
         wait: Option<u64>,
-        /// Lease token from `latch wait` after approving a pending request.
-        #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            allow_hyphen_values = true,
+            help = "Lease token from `latch wait` after approving a pending request"
+        )]
         lease: Option<String>,
     },
-    /// Browser-plane ceremonies (value-free).
+    #[command(about = "Browser-plane ceremonies (value-free)")]
     Browser {
         #[command(subcommand)]
         action: BrowserCommands,
     },
-    /// Approve a pending request from this terminal with a hardware-backed signature
-    /// (FIDO2 security key via `fido2-assert`, a local Secure Enclave approver, or a
-    /// configured `exec` approver). With no flags, the payload comes from latchd over
-    /// `admin.sock` and the signer from the profile's `[[approvers]]` and enrolled keys.
+    #[command(
+        about = "Approve a pending request from this terminal with a hardware-backed signature (FIDO2 security key via `fido2-assert`, a local Secure Enclave approver, or a configured `exec` approver). With no flags, the payload comes from latchd over `admin.sock` and the signer from the profile's `[[approvers]]` and enrolled keys"
+    )]
     Approve {
+        #[arg(help = "Pending request ID to approve")]
         request_id: String,
-        /// Canonical approval payload (unpadded base64url) shown by the approval request;
-        /// `-` reads it from stdin. Default: fetched from latchd for REQUEST_ID.
-        #[arg(long, value_name = "B64", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            value_name = "B64",
+            allow_hyphen_values = true,
+            help = "Canonical approval payload (unpadded base64url) shown by the approval request; `-` reads it from stdin. Default: fetched from latchd for REQUEST_ID"
+        )]
         payload_b64url: Option<String>,
-        /// Enrolled key file (`<keyId>.json`) for FIDO2, or the key file passed to the
-        /// Secure Enclave approver. Default: the profile's configured approver.
-        #[arg(long, value_name = "PATH")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Enrolled key file (`<keyId>.json`) for FIDO2, or the key file passed to the Secure Enclave approver. Default: the profile's configured approver"
+        )]
         key_file: Option<PathBuf>,
-        /// FIDO2 device path (default: first device from `fido2-token -L`).
-        #[arg(long, value_name = "DEV")]
+        #[arg(
+            long,
+            value_name = "DEV",
+            help = "FIDO2 device path (default: first device from `fido2-token -L`)"
+        )]
         fido2_device: Option<String>,
-        /// Credential ID (base64url) overriding the key file's WebAuthn binding.
-        #[arg(long, value_name = "ID")]
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "Credential ID (base64url) overriding the key file's WebAuthn binding"
+        )]
         fido2_cred: Option<String>,
-        /// Relying party ID overriding the key file's WebAuthn binding.
-        #[arg(long, value_name = "RP_ID")]
+        #[arg(
+            long,
+            value_name = "RP_ID",
+            help = "Relying party ID overriding the key file's WebAuthn binding"
+        )]
         rp_id: Option<String>,
-        /// Secure Enclave approver binary (default `latch-se-approver` on `PATH`).
-        #[arg(long, value_name = "PATH")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Secure Enclave approver binary (default `latch-se-approver` on `PATH`)"
+        )]
         approver_bin: Option<PathBuf>,
     },
-    /// Onboard email-alias providers inside latchd (tokens never reach this process).
+    #[command(
+        about = "Onboard email-alias providers inside latchd (tokens never reach this process)"
+    )]
     Alias {
         #[command(subcommand)]
         action: AliasCommands,
     },
-    /// List value-free vault items that `latch run --item` can deliver (never their values).
+    #[command(
+        about = "List value-free vault items that `latch run --item` can deliver (never their values)"
+    )]
     Items {
-        /// Case-insensitive filter on item name, URI, or host.
+        #[arg(help = "Case-insensitive filter on item name, URI, or host")]
         query: Option<String>,
-        /// Sync from Bitwarden first (rate-limited by latchd).
-        #[arg(long)]
+        #[arg(long, help = "Sync from Bitwarden first (rate-limited by latchd)")]
         refresh: bool,
     },
-    /// Generate logins, secrets, and email aliases inside latchd without revealing them.
+    #[command(
+        about = "Generate logins, secrets, and email aliases inside latchd without revealing them"
+    )]
     Generate {
         #[command(subcommand)]
         command: generate::GenerateCommand,
     },
-    /// List, drop, or save blind browser captures held by latchd (value-free).
+    #[command(about = "List, drop, or save blind browser captures held by latchd (value-free)")]
     Capture {
         #[command(subcommand)]
         action: CaptureCommands,
     },
-    /// Initiate upstream cookie/session re-authentication for a capability.
-    Reauth { cap: String },
-    /// Run broker health and security diagnostics and show the configured approval tiers.
+    #[command(about = "Initiate upstream cookie/session re-authentication for a capability")]
+    Reauth {
+        #[arg(help = "Capability ID whose upstream session to renew")]
+        cap: String,
+    },
+    #[command(
+        about = "Run broker health and security diagnostics and show the configured approval tiers"
+    )]
     Doctor {
-        /// `latch.toml` to read approval tiers from (defaults to the profile's config).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "`latch.toml` to read approval tiers from (defaults to the profile's config)"
+        )]
         config: Option<PathBuf>,
     },
-    /// Verify the tamper-evident audit ledger hash chain.
+    #[command(about = "Verify the tamper-evident audit ledger hash chain")]
     Audit {
         #[command(subcommand)]
         action: AuditCommands,
     },
-    /// Manage local vault lock, sync, and encrypted offline backups.
+    #[command(about = "Manage local vault lock, sync, and encrypted offline backups")]
     Vault {
         #[command(subcommand)]
         action: VaultCommands,
     },
-    /// Inspect or revoke active capability leases.
+    #[command(about = "Inspect or revoke active capability leases")]
     Lease {
         #[command(subcommand)]
         action: LeaseCommands,
     },
-    /// Run, list, restore, prune, or purge encrypted multi-target vault backups.
     #[cfg(feature = "backup")]
+    #[command(about = "Run, list, restore, prune, or purge encrypted multi-target vault backups")]
     Backup {
         #[command(subcommand)]
         action: BackupCommands,
     },
-    /// Create, list, start, stop, inspect handover, or destroy isolated Latch profiles.
+    #[command(
+        about = "Create, list, start, stop, inspect handover, or destroy isolated Latch profiles"
+    )]
     Profile {
         #[command(subcommand)]
         action: ProfileCommands,
     },
-    /// Manage local-backend vault secrets (`set`, `list`, `delete`, `import-sops`).
+    #[command(
+        about = "Manage local-backend vault secrets (`set`, `list`, `delete`, `import-sops`)"
+    )]
     Secret {
         #[command(subcommand)]
         action: SecretCommands,
@@ -348,12 +485,9 @@ enum Commands {
 }
 
 impl Cli {
-    /// Parses `matches` and applies the rules clap cannot express.
     fn from_matches_validated(matches: &ArgMatches) -> Result<Self, clap::Error> {
         let mut cli = Self::from_arg_matches(matches)?;
         cli.command.validate()?;
-        // S1: an ambient `LATCH_LEASE_TOKEN` belongs to a capability lease. Captures and
-        // vault items only accept a lease passed explicitly with `--lease`.
         if let Commands::Run {
             capture,
             item,
@@ -375,9 +509,6 @@ impl Cli {
 }
 
 impl Commands {
-    /// `latch run` flag rules clap cannot enforce with `requires`: it skips a requirement
-    /// whose target conflicts with a present argument, `--env` means a variable name with
-    /// `--capture`/`--item` and a binding otherwise, and some source must be given.
     fn validate(&self) -> Result<(), clap::Error> {
         let Self::Run {
             caps,
@@ -511,285 +642,446 @@ impl SecretKindArg {
 #[cfg(feature = "backup")]
 #[derive(Subcommand, Debug)]
 enum BackupCommands {
-    /// Export, restore-verify, PQ-wrap, and upload encrypted vault backups to all configured targets.
+    #[command(
+        about = "Export, restore-verify, PQ-wrap, and upload encrypted vault backups to all configured targets"
+    )]
     Run {
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Only use this backup target")]
         target: Option<String>,
     },
-    /// List backup stamps across configured targets.
+    #[command(about = "List backup stamps across configured targets")]
     List {
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Only list this backup target")]
         target: Option<String>,
     },
-    /// Download, unwrap, and import a backup snapshot into the active daemon vault.
+    #[command(
+        about = "Download, unwrap, and import a backup snapshot into the active daemon vault"
+    )]
     Restore {
-        /// Stamp (`YYYYMMDDTHHMMSSZ`) or `latest`.
+        #[arg(help = "Stamp (`YYYYMMDDTHHMMSSZ`) or `latest`")]
         stamp: String,
-        #[arg(long)]
+        #[arg(long, help = "Backup target to download from")]
         from: String,
-        #[arg(long)]
+        #[arg(long, help = "`age` identity file that decrypts the backup key")]
         identity: PathBuf,
-        #[arg(long)]
+        #[arg(long, help = "`age`-sealed identity that `--identity` unwraps first")]
         sealed_key: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
     },
-    /// Prune old backup stamps keeping the newest N (requires hardware-signed approval unless `--dry-run`).
+    #[command(
+        about = "Prune old backup stamps keeping the newest N (requires hardware-signed approval unless `--dry-run`)"
+    )]
     Prune {
-        #[arg(long)]
+        #[arg(long, help = "Number of newest backup stamps to keep")]
         keep: usize,
-        #[arg(long)]
+        #[arg(long, help = "Only prune this backup target")]
         target: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Print the plan without deleting anything")]
         dry_run: bool,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
     },
-    /// Purge all backup files for this profile (requires hardware-signed approval unless `--dry-run`).
+    #[command(
+        about = "Purge all backup files for this profile (requires hardware-signed approval unless `--dry-run`)"
+    )]
     Purge {
-        #[arg(long)]
+        #[arg(long, help = "Only purge this backup target")]
         target: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = "Print the plan without deleting anything")]
         dry_run: bool,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum ProfileCommands {
-    /// Create a new isolated Latch profile with non-colliding ports and optional PQ backup config.
+    #[command(
+        about = "Create a new isolated Latch profile with non-colliding ports and optional PQ backup config"
+    )]
     Create {
+        #[arg(help = "New profile name")]
         name: String,
-        #[arg(long, value_enum, default_value_t = BackendArg::Local)]
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = BackendArg::Local,
+            help = "Vault backend for the new profile",
+        )]
         backend: BackendArg,
-        /// Bitwarden server base URL (required with `--backend bitwarden`).
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long,
+            value_name = "URL",
+            help = "Bitwarden server base URL (required with `--backend bitwarden`)"
+        )]
         bitwarden_url: Option<String>,
-        /// Bitwarden account email (optional with `--backend bitwarden`; required before `latch vault sync`).
-        #[arg(long, value_name = "EMAIL")]
+        #[arg(
+            long,
+            value_name = "EMAIL",
+            help = "Bitwarden account email (optional with `--backend bitwarden`; required before `latch vault sync`)"
+        )]
         bitwarden_email: Option<String>,
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            help = "Backup key mode: `crypto-shred` generates a per-profile PQ `age` key, `personal` uses `--backup-recipient`"
+        )]
         backup_mode: Option<BackupModeArg>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Post-quantum `age` recipient (`age1pq1...`) for encrypted backups"
+        )]
         backup_recipient: Option<String>,
-        #[arg(long = "ssh-target")]
+        #[arg(
+            long = "ssh-target",
+            help = "SSH backup target `NAME=HOST:REMOTE_DIR`; repeatable"
+        )]
         ssh_targets: Vec<String>,
-        #[arg(long = "rclone-target")]
+        #[arg(
+            long = "rclone-target",
+            help = "rclone backup target `NAME=REMOTE`; repeatable"
+        )]
         rclone_targets: Vec<String>,
-        #[arg(long = "local-target")]
+        #[arg(
+            long = "local-target",
+            help = "Local backup target `NAME=PATH`; repeatable"
+        )]
         local_targets: Vec<String>,
-        /// Enrolled approval key directory (`keys_dirs`); repeatable. Defaults to the
-        /// `personal` profile's key directories.
-        #[arg(long = "keys-dir", value_name = "DIR")]
+        #[arg(
+            long = "keys-dir",
+            value_name = "DIR",
+            help = "Enrolled approval key directory (`keys_dirs`); repeatable. Defaults to the `personal` profile's key directories"
+        )]
         keys_dirs: Vec<PathBuf>,
-        /// Relay approver socket (`[[approvers]] kind = "relay_socket"`), for example an external
-        /// `elevation.sock`. Defaults to the `personal` profile's approvers.
-        #[arg(long, value_name = "PATH")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Relay approver socket (`[[approvers]] kind = \"relay_socket\"`), for example an external `elevation.sock`. Defaults to the `personal` profile's approvers"
+        )]
         approver_socket: Option<PathBuf>,
     },
-    /// List `personal` and all named profiles with live running/locked status.
+    #[command(about = "List `personal` and all named profiles with live running/locked status")]
     List,
-    /// Install and start a profile's `latchd` service (launchd on macOS, systemd user unit on Linux).
+    #[command(
+        about = "Install and start a profile's `latchd` service (launchd on macOS, systemd user unit on Linux)"
+    )]
     Start {
+        #[arg(help = "Profile name")]
         name: String,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
-        /// Skip first-start Secure Enclave sealing of the vault master key on macOS.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Skip first-start Secure Enclave sealing of the vault master key on macOS"
+        )]
         no_se: bool,
     },
-    /// Stop a profile's `latchd` service.
+    #[command(about = "Stop a profile's `latchd` service")]
     Stop {
+        #[arg(help = "Profile name")]
         name: String,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
     },
-    /// Print value-free handover manifest and backup inventory, optionally exporting an age-encrypted bundle.
+    #[command(
+        about = "Print value-free handover manifest and backup inventory, optionally exporting an age-encrypted bundle"
+    )]
     Handover {
+        #[arg(help = "Profile name")]
         name: String,
-        #[arg(long, num_args = 2, value_names = ["AGE_PUBKEY", "OUT_AGE"])]
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["AGE_PUBKEY", "OUT_AGE"],
+            help = "Also write an `age`-encrypted handover bundle to OUT_AGE for AGE_PUBKEY",
+        )]
         export_to: Option<Vec<String>>,
-        /// Allow classical (`age1...`) handover recipients instead of post-quantum (`age1pq1...`).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Allow classical (`age1...`) handover recipients instead of post-quantum (`age1pq1...`)"
+        )]
         allow_classical_recipient: bool,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
     },
-    /// Destroy a profile locally and across all remote backup targets (requires hardware-signed approval unless `--dry-run`).
+    #[command(
+        about = "Destroy a profile locally and across all remote backup targets (requires hardware-signed approval unless `--dry-run`)"
+    )]
     Destroy {
+        #[arg(help = "Profile name")]
         name: String,
-        #[arg(long)]
+        #[arg(long, help = "Print the plan without destroying anything")]
         dry_run: bool,
-        #[arg(long)]
+        #[arg(long, help = "Override the profile's `latch.toml` path")]
         config: Option<PathBuf>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum SecretCommands {
-    /// Store or update a secret in a `local` backend vault.
+    #[command(about = "Store or update a secret in a `local` backend vault")]
     Set {
+        #[arg(help = "Item name")]
         name: String,
-        #[arg(long, value_enum)]
+        #[arg(
+            long,
+            value_enum,
+            help = "Item kind (default: inferred from the given fields)"
+        )]
         kind: Option<SecretKindArg>,
-        #[arg(long = "uri")]
+        #[arg(long = "uri", help = "Login URI; repeatable")]
         uris: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = "Login username")]
         username: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Read the login password from one stdin line (never argv)"
+        )]
         password_stdin: bool,
-        #[arg(long)]
+        #[arg(long, help = "Read the secret value from one stdin line (never argv)")]
         value_stdin: bool,
-        #[arg(long)]
+        #[arg(long, help = "Read the TOTP secret from one stdin line (never argv)")]
         totp_stdin: bool,
-        #[arg(long = "field")]
+        #[arg(
+            long = "field",
+            help = "Custom field `KEY=VALUE` from argv (use `--field-stdin` for secrets); repeatable"
+        )]
         fields: Vec<String>,
-        /// Read a secret custom field value from stdin (never argv); repeatable.
-        #[arg(long = "field-stdin", value_name = "NAME")]
+        #[arg(
+            long = "field-stdin",
+            value_name = "NAME",
+            help = "Read a secret custom field value from stdin (never argv); repeatable"
+        )]
         field_stdin: Vec<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Allow (`true`) or forbid (`false`) browser fill for this item"
+        )]
         browser_fillable: Option<bool>,
-        /// Replace all omitted fields instead of merging into an existing item.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Replace all omitted fields instead of merging into an existing item"
+        )]
         replace: bool,
     },
-    /// List value-free summaries of stored secrets.
+    #[command(about = "List value-free summaries of stored secrets")]
     List,
-    /// Delete a secret from a `local` backend vault by ID or name.
-    Delete { id_or_name: String },
-    /// Decrypt a SOPS file in memory (`<sops> -d --output-type json`) and store each key via `SecretSet`.
+    #[command(about = "Delete a secret from a `local` backend vault by ID or name")]
+    Delete {
+        #[arg(help = "Item ID or name")]
+        id_or_name: String,
+    },
+    #[command(
+        about = "Decrypt a SOPS file in memory (`<sops> -d --output-type json`) and store each key via `SecretSet`"
+    )]
     ImportSops {
+        #[arg(help = "SOPS-encrypted file to import")]
         file: PathBuf,
-        /// SOPS-compatible binary (default `$SOPS_BIN`, else `sops`).
-        #[arg(long, value_name = "PATH")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "SOPS-compatible binary (default `$SOPS_BIN`, else `sops`)"
+        )]
         sops_bin: Option<PathBuf>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum AuditCommands {
+    #[command(
+        about = "Verify the audit ledger hash chain (latchd's ledger, or a log file with `--path`)"
+    )]
     Verify {
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Audit log file to verify offline instead of asking latchd"
+        )]
         path: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Head file for `--path` (default: the log path with a `.head` extension)"
+        )]
         head: Option<PathBuf>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum VaultCommands {
-    /// Unlock the local vault (reads passphrase from TTY without echo or `--passphrase-stdin`; never argv).
+    #[command(
+        about = "Unlock the local vault (reads passphrase from TTY without echo or `--passphrase-stdin`; never argv)"
+    )]
     Unlock {
-        #[arg(long)]
+        #[arg(long, help = "Read the passphrase from stdin instead of the TTY")]
         passphrase_stdin: bool,
     },
+    #[command(about = "Lock the vault and wipe all active leases")]
     Lock,
-    /// Sync items from Bitwarden (pass master password via `--passphrase-stdin` or `--prompt`, or omit to reuse sealed vault credentials).
+    #[command(
+        about = "Sync items from Bitwarden (pass master password via `--passphrase-stdin` or `--prompt`, or omit to reuse sealed vault credentials)"
+    )]
     Sync {
-        #[arg(long)]
+        #[arg(long, help = "Read the Bitwarden master password from stdin")]
         passphrase_stdin: bool,
-        #[arg(long)]
+        #[arg(long, help = "Bitwarden personal API key client ID")]
         api_client_id: Option<String>,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Read the Bitwarden API key client secret from stdin (after the master password line when both are read)"
+        )]
         api_secret_stdin: bool,
-        #[arg(long)]
+        #[arg(long, help = "Prompt for the Bitwarden master password on the TTY")]
         prompt: bool,
-        /// Do not cache API key + derived UserKey in encrypted vault metadata.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Do not cache API key + derived UserKey in encrypted vault metadata"
+        )]
         no_save_credentials: bool,
-        /// Forget any previously cached Bitwarden auto-sync credentials and exit.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Forget any previously cached Bitwarden auto-sync credentials and exit"
+        )]
         forget_credentials: bool,
     },
-    /// Export an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
+    #[command(
+        about = "Export an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin)"
+    )]
     Backup {
+        #[arg(help = "Backup file to write")]
         output_path: PathBuf,
-        #[arg(long, conflicts_with = "recovery_key_stdin")]
+        #[arg(
+            long,
+            conflicts_with = "recovery_key_stdin",
+            help = "Read the backup passphrase from stdin instead of the TTY"
+        )]
         passphrase_stdin: bool,
-        #[arg(long, conflicts_with = "passphrase_stdin")]
+        #[arg(
+            long,
+            conflicts_with = "passphrase_stdin",
+            help = "Read a 32-byte recovery key (unpadded base64url) from stdin instead of a passphrase"
+        )]
         recovery_key_stdin: bool,
     },
-    /// Import an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin).
+    #[command(
+        about = "Import an encrypted offline backup (requires explicit passphrase or 32-byte recovery key via TTY/stdin)"
+    )]
     Import {
+        #[arg(help = "Backup file to import")]
         input_path: PathBuf,
-        #[arg(long, conflicts_with = "recovery_key_stdin")]
+        #[arg(
+            long,
+            conflicts_with = "recovery_key_stdin",
+            help = "Read the backup passphrase from stdin instead of the TTY"
+        )]
         passphrase_stdin: bool,
-        #[arg(long, conflicts_with = "passphrase_stdin")]
+        #[arg(
+            long,
+            conflicts_with = "passphrase_stdin",
+            help = "Read a 32-byte recovery key (unpadded base64url) from stdin instead of a passphrase"
+        )]
         recovery_key_stdin: bool,
     },
-    /// Copy every `[bitwarden].allowed_collection_ids` item into a personal Bitwarden folder,
-    /// re-encrypted inside latchd with the sealed UserKey (non-destructive, idempotent, value-free output).
+    #[command(
+        about = "Copy every `[bitwarden].allowed_collection_ids` item into a personal Bitwarden folder, re-encrypted inside latchd with the sealed UserKey (non-destructive, idempotent, value-free output)"
+    )]
     MigrateToFolder {
+        #[arg(help = "Personal Bitwarden folder name (created when missing)")]
         folder_name: String,
     },
-    /// Move one Bitwarden item to Trash (or purge it with `--permanent`) after a hardware-signed
-    /// approval bound to the exact item. Output is value-free; `--dry-run` previews the plan.
+    #[command(
+        about = "Move one Bitwarden item to Trash (or purge it with `--permanent`) after a hardware-signed approval bound to the exact item. Output is value-free; `--dry-run` previews the plan"
+    )]
     Delete {
-        /// Exact Bitwarden cipher ID (from `latch items`); names are never resolved.
-        #[arg(value_name = "ITEM_ID")]
+        #[arg(
+            value_name = "ITEM_ID",
+            help = "Exact Bitwarden cipher ID (from `latch items`); names are never resolved"
+        )]
         item_id: String,
-        /// Vault that owns ITEM_ID, when several vaults hold the same item ID.
-        #[arg(long, value_name = "VAULT_ID")]
+        #[arg(
+            long,
+            value_name = "VAULT_ID",
+            help = "Vault that owns ITEM_ID, when several vaults hold the same item ID"
+        )]
         vault: Option<String>,
-        /// Purge the item instead of moving it to Trash (works on already-trashed items).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Purge the item instead of moving it to Trash (works on already-trashed items)"
+        )]
         permanent: bool,
-        /// Allow deleting an item whose only configured bindings are `approval_tier = "deny"` static capabilities.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Allow deleting an item whose only configured bindings are `approval_tier = \"deny\"` static capabilities"
+        )]
         retire_denied: bool,
-        /// Print the value-free deletion plan and exact approval target; change nothing.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Print the value-free deletion plan and exact approval target; change nothing"
+        )]
         dry_run: bool,
-        /// Wait inline up to SECS for the hardware approval (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
         #[arg(
             long,
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "300",
-            value_name = "SECS"
+            value_name = "SECS",
+            help = "Wait inline up to SECS for the hardware approval (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
         )]
         wait: Option<u64>,
-        /// Pending admin approval request ID to wait on and consume in-process without printing a raw token.
-        #[arg(long, value_name = "REQUEST_ID", conflicts_with_all = ["approval_token", "dry_run"])]
+        #[arg(
+            long,
+            value_name = "REQUEST_ID",
+            conflicts_with_all = ["approval_token", "dry_run"],
+            help = "Pending admin approval request ID to wait on and consume in-process without printing a raw token",
+        )]
         request_id: Option<String>,
-        /// Single-use admin approval token for this exact deletion (from `wait_admin_approval` on admin.sock).
-        #[arg(long, value_name = "TOKEN", allow_hyphen_values = true)]
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            allow_hyphen_values = true,
+            help = "Single-use admin approval token for this exact deletion (from `wait_admin_approval` on admin.sock)"
+        )]
         approval_token: Option<String>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum CaptureCommands {
-    /// List this session's captures (metadata only, never values).
+    #[command(about = "List this session's captures (metadata only, never values)")]
     List,
-    /// Drop a capture from latchd memory.
-    Drop { capture_id: String },
-    /// Save a capture into the vault as a new Secure Note (create-only, idempotent on retry).
-    Save {
+    #[command(about = "Drop a capture from latchd memory")]
+    Drop {
+        #[arg(help = "Capture ID from `latch capture list`")]
         capture_id: String,
-        /// Vault item name.
-        #[arg(long)]
+    },
+    #[command(
+        about = "Save a capture into the vault as a new Secure Note (create-only, idempotent on retry)"
+    )]
+    Save {
+        #[arg(help = "Capture ID from `latch capture list`")]
+        capture_id: String,
+        #[arg(long, help = "Vault item name")]
         name: String,
-        /// Custom field holding the value (default `value`).
-        #[arg(long)]
+        #[arg(long, help = "Custom field holding the value (default `value`)")]
         field: Option<String>,
-        /// Drop the capture after a successful save.
-        #[arg(long)]
+        #[arg(long, help = "Drop the capture after a successful save")]
         drop: bool,
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            help = "Lease token from `latch wait` after approving a pending request"
+        )]
         lease: Option<String>,
-        /// When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
         #[arg(
             long,
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "300",
-            value_name = "SECS"
+            value_name = "SECS",
+            help = "When hardware approval is required, wait inline up to SECS (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
         )]
         wait: Option<u64>,
     },
@@ -797,44 +1089,60 @@ enum CaptureCommands {
 
 #[derive(Subcommand, Debug)]
 enum LeaseCommands {
+    #[command(about = "List active capability leases")]
     List,
+    #[command(about = "Revoke one capability lease")]
     Revoke {
+        #[arg(help = "Lease ID from `latch lease list`")]
         lease_id: String,
     },
-    /// Revoke every lease of a session.
+    #[command(about = "Revoke every lease of a session")]
     RevokeSession {
-        #[arg(value_name = "SESSION_ID")]
+        #[arg(value_name = "SESSION_ID", help = "Session whose leases to revoke")]
         session_id: String,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum BrowserCommands {
-    /// Ask a registered browser host to sign in on an exact origin. Prints only the
-    /// value-free `{request_id, state, reason}` result.
+    #[command(
+        about = "Ask a registered browser host to sign in on an exact origin. Prints only the value-free `{request_id, state, reason}` result"
+    )]
     Fill {
-        /// Exact page origin, e.g. `https://app.example.com`.
-        #[arg(long)]
+        #[arg(long, help = "Exact page origin, e.g. `https://app.example.com`")]
         origin: String,
-        /// Vault item ID or exact name to fill (default: the single matching login).
-        #[arg(long, value_name = "ITEM")]
+        #[arg(
+            long,
+            value_name = "ITEM",
+            help = "Vault item ID or exact name to fill (default: the single matching login)"
+        )]
         item: Option<String>,
-        /// Vault that owns `--item`, when several vaults hold the same item ID.
-        #[arg(long, value_name = "VAULT_ID", requires = "item")]
+        #[arg(
+            long,
+            value_name = "VAULT_ID",
+            requires = "item",
+            help = "Vault that owns `--item`, when several vaults hold the same item ID"
+        )]
         vault: Option<String>,
-        /// Case-insensitive item name filter when several logins match.
-        #[arg(long = "match", value_name = "QUERY")]
+        #[arg(
+            long = "match",
+            value_name = "QUERY",
+            help = "Case-insensitive item name filter when several logins match"
+        )]
         match_query: Option<String>,
-        /// Why the sign-in is needed (shown on the approval).
-        #[arg(long, value_name = "WHY")]
+        #[arg(
+            long,
+            value_name = "WHY",
+            help = "Why the sign-in is needed (shown on the approval)"
+        )]
         purpose: String,
-        /// Wait up to SECS for approval and the sign-in outcome (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300).
         #[arg(
             long,
             num_args = 0..=1,
             require_equals = true,
             default_missing_value = "300",
-            value_name = "SECS"
+            value_name = "SECS",
+            help = "Wait up to SECS for approval and the sign-in outcome (`--wait` or `--wait=SECS`, default 300, clamped to 1..=300)"
         )]
         wait: Option<u64>,
     },
@@ -842,22 +1150,25 @@ enum BrowserCommands {
 
 #[derive(Subcommand, Debug)]
 enum AliasCommands {
-    /// Onboard an alias provider (`duckduckgo`): request a one-time passphrase, then rerun
-    /// with `--otp-stdin` to store the provider token in the vault.
+    #[command(
+        about = "Onboard an alias provider (`duckduckgo`): request a one-time passphrase, then rerun with `--otp-stdin` to store the provider token in the vault"
+    )]
     Onboard {
-        /// Provider kind, e.g. `duckduckgo`.
+        #[arg(help = "Provider kind, e.g. `duckduckgo`")]
         provider: String,
-        /// Provider account (for DuckDuckGo: username or full @duck.com address).
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Provider account (for DuckDuckGo: username or full @duck.com address)"
+        )]
         user: String,
-        /// Read the emailed one-time passphrase from stdin to finish onboarding.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Read the emailed one-time passphrase from stdin to finish onboarding"
+        )]
         otp_stdin: bool,
-        /// New vault item name for the token.
-        #[arg(long)]
+        #[arg(long, help = "New vault item name for the token")]
         name: Option<String>,
-        /// Hidden custom field for the token (default `token`).
-        #[arg(long)]
+        #[arg(long, help = "Hidden custom field for the token (default `token`)")]
         field: Option<String>,
     },
 }
@@ -876,8 +1187,6 @@ impl SocketArg {
         }
     }
 
-    /// Returns this socket path only when it was passed on the command line or when
-    /// `target_profile` is `personal` (whose sockets `LATCH_AGENT_SOCKET`/`LATCH_ADMIN_SOCKET` describe).
     pub(crate) fn for_profile(&self, target_profile: &str) -> Option<&Path> {
         if self.from_command_line || target_profile == DEFAULT_PROFILE {
             self.value.as_deref()
@@ -910,9 +1219,6 @@ struct SocketSelection {
     explicit_admin_sock: Option<PathBuf>,
 }
 
-/// Picks the agent/admin sockets for `profile_name` using unified precedence:
-/// explicit CLI flag -> personal-only socket env -> selected profile config -> runtime default.
-/// Named profiles ignore ambient personal socket environment variables.
 fn select_sockets(
     profile_name: &str,
     agent: SocketArg,
@@ -996,9 +1302,6 @@ fn main() -> ExitCode {
     ExitCode::from(dispatch(cli.command, &ctx))
 }
 
-/// The session that owns this invocation's leases: `--session-id`/`LATCH_SESSION_ID`, then
-/// the first non-empty variable named in `LATCH_SESSION_ENV_VARS`, then `cli-<ppid>` so
-/// commands typed in one shell share a session.
 fn resolve_session_id(
     explicit: Option<String>,
     env: impl Fn(&str) -> Option<String>,
@@ -1024,7 +1327,6 @@ fn resolve_session_id(
         .unwrap_or_else(|| format!("cli-{parent_pid}"))
 }
 
-/// Everything a subcommand needs besides its own arguments.
 struct DispatchContext<'a> {
     profile_name: &'a str,
     profile_paths: &'a ProfilePaths,
@@ -1450,8 +1752,6 @@ fn dispatch(cmd: Commands, ctx: &DispatchContext<'_>) -> u8 {
             let mut resp = match send_admin_request(admin_sock, AdminRequest::Doctor) {
                 Ok(r) => r,
                 Err(e) => {
-                    // The tiers come from the local config, so show them even with latchd down:
-                    // a config typo is a common reason the daemon will not start.
                     if !json_mode {
                         println!("{}", format_doctor_tiers(&tiers));
                     }
@@ -2119,10 +2419,7 @@ fn dispatch(cmd: Commands, ctx: &DispatchContext<'_>) -> u8 {
     }
 }
 
-/// What `latch run` delivers. Every source opens the same daemon-owned run grant.
 enum RunSource {
-    /// Configured capabilities, `--broker --route` routes, and `--env`/`--env-file`
-    /// bindings; with `--stdin`, exactly one `exec` capability.
     Grant {
         cap_ids: Vec<CapId>,
         routes: Vec<String>,
@@ -2130,23 +2427,19 @@ enum RunSource {
         env_files: Vec<PathBuf>,
         mode: HttpRunMode,
     },
-    /// A blind capture, dropped after a successful run unless `keep`.
     Capture {
         capture_id: String,
         env_var: Option<String>,
         keep: bool,
     },
-    /// One field of an unbound vault item.
     Item {
         item_id: String,
-        /// Vault that owns `item_id` (`--vault`).
         vault_id: Option<String>,
         field: Option<String>,
         env_var: Option<String>,
     },
 }
 
-/// Parsed `latch run` arguments.
 struct RunArgs {
     source: RunSource,
     stdin: bool,
@@ -2155,7 +2448,6 @@ struct RunArgs {
     cmd: Vec<String>,
 }
 
-/// Collects `--env-file` then `--env` bindings in order, so `--env` wins.
 fn env_bindings(env: &[String], env_files: &[PathBuf]) -> Result<run::EnvBindings, String> {
     let mut pairs = Vec::new();
     for path in env_files {
@@ -2172,8 +2464,6 @@ fn env_bindings(env: &[String], env_files: &[PathBuf]) -> Result<run::EnvBinding
     run::EnvBindings::from_pairs(pairs)
 }
 
-/// The `run_open` request for `args`, the literal `--env` values the child also gets, and
-/// the retry hint for a refusal (`None` reports it like any other agent refusal).
 type RunOpenPlan = (AgentRequest, BTreeMap<String, String>, Option<&'static str>);
 
 fn run_open_request(args: &RunArgs) -> Result<RunOpenPlan, String> {
@@ -2201,7 +2491,6 @@ fn run_open_request(args: &RunArgs) -> Result<RunOpenPlan, String> {
             literals = bindings.literals;
             cap_ids.clone_from(caps);
             mode = *run_mode;
-            // `<CAP> --stdin` keeps the plain refusal report of a capability delivery.
             (!args.stdin).then_some("rerun `latch run`")
         }
         RunSource::Capture {
@@ -2226,7 +2515,6 @@ fn run_open_request(args: &RunArgs) -> Result<RunOpenPlan, String> {
             Some("rerun `latch run --item`")
         }
     };
-    // Only a released secret is bound to the command; brokered runs leave it off the wire.
     let released = args.stdin || capture_id.is_some() || item_id.is_some();
     let request = AgentRequest::RunOpen {
         cap_ids,
@@ -2250,7 +2538,6 @@ fn run_open_request(args: &RunArgs) -> Result<RunOpenPlan, String> {
     Ok((request, literals, retry))
 }
 
-/// The `browser_fill` request for `latch browser fill`, with `--wait` clamped.
 fn browser_fill_request(fill: BrowserCommands) -> AgentRequest {
     let BrowserCommands::Fill {
         origin,
@@ -2270,7 +2557,6 @@ fn browser_fill_request(fill: BrowserCommands) -> AgentRequest {
     }
 }
 
-/// The parsed `latch run` arguments for a `run` command, with `--wait` clamped.
 fn run_args(run: Commands) -> Result<RunArgs, String> {
     let Commands::Run {
         caps,
@@ -2332,10 +2618,6 @@ fn run_args(run: Commands) -> Result<RunArgs, String> {
     })
 }
 
-/// `latch run` for every source. One `agent.sock` connection is held from `run_open` until
-/// the child exits, so the grant and its process-tree taint end with it; `run_close` is sent
-/// even when the delivery check, `run_begin`, or the spawn fails. A capture is dropped after
-/// a successful (exit 0) run unless `--keep`, once `run_close` has released the taint.
 fn run_command(agent_sock: &Path, session_id: &str, args: RunArgs, json_mode: bool) -> u8 {
     let (request, literals, retry) = match run_open_request(&args) {
         Ok(plan) => plan,
@@ -2391,8 +2673,6 @@ fn run_command(agent_sock: &Path, session_id: &str, args: RunArgs, json_mode: bo
     } = &args.source
         && exit_code == 0
     {
-        // Best effort: the command already succeeded, so a failed drop only warns. The drop
-        // goes out only after `run_close`, while this process is no longer tainted.
         let warning = match outcome.closed {
             Err(e) => Some(format!("run not closed: {e}")),
             Ok(()) => match session.request(AgentRequest::CaptureDrop {
@@ -2412,8 +2692,6 @@ fn run_command(agent_sock: &Path, session_id: &str, args: RunArgs, json_mode: bo
     exit_code
 }
 
-/// Exit code for a push-mode browser fill outcome: success states are 0, a locked vault is 3,
-/// a denied approval is 4, and any other refusal is 1.
 fn browser_fill_exit_code(state: BrowserFillState, reason: Option<&str>) -> u8 {
     match state {
         BrowserFillState::Pending
@@ -2572,8 +2850,6 @@ fn backup_command(
     }
 }
 
-/// Blocks on `WaitApproval` and prints the final lease, denial, or timeout.
-/// Shared by `latch wait` and `latch request --wait`.
 fn wait_for_approval(
     agent_sock: &Path,
     session_id: &str,
@@ -2684,9 +2960,6 @@ fn capture_command(
     decision_to_exit_code(&resp)
 }
 
-/// Reports a refused capture or generate action. A pending hardware approval prints
-/// `needs_approval request_id=...` on stdout (like `latch request`'s `pending ...` line)
-/// and the next step on stderr, exiting 4.
 fn format_action_refusal_error(resp: &AgentResponse, request_id: &str, retry: &str) -> String {
     let detail = resp
         .message
@@ -2725,7 +2998,6 @@ fn report_action_refusal(resp: &AgentResponse, json_mode: bool, retry: &str) -> 
     EXIT_DENIED
 }
 
-/// The command that re-requests this deletion, quoted in approval guidance.
 fn vault_delete_rerun(
     item_id: &str,
     vault: Option<&str>,
@@ -2746,8 +3018,6 @@ fn vault_delete_rerun(
     cmd
 }
 
-/// Prints a `latch vault delete` reply: the plan, the receipt, or approval guidance on
-/// stderr (exit 4). Every other refusal keeps the standard `latch:` line and exit code.
 fn report_vault_delete(resp: &AdminResponse, json_mode: bool, rerun: &str) -> u8 {
     if json_mode {
         print_json(resp);
@@ -2795,7 +3065,6 @@ fn report_vault_delete(resp: &AdminResponse, json_mode: bool, rerun: &str) -> u8
     }
 }
 
-/// `latch: needs_approval (...; request_id=...)` plus both ways to finish the deletion.
 fn format_vault_delete_approval(message: Option<&str>, request_id: &str, rerun: &str) -> String {
     let detail = message.map(terminal_safe).unwrap_or_default();
     let next = format!(
@@ -2814,7 +3083,6 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
-/// `Name (folder-id)`, or the bare folder ID when the folder has no decrypted name.
 fn vault_delete_folder(name: Option<&str>, id: &str) -> String {
     let id = if id.is_empty() { "-" } else { id };
     match name.map(terminal_safe) {
@@ -2840,7 +3108,6 @@ fn push_list(lines: &mut Vec<String>, label: &str, values: &[String]) {
     }
 }
 
-/// Value-free `key: value` lines for a `--dry-run` plan. Vault text is made terminal-safe.
 fn format_vault_delete_plan(plan: &VaultDeletePlan) -> Vec<String> {
     let mut lines = vec![
         "vault delete plan (dry run; nothing changed)".to_owned(),
@@ -2884,7 +3151,6 @@ fn format_vault_delete_plan(plan: &VaultDeletePlan) -> Vec<String> {
     lines
 }
 
-/// Value-free `key: value` lines for a completed deletion. Vault text is made terminal-safe.
 fn format_vault_delete_result(result: &VaultDeleteResult) -> Vec<String> {
     let mut lines = vec![
         format!("outcome: {}", vault_delete_outcome(result.outcome)),
@@ -2916,7 +3182,6 @@ fn format_vault_delete_result(result: &VaultDeleteResult) -> Vec<String> {
     lines
 }
 
-/// One tab-separated, value-free line per capture.
 fn format_capture_summary(capture: &CaptureSummary) -> String {
     let mut line = format!(
         "{}\t{}\tbytes={}\tttl={}s\tuses={}",
@@ -2935,8 +3200,6 @@ fn format_capture_summary(capture: &CaptureSummary) -> String {
     line
 }
 
-/// Makes page-supplied text safe for one terminal line: control characters (including
-/// tabs and newlines) become spaces and bidi overrides are removed.
 fn terminal_safe(raw: &str) -> String {
     raw.chars()
         .filter(|c| {
@@ -2949,8 +3212,6 @@ fn terminal_safe(raw: &str) -> String {
         .collect()
 }
 
-/// The canonical payload of pending approval `request_id`, fetched from latchd over
-/// `admin.sock`; `Err` carries latch's exit code after reporting why.
 fn pending_approval_payload(admin_sock: &Path, request_id: &str) -> Result<String, u8> {
     let resp = send_admin_request(
         admin_sock,
@@ -2975,7 +3236,6 @@ fn pending_approval_payload(admin_sock: &Path, request_id: &str) -> Result<Strin
     }
 }
 
-/// Approval tiers from the local `latch.toml`, or why they could not be read.
 type DoctorTiers = Result<(PathBuf, DaemonConfig), String>;
 
 fn load_doctor_tiers(explicit: Option<&Path>, profile_name: &str) -> DoctorTiers {
@@ -3024,8 +3284,6 @@ fn doctor_tiers_json(tiers: &DoctorTiers) -> serde_json::Value {
     }
 }
 
-/// One tab-separated, value-free line per saved login. The full `item_id`
-/// comes first so it can be passed straight to `latch browser fill --item`.
 fn format_origin_login(item: &OriginItemSummary) -> String {
     let mut fields = item.fields.clone();
     if item.has_passkey && !fields.iter().any(|f| f == "passkey") {
@@ -3057,11 +3315,8 @@ fn format_origin_login(item: &OriginItemSummary) -> String {
     line
 }
 
-/// Vault the daemon resolves an unqualified item ID against (`latch-crypto`'s store default).
 const DEFAULT_VAULT_ID: &str = "default";
 
-/// Appends the owning vault to a listing line when it is not the default vault, the only case
-/// where `--vault` is needed to address the item.
 fn push_vault(line: &mut String, vault_id: Option<&str>) {
     if let Some(vault) = vault_id.filter(|v| *v != DEFAULT_VAULT_ID) {
         line.push_str("\tvault=");
@@ -3069,8 +3324,6 @@ fn push_vault(line: &mut String, vault_id: Option<&str>) {
     }
 }
 
-/// One tab-separated, value-free line per vault item, item ID first so it can be passed
-/// straight to `latch run --item`. Vault text is made terminal-safe.
 fn format_vault_item(item: &VaultItemListEntry) -> String {
     let list = |values: &[String]| {
         if values.is_empty() {
@@ -3238,6 +3491,38 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn collect_missing_help(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
+        if cmd
+            .get_about()
+            .is_none_or(|about| about.to_string().trim().is_empty())
+        {
+            missing.push(path.to_owned());
+        }
+        for arg in cmd.get_arguments() {
+            if arg
+                .get_help()
+                .is_none_or(|help| help.to_string().trim().is_empty())
+            {
+                missing.push(format!("{path} {}", arg.get_id()));
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            collect_missing_help(sub, &format!("{path} {}", sub.get_name()), missing);
+        }
+    }
+
+    #[test]
+    fn every_command_and_argument_has_help_text() {
+        let mut cmd = Cli::command();
+        cmd.build();
+        let mut missing = Vec::new();
+        collect_missing_help(&cmd, "latch", &mut missing);
+        assert!(
+            missing.is_empty(),
+            "`--help` would show a blank entry for: {missing:?}"
+        );
+    }
 
     fn paths(runtime: &str) -> ProfilePaths {
         let runtime_dir = PathBuf::from(runtime);
@@ -3602,16 +3887,15 @@ keys_dirs = ["/acme-cfg/keys"]
 
         use clap::error::ErrorKind;
         let kind = |args: &[&str]| parse_run(args).err().map(|e| e.kind());
-        // Exactly one delivery mode.
         assert_eq!(
             kind(&["--item", "i"]),
-            Some(ErrorKind::MissingRequiredArgument)
+            Some(ErrorKind::MissingRequiredArgument),
+            "Exactly one delivery mode"
         );
         assert_eq!(
             kind(&["--item", "i", "--env", "A", "--stdin"]),
             Some(ErrorKind::ArgumentConflict)
         );
-        // `--item` excludes captures, capabilities, and `--keep`.
         for flags in [
             &["--item", "i", "--capture", "c", "--stdin"][..],
             &["demo.exec", "--item", "i", "--stdin"],
@@ -3619,7 +3903,6 @@ keys_dirs = ["/acme-cfg/keys"]
         ] {
             assert_eq!(kind(flags), Some(ErrorKind::ArgumentConflict), "{flags:?}");
         }
-        // `--field` needs `--item`.
         for flags in [
             &["demo.exec", "--field", "password"][..],
             &["--capture", "c", "--stdin", "--field", "password"],
@@ -3630,17 +3913,16 @@ keys_dirs = ["/acme-cfg/keys"]
                 "{flags:?}"
             );
         }
-        // `--wait` only accepts `--wait=SECS`: a separate value is not swallowed.
         assert_eq!(
             kind(&["--item", "i", "--stdin", "--wait", "45"]),
-            Some(ErrorKind::ArgumentConflict)
+            Some(ErrorKind::ArgumentConflict),
+            "`--wait` only accepts `--wait=SECS`: a separate value is not swallowed"
         );
         Ok(())
     }
 
     #[test]
     fn run_capture_and_item_ignore_ambient_lease_token() -> TestResult {
-        // Mirrors `LATCH_LEASE_TOKEN` being set: only the clap env source differs.
         let lease_for = |args: &[&str]| -> Result<Option<String>, clap::Error> {
             let cmd = Cli::command().mut_subcommand("run", |run| {
                 run.mut_arg("lease", |arg| arg.default_value("ambient"))
@@ -3761,7 +4043,6 @@ keys_dirs = ["/acme-cfg/keys"]
         );
         assert!(parse_vault_delete(&[DELETE_ITEM, "--request-id", "r1", "--dry-run"]).is_err());
 
-        // Base64url approval tokens can begin with `-` (~1/64 chance).
         let VaultCommands::Delete { approval_token, .. } =
             parse_vault_delete(&[DELETE_ITEM, "--approval-token", "-b_hyphen_token"])?
         else {
@@ -3769,7 +4050,6 @@ keys_dirs = ["/acme-cfg/keys"]
         };
         assert_eq!(approval_token.as_deref(), Some("-b_hyphen_token"));
 
-        // Bare `--wait` takes the default; `--wait SECS` would swallow the item ID.
         let VaultCommands::Delete { wait, .. } = parse_vault_delete(&[DELETE_ITEM, "--wait"])?
         else {
             return Err("expected `vault delete`".into());
@@ -3992,25 +4272,25 @@ keys_dirs = ["/acme-cfg/keys"]
 
         use clap::error::ErrorKind;
         let kind = |args: &[&str]| parse(args).err().map(|e| e.kind());
-        // Exactly one delivery mode is required with `--capture`.
         assert_eq!(
             kind(&["--capture", "cap_1"]),
-            Some(ErrorKind::MissingRequiredArgument)
+            Some(ErrorKind::MissingRequiredArgument),
+            "Exactly one delivery mode is required with `--capture`"
         );
         assert_eq!(
             kind(&["--capture", "cap_1", "--env", "A", "--stdin"]),
             Some(ErrorKind::ArgumentConflict)
         );
-        // A capability and a capture are mutually exclusive; one of them is required.
         assert_eq!(
             kind(&["demo.exec", "--capture", "cap_1", "--stdin"]),
-            Some(ErrorKind::ArgumentConflict)
+            Some(ErrorKind::ArgumentConflict),
+            "A capability and a capture are mutually exclusive; one of them is required"
         );
         assert_eq!(kind(&[]), Some(ErrorKind::MissingRequiredArgument));
-        // `--keep` needs `--capture`; a bare `--env VAR` only names a capture/item variable.
         assert_eq!(
             kind(&["demo.exec", "--keep"]),
-            Some(ErrorKind::MissingRequiredArgument)
+            Some(ErrorKind::MissingRequiredArgument),
+            "`--keep` needs `--capture`; a bare `--env VAR` only names a capture/item variable"
         );
         assert_eq!(
             kind(&["demo.exec", "--env", "A"]),
@@ -4020,8 +4300,11 @@ keys_dirs = ["/acme-cfg/keys"]
             kind(&["--capture", "cap_1", "--env", "A=latch://x/y"]),
             Some(ErrorKind::ValueValidation)
         );
-        // Capabilities can now wait inline for approval through `run_open`.
-        assert_eq!(kind(&["demo.exec", "--wait"]), None);
+        assert_eq!(
+            kind(&["demo.exec", "--wait"]),
+            None,
+            "Capabilities can now wait inline for approval through `run_open`"
+        );
         let usage = parse(&["--capture", "cap_1"]).err().map(|e| e.exit_code());
         assert_eq!(usage, Some(i32::from(EXIT_USAGE)));
         Ok(())
@@ -4067,26 +4350,29 @@ keys_dirs = ["/acme-cfg/keys"]
 
         use clap::error::ErrorKind;
         let kind = |args: &[&str]| parse_run(args).err().map(|e| e.kind());
-        // `--route` and `--broker` go together.
         assert_eq!(
             kind(&["--route", "a=https://x.example"]),
-            Some(ErrorKind::MissingRequiredArgument)
+            Some(ErrorKind::MissingRequiredArgument),
+            "`--route` and `--broker` go together"
         );
         assert_eq!(
             kind(&["--broker"]),
             Some(ErrorKind::MissingRequiredArgument)
         );
-        // Env refs alone are a source; no source at all is not.
-        assert_eq!(kind(&["--env", "TOKEN=latch://a/password"]), None);
+        assert_eq!(
+            kind(&["--env", "TOKEN=latch://a/password"]),
+            None,
+            "Env refs alone are a source; no source at all is not"
+        );
         assert_eq!(kind(&["--env-file", "x.env"]), None);
         assert_eq!(
             kind(&["--proxy", "--env", "A=b"]),
             Some(ErrorKind::MissingRequiredArgument)
         );
-        // `--stdin` stays the single-`exec`-capability path.
         assert_eq!(
             kind(&["--stdin", "--env", "A=b", "demo.exec"]),
-            Some(ErrorKind::ArgumentConflict)
+            Some(ErrorKind::ArgumentConflict),
+            "`--stdin` stays the single-`exec`-capability path"
         );
         assert_eq!(
             kind(&["demo.exec", "--stdin", "--wait"]),
@@ -4375,7 +4661,6 @@ keys_dirs = ["/acme-cfg/keys"]
             })
         );
 
-        // A mistyped tier value fails to load and is reported instead of silently ignored.
         let dir = tempfile::tempdir()?;
         let bad = dir.path().join("latch.toml");
         std::fs::write(&bad, "[daemon]\ncapture_exec_approval_tier = \"signd\"\n")?;
@@ -4504,7 +4789,6 @@ keys_dirs = ["/acme-cfg/keys"]
         };
         assert!(vault_id.is_none());
 
-        // `--vault` only qualifies `--item`.
         use clap::error::ErrorKind;
         let err = parse_run(&["demo.exec", "--vault", "work"])
             .err()
@@ -4641,7 +4925,6 @@ keys_dirs = ["/acme-cfg/keys"]
             assert_eq!(wait_timeout_secs, wait, "{argv:?}");
             assert_eq!(lease_token, None);
         }
-        // `--wait SECS` (no `=`) leaves SECS as a stray positional instead of a timeout.
         assert!(
             parse_generate(&[
                 "login",
@@ -4651,7 +4934,8 @@ keys_dirs = ["/acme-cfg/keys"]
                 "--name",
                 "N"
             ])
-            .is_err()
+            .is_err(),
+            "`--wait SECS` (no `=`) leaves SECS as a stray positional instead of a timeout"
         );
         let AgentRequest::GenerateAlias {
             wait_timeout_secs,

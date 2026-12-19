@@ -1,0 +1,17 @@
+id: shell-comments
+valid:
+  - |
+    #!/bin/sh
+    printf '%s\n' "${x#y}" "$#"
+  - |
+    cat <<'END'
+    # literal
+    END
+invalid:
+  - 'echo ok # comment'
+  - |
+    #!/bin/sh
+    #!/bin/bash
+  - "\n#!/bin/sh"
+  - '  #!/bin/sh'
+  - 'echo "unterminated'

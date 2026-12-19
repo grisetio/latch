@@ -1,5 +1,4 @@
-//! Dual reverse HTTP proxy and forward HTTPS MITM proxy with dial-time SSRF checks,
-//! outbound leak scanning, chunk-safe streaming response redaction, and protocol-native signers.
+#![forbid(unsafe_code)]
 
 pub mod ca;
 pub mod error;

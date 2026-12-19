@@ -1,5 +1,3 @@
-//! Tailscale OAuth `client_credentials` token exchanger with short-lived caching.
-
 use super::oauth2::OAuth2ClientCredentialsExchanger;
 use crate::ProxyError;
 use latch_crypto::secret::SecretString;
