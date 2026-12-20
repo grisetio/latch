@@ -1,6 +1,3 @@
-//! Shared profile paths, process hardening, Unix peer credentials, root-owned key
-//! directory verification, and vault master key unsealers.
-
 pub mod fs_guard;
 pub mod hardening;
 pub mod paths;
@@ -48,7 +45,6 @@ pub enum PlatformError {
     Crypto(#[from] latch_crypto::CryptoError),
 }
 
-/// Run a test that changes process-wide kernel state in a fresh copy of the test binary.
 #[cfg(all(test, target_os = "linux"))]
 fn in_subprocess(
     check: fn() -> Result<(), Box<dyn std::error::Error>>,
@@ -67,10 +63,59 @@ fn in_subprocess(
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
         .output()?;
-    // libtest also exits successfully when a filter matches no tests.
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&marker),
         "subprocess did not complete {name}: {output:?}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod manifest_lint_parity_tests {
+    const WORKSPACE_MANIFEST: &str = include_str!("../../../Cargo.toml");
+    const PLATFORM_MANIFEST: &str = include_str!("../Cargo.toml");
+    const WORKSPACE_UNSAFE_CODE: &str = r#"unsafe_code = "forbid""#;
+    const PLATFORM_UNSAFE_CODE: &str = r#"unsafe_code = "deny""#;
+
+    fn table_entries<'a>(manifest: &'a str, header: &str) -> Vec<&'a str> {
+        manifest
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != header)
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect()
+    }
+
+    #[test]
+    fn platform_lints_match_workspace_except_unsafe_code_is_deny() {
+        for section in ["rust", "rustdoc", "clippy"] {
+            let workspace =
+                table_entries(WORKSPACE_MANIFEST, &format!("[workspace.lints.{section}]"));
+            let platform = table_entries(PLATFORM_MANIFEST, &format!("[lints.{section}]"));
+            assert!(
+                !workspace.is_empty(),
+                "workspace [lints.{section}] is empty"
+            );
+            let expected: Vec<&str> = workspace
+                .iter()
+                .map(|line| {
+                    if *line == WORKSPACE_UNSAFE_CODE {
+                        PLATFORM_UNSAFE_CODE
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+            assert_eq!(
+                platform, expected,
+                "[lints.{section}] diverged from workspace"
+            );
+        }
+        assert!(
+            table_entries(WORKSPACE_MANIFEST, "[workspace.lints.rust]")
+                .contains(&WORKSPACE_UNSAFE_CODE)
+        );
+    }
 }

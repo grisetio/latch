@@ -1,8 +1,3 @@
-//! Hardware approval transports and local signature verification.
-//! Sockets and local helpers use the relay approver protocol (STANDARD §7).
-//! The daemon sends a request, receives a response or cancellation, and reports
-//! the verification outcome only after a response.
-
 use crate::DaemonError;
 use crate::config::{ApproverConfig, DaemonConfig};
 use crate::state::{DaemonState, PendingResolution};
@@ -28,13 +23,10 @@ use tokio::process::Command;
 
 const ELEVATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Loads enrolled hardware/passkey public keys from `keys_dirs` after verifying directory
-/// ownership and permissions (`verify_root_owned_dir`).
 pub fn load_verified_enrolled_keys(cfg: &DaemonConfig) -> Result<Vec<EnrolledKey>, DaemonError> {
     let dirs = cfg.daemon.effective_keys_dirs();
     let mut keys = std::collections::BTreeMap::<String, EnrolledKey>::new();
     for dir in &dirs {
-        // verify_root_owned_dir deliberately classifies all stat errors as insecure.
         if dirs.len() > 1
             && std::fs::symlink_metadata(dir)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -42,8 +34,6 @@ pub fn load_verified_enrolled_keys(cfg: &DaemonConfig) -> Result<Vec<EnrolledKey
             continue;
         }
         verify_root_owned_dir(dir, cfg.daemon.allow_non_root_keys_dir)?;
-        // A permissive loader would silently drop a conflicting key when its
-        // SPKI no longer hashes to the ID in the filename.
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -74,7 +64,6 @@ pub fn load_verified_enrolled_keys(cfg: &DaemonConfig) -> Result<Vec<EnrolledKey
     Ok(keys.into_values().collect())
 }
 
-/// Builds a canonical `kind: "capability"` approval payload and its exact canonical bytes.
 pub fn build_capability_approval_payload(
     cfg: &DaemonConfig,
     broker_key_id: &str,
@@ -126,8 +115,6 @@ pub fn build_capability_approval_payload(
     Ok((payload, canonical_bytes))
 }
 
-/// Verifies an `ApprovalResponse` locally against `keys_dirs` under the `latch-capability-v1\0`
-/// domain context with `allow_synced_passkeys` enforced (`false` by default).
 pub fn verify_capability_approval_locally(
     cfg: &DaemonConfig,
     expected_canonical_bytes: &[u8],
@@ -148,7 +135,6 @@ pub fn verify_capability_approval_locally(
     )
 }
 
-/// Outcome of a single `elevation.sock` relay exchange.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ElevationRelayOutcome {
     Approved,
@@ -251,7 +237,6 @@ async fn dispatch(
         }
     };
     use std::process::Stdio;
-    // Dropping the exchange closes stdin. Dropping Child kills a still-running helper.
     let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -300,8 +285,6 @@ fn candidate(message: ElevationSocketMessage) -> Result<ApprovalResponse, Elevat
     }
 }
 
-/// All transports share the pending entry's completion notification, including when
-/// an administrator delivers a signature over the control socket.
 pub(crate) fn fan_out(
     state: &Arc<DaemonState>,
     cfg: &DaemonConfig,
@@ -310,12 +293,9 @@ pub(crate) fn fan_out(
     expires: i64,
 ) {
     let approvers = cfg.effective_approvers();
-    // With no transport, leave the challenge available for out-of-band delivery.
     if approvers.is_empty() {
         return;
     }
-    // A transport finishing does not resolve the challenge. The pending
-    // entry owns its deadline and remains available to terminal approvers.
     let deadline = tokio::time::Instant::now()
         + Duration::from_secs(expires.saturating_sub(Utc::now().timestamp()).max(0) as u64);
     for approver in approvers {
@@ -345,8 +325,6 @@ pub(crate) fn fan_out(
                     return;
                 }
             };
-            // Only the transport waiting for a candidate is cancellable. Committing
-            // a winner wakes all peers, including its own cancellation signal.
             let outcome = match candidate(reply.message) {
                 Ok(resp) => match st.deliver_signed_approval_with_outcome(&id, &payload, &resp) {
                     Ok(_) => Some("approved"),
@@ -369,7 +347,6 @@ pub(crate) fn fan_out(
     }
 }
 
-/// Single-relay client for callers that manage their own pending request.
 pub async fn exchange_elevation_relay<F>(
     socket_path: &Path,
     payload_b64url: &str,

@@ -1,4 +1,3 @@
-//! Credentialed Bitwarden writes use the server and user key of the sealed sync session.
 use super::*;
 
 pub(super) struct WriteSession {

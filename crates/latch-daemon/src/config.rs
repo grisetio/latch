@@ -1,5 +1,3 @@
-//! Declarative `latch.toml` configuration model and live-reload loader.
-
 mod starter;
 pub use starter::{StarterApprover, StarterSpec, StarterUnseal, StarterVault};
 
@@ -113,7 +111,6 @@ pub fn validate_profile_name(name: &str) -> Result<(), DaemonError> {
     latch_platform::paths::validate_profile_name(name).map_err(DaemonError::Config)
 }
 
-/// Validates that an age recipient is strictly post-quantum (`age1pq1...` or `age1tagpq1...`).
 pub fn validate_pq_age_recipient(recipient: &str) -> Result<(), DaemonError> {
     let trimmed = recipient.trim();
     if trimmed != recipient || trimmed.is_empty() {
@@ -138,7 +135,6 @@ pub fn validate_pq_age_recipient(recipient: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Validates any well-formed age public recipient (`age1...`) without control chars or leading dashes.
 pub fn validate_age_recipient(recipient: &str) -> Result<(), DaemonError> {
     if recipient.is_empty()
         || !recipient.starts_with("age1")
@@ -154,8 +150,6 @@ pub fn validate_age_recipient(recipient: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Verifies an `age` file header contains ONLY post-quantum recipient stanzas
-/// (rejecting `X25519`, `piv-p256`, `scrypt`, `ssh-rsa`, `ssh-ed25519`, or empty stanzas).
 pub fn verify_age_pq_only_header(age_bytes: &[u8]) -> Result<(), String> {
     let mut header_end = None;
     let mut offset = 0usize;
@@ -212,8 +206,6 @@ pub fn verify_age_pq_only_header(age_bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonicalizes a handover export output path (resolving relative paths and symlinked existing
-/// ancestor directories even when the output file does not exist yet).
 pub fn canonicalize_handover_output_path(path: &Path) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() {
@@ -285,7 +277,6 @@ pub fn canonicalize_handover_output_path(path: &Path) -> Result<PathBuf, String>
     Ok(out)
 }
 
-/// Formats the canonical approval target binding both recipient public key and canonical output path.
 pub fn format_handover_export_target(recipient: &str, canonical_output_path: &Path) -> String {
     format!(
         "recipient={recipient} output={}",
@@ -376,14 +367,12 @@ pub struct DaemonSection {
     pub hostname: String,
     #[serde(default = "default_machine_id")]
     pub machine_id: String,
-    /// Browser host socket answering `session.read_cookies` for `browser_session` capabilities.
     #[serde(default)]
     pub browser_cookie_socket: Option<PathBuf>,
     #[serde(default)]
     pub allow_synced_passkeys: bool,
     #[serde(default)]
     pub allow_loopback_http: bool,
-    /// Explicit test-mode bypass for root ownership check on `keys_dirs`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_non_root_keys_dir: bool,
     #[serde(default)]
@@ -396,49 +385,34 @@ pub struct DaemonSection {
     pub global_oauth_capture_guard: bool,
     #[serde(default)]
     pub allowlisted_tunnel_hosts: Vec<String>,
-    /// Allowed peer UIDs on `agent.sock`. When empty, allows daemon's own UID.
     #[serde(default)]
     pub agent_allowed_uids: Vec<u32>,
-    /// Allowed peer UIDs on `ssh.sock`. When empty, allows daemon's own UID only.
     #[serde(default)]
     pub ssh_allowed_uids: Vec<u32>,
-    /// Allowed peer UIDs on `browser.sock`. When empty, allows daemon's own UID only.
     #[serde(default)]
     pub browser_allowed_uids: Vec<u32>,
-    /// Allowed peer UIDs on `admin.sock`. When empty, allows daemon's own UID only.
     #[serde(default)]
     pub admin_allowed_uids: Vec<u32>,
-    /// Optional POSIX group name or numeric GID to chown `agent.sock` and `ssh.sock`.
     #[serde(default)]
     pub agent_socket_group: Option<String>,
-    /// Optional octal mode for `agent.sock` (defaults to `0o660` when group is set, else `0o600`).
     #[serde(default)]
     pub agent_socket_mode: Option<u32>,
-    /// Optional octal mode for `ssh.sock` (defaults to `0o660` when group is set, else `0o600`).
     #[serde(default)]
     pub ssh_socket_mode: Option<u32>,
-    /// An explicit passphrase choice opts out of automatic Secure Enclave setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unseal_mode: Option<UnsealMode>,
-    /// Optional `age-plugin-se` identity path (macOS Secure Enclave).
     #[serde(default)]
     pub age_se_identity_path: Option<PathBuf>,
-    /// Optional `age`-sealed vault master key path.
     #[serde(default)]
     pub sealed_master_key_path: Option<PathBuf>,
-    /// Optional explicit path to the `age` binary (defaults to `"age"` on `PATH`).
     #[serde(default)]
     pub age_bin: Option<PathBuf>,
-    /// Named profile label (defaults to `"personal"`).
     #[serde(default)]
     pub profile: Option<String>,
-    /// Enables dynamic browser-fill for any vault item marked `browser_fillable` without
-    /// requiring a static `[[capabilities]]` entry (defaults to `false`).
     #[serde(default)]
     pub allow_vault_browser_fill: bool,
     #[serde(default = "default_browser_fill_tier")]
     pub default_browser_fill_tier: ApprovalTier,
-    /// Minimum approval tier for executing an unbound vault item.
     #[serde(default = "default_vault_exec_tier")]
     pub default_vault_exec_tier: ApprovalTier,
     #[serde(default = "default_capture_exec_approval_tier")]
@@ -449,7 +423,6 @@ pub struct DaemonSection {
     pub generate_login_approval_tier: ApprovalTier,
     #[serde(default = "default_generate_alias_approval_tier")]
     pub generate_alias_approval_tier: ApprovalTier,
-    /// Optional background Bitwarden auto-sync interval in seconds (must be `>= 30`).
     #[serde(default)]
     pub auto_sync_interval_secs: Option<u64>,
 }
@@ -494,35 +467,25 @@ const fn default_true() -> bool {
     true
 }
 
-/// Declarative Bitwarden server coordinates (S16: NEVER stores plaintext passwords or API secrets).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BitwardenConfig {
     pub base_url: String,
     pub device_identifier: String,
-    /// Organization collections to sync. Their keys are RSA-wrapped, so leaving this empty
-    /// keeps sync on the symmetric user key alone.
     #[serde(default)]
     pub allowed_collection_ids: Vec<String>,
-    /// Personal folders to sync: every item type in them, decrypted with the user key.
     #[serde(default)]
     pub allowed_folder_ids: Vec<String>,
-    /// Personal folder for create-only saves. Defaults to the sole allowed folder.
     #[serde(default)]
     pub capture_folder_id: Option<String>,
-    /// Personal folder for generated Logins. Falls back to the capture folder.
     #[serde(default)]
     pub login_folder_id: Option<String>,
-    /// Also sync personal (no organization) Login items, decrypted with the user key.
-    /// Personal notes, cards, identities, and SSH keys stay out of scope unless they sit
-    /// in an allowed collection.
     #[serde(default)]
     pub include_personal_logins: bool,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
     pub api_client_id: Option<String>,
-    /// Enable fast test KDF floors ONLY in integration tests.
     #[serde(default)]
     pub test_kdf_policy: bool,
 }
@@ -565,7 +528,6 @@ pub enum AliasProviderKind {
     Http,
 }
 
-/// Authentication material is resolved from the unlocked vault, never from TOML.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliasProviderConfig {
@@ -583,7 +545,6 @@ pub struct AliasProviderConfig {
     pub include_site_hint: bool,
     #[serde(default)]
     pub vault_item_id: Option<String>,
-    /// Logical provider ID. Omission binds only the primary store vault.
     #[serde(default)]
     pub vault_id: Option<String>,
     #[serde(default)]
@@ -755,19 +716,14 @@ pub struct CapabilityConfig {
     pub default_ttl_secs: u64,
     #[serde(default)]
     pub default_max_uses: Option<u32>,
-    /// Bitwarden vault item ID backing this capability.
     #[serde(default)]
     pub vault_item_id: Option<String>,
-    /// Logical provider ID. Omission binds only the primary store vault.
     #[serde(default)]
     pub vault_id: Option<String>,
-    /// Optional custom field name inside the vault item (otherwise defaults to `login.password`).
     #[serde(default)]
     pub vault_field: Option<String>,
-    /// Reverse proxy `/<service_prefix>/...` route name.
     #[serde(default)]
     pub service_prefix: Option<String>,
-    /// When true, also register this route on the forward MITM proxy for `host:port`.
     #[serde(default)]
     pub forward_mitm: bool,
     #[serde(default = "default_https")]
@@ -796,12 +752,8 @@ pub struct CapabilityConfig {
     pub oauth_client_id: Option<String>,
     #[serde(default)]
     pub block_redirects: bool,
-    /// Lets this capability's proxy routes dial RFC1918/CGNAT/ULA upstreams (tailnet or LAN
-    /// services) without relaxing the global SSRF policy for any other route or tunnel.
     #[serde(default)]
     pub allow_private_ip: bool,
-    /// Raises or lowers this capability's proxy request body bound (default 16 MiB) for routes
-    /// that upload large assets; must be in `1..=512 MiB`.
     #[serde(default)]
     pub max_request_body_bytes: Option<usize>,
     #[serde(default = "no_auth")]
@@ -974,8 +926,6 @@ impl DaemonConfig {
     }
 
     pub fn load_from_str(raw: &str) -> Result<Self, DaemonError> {
-        // `message()` omits the offending source line, which can hold a rejected plaintext
-        // credential.
         let cfg: Self = toml::from_str(raw)
             .map_err(|e| DaemonError::Config(format!("TOML parse error: {}", e.message())))?;
         cfg.validate()?;
@@ -1066,8 +1016,6 @@ impl DaemonConfig {
             }
             has_default |= default;
         }
-        // A named default of the backend's kind aliases the primary store.
-        // Another provider cannot also claim the backend's implicit alias.
         if let Some(primary) = self.default_provider()
             && primary.matches_backend(backend)
             && primary.entry().0 != backend.as_str()
@@ -1507,7 +1455,6 @@ capture_save_approval_tier = "deny""#,
             );
         }
 
-        // Classical age1... MUST be rejected; PQ age1pq1... and age1tagpq1... accepted
         assert!(validate_pq_age_recipient("age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqq").is_ok());
         assert!(validate_pq_age_recipient("age1tagpq1qqqqqqqqqqqqqqqqqqqqqq").is_ok());
         assert!(
@@ -1520,7 +1467,6 @@ capture_save_approval_tier = "deny""#,
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("v2.toml");
 
-        // Reject auto_sync_interval_secs < 30
         let bad_sync = DAEMON_TOML.replace(
             "keys_dirs = [\"/tmp/latch-test/keys\"]",
             "keys_dirs = [\"/tmp/latch-test/keys\"]\nauto_sync_interval_secs = 15",
@@ -1528,7 +1474,6 @@ capture_save_approval_tier = "deny""#,
         std::fs::write(&path, bad_sync)?;
         assert!(DaemonConfig::load_from_path(&path).is_err());
 
-        // Valid v2 config with profile, vault=local, auto_sync=60, PQ backup + 3 target types
         let good_v2 = format!(
             "{}\n[vault]\nbackend = \"local\"\n\n[backup]\nrecipient = \"age1pq1qqqqqqqqqqqqqqqqqqqqqqqqqq\"\nkey_mode = \"crypto_shred\"\n\n[[backup.targets]]\ntype = \"local\"\nname = \"disk1\"\npath = \"/tmp/b1\"\n\n[[backup.targets]]\ntype = \"ssh\"\nname = \"nas\"\nhost = \"backup@nas.lan\"\nremote_dir = \"/srv/backups\"\n\n[[backup.targets]]\ntype = \"rclone\"\nname = \"gdrive\"\nremote = \"gdrive:latch-backups\"\n",
             DAEMON_TOML.replace(
@@ -1544,7 +1489,6 @@ capture_save_approval_tier = "deny""#,
         assert_eq!(cfg.daemon.auto_sync_interval_secs, Some(60));
         assert_eq!(cfg.backup.as_ref().map(|b| b.targets.len()), Some(3));
 
-        // Classical age1 recipient in [backup] MUST be rejected
         let bad_recipient = format!(
             "{DAEMON_TOML}\n[backup]\nrecipient = \"age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\"\n"
         );

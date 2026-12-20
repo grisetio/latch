@@ -1,5 +1,3 @@
-//! Error types for `latch-proxy`.
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]

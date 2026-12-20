@@ -1,8 +1,3 @@
-# Hardware approval configuration using a local FIDO2/CTAP2 security key.
-# Enrolled public keys live in root-owned /etc/latch/keys/alice/<keyId>.json.
-# In daemon mode, `latch-approve-fido2` omits `-v` so a headless daemon never blocks on a TTY;
-# PIN-required tokens can complete approval interactively via `latch approve <request_id>`.
-
 config_version = 2
 
 [vault]
@@ -24,15 +19,6 @@ allow_synced_passkeys = false
 [[approvers]]
 kind = "local_fido2"
 name = "yubikey"
-# Optional explicit device path (auto-discovered via `fido2-token -L` when omitted):
-# device = "/dev/hidraw0"
-
-# On macOS, add a second approver entry for parallel Touch ID + FIDO2 fan-out:
-# [[approvers]]
-# kind = "local_secure_enclave"
-# name = "touch-id"
-# binary = "/usr/local/bin/latch-se-approver"
-# key_file = "/var/lib/latch/se-approver.key"
 
 [[capabilities]]
 id = "prod.deploy.api"

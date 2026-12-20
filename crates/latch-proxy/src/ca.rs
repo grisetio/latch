@@ -1,5 +1,3 @@
-//! Ephemeral per-session MITM CA (`rcgen` + `ring`) and upstream `rustls` client configuration.
-
 use crate::ProxyError;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
@@ -12,11 +10,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-// TrustAnchor omits the original certificate and signature. Keep the corresponding
-// full certificates for clients that use a PEM file, and check them against the crate.
 const PUBLIC_ROOTS_PEM: &str = include_str!("webpki-roots.pem");
 
-/// Preserve the child's existing trust store and add this session's MITM CA.
 pub fn build_combined_ca_bundle_pem(
     session_ca_pem: &str,
     existing_ssl_cert_file: Option<&Path>,
@@ -39,8 +34,6 @@ pub fn build_combined_ca_bundle_pem(
     )
 }
 
-/// Ephemeral per-session CA used exclusively by the forward MITM proxy to terminate TLS
-/// for configured injectable hosts.
 pub struct SessionCa {
     ca_cert: Certificate,
     ca_key: KeyPair,
@@ -93,7 +86,6 @@ impl SessionCa {
         &self.ca_cert_der
     }
 
-    /// Generates (or returns cached) a `rustls::ServerConfig` signed for the exact `host`.
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>, ProxyError> {
         let normalized = host.trim_matches(['[', ']']).to_ascii_lowercase();
         if let Ok(cache) = self.leaf_cache.read()
@@ -140,8 +132,6 @@ impl SessionCa {
     }
 }
 
-/// Builds an upstream `rustls::ClientConfig` trusting Mozilla WebPKI roots plus any
-/// extra PEM root certificates (used for in-process TLS mock servers in tests).
 pub fn build_upstream_tls_config(
     extra_roots_pem: &[Vec<u8>],
 ) -> Result<Arc<ClientConfig>, ProxyError> {
@@ -150,7 +140,6 @@ pub fn build_upstream_tls_config(
     ))
 }
 
-/// Build a route-specific client identity without changing upstream server verification.
 pub fn build_upstream_tls_config_with_client_auth(
     extra_roots_pem: &[Vec<u8>],
     client_cert_pem: &str,

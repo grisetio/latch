@@ -1,11 +1,3 @@
-//! Shared logic of the Mirrored providers (`local`, `bitwarden`): reading and writing rows of
-//! Latch's encrypted `VaultStore`, extracting fields, and signing passkeys in the broker.
-//!
-//! A row's payload format follows from its authenticated metadata, never from trial parsing:
-//! rows whose `provider_meta_bytes` equal [`LOCAL_PROVIDER_META`] hold a neutral payload, and rows
-//! carrying Bitwarden cipher metadata (including every legacy v1 row) hold a Bitwarden
-//! `VaultItem`.
-
 use crate::bitwarden::{neutral_from_vault_item, parse_provider_meta};
 use crate::error::VaultError;
 use crate::model::{
@@ -24,10 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// One `VaultStore` shared by every Mirrored provider bound to it.
 pub type SharedVaultStore = Arc<Mutex<VaultStore>>;
 
-/// Provider metadata of items the `local` provider writes (canonical JSON, bound into the AAD).
 pub const LOCAL_PROVIDER_META: &[u8] = br#"{"format":"latch-neutral-v1"}"#;
 
 pub(crate) fn lock(store: &SharedVaultStore) -> Result<MutexGuard<'_, VaultStore>, VaultError> {
@@ -36,7 +26,6 @@ pub(crate) fn lock(store: &SharedVaultStore) -> Result<MutexGuard<'_, VaultStore
         .map_err(|_| VaultError::Config("vault store lock is poisoned".to_owned()))
 }
 
-/// Decodes one authenticated row into a neutral item bound to `vault_id`.
 pub fn decode_row(
     meta: &NeutralItemMetadata,
     plaintext: &SecretBytes,
@@ -55,7 +44,6 @@ pub fn decode_row(
     }
     let legacy_local = meta.provider_meta_bytes == latch_crypto::store::LEGACY_LOCAL_V1_META;
     if !legacy_local {
-        // Validates that the row carries Bitwarden cipher metadata before reading the payload.
         parse_provider_meta(&meta.provider_meta_bytes)?;
     }
     let item: VaultItem = serde_json::from_slice(plaintext.as_slice())
@@ -80,7 +68,6 @@ pub fn decode_row(
     if legacy_local {
         neutral.provider_meta = LOCAL_PROVIDER_META.to_vec();
     }
-    // The authenticated metadata is authoritative for policy-relevant flags.
     neutral.browser_fillable = meta.browser_fillable;
     Ok(neutral)
 }
@@ -93,7 +80,6 @@ pub(crate) fn read_all(
     let store = lock(store)?;
     let mut items = Vec::new();
     for meta in store.list_neutral_metadata(Some(store_vault))? {
-        // A row deleted between the two reads is simply skipped.
         if let Some((meta, plaintext)) = store.get_neutral_item(store_vault, &meta.item_id)? {
             items.push(decode_row(&meta, &plaintext, vault_id)?);
         }
@@ -124,7 +110,6 @@ pub(crate) fn find_item(
     resolve_item_in_list(&items, query).cloned()
 }
 
-/// Writes a `local` item as a v2 row with a neutral payload onto an already-locked store.
 pub fn write_local_row(
     store: &VaultStore,
     store_vault: &str,
@@ -148,7 +133,6 @@ pub fn write_local_row(
     written
 }
 
-/// Writes a `local` item as a v2 row with a neutral payload.
 pub(crate) fn write_local(
     store: &SharedVaultStore,
     store_vault: &str,
@@ -174,8 +158,6 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Extracts `selector` from `item`. TOTP seeds (the login TOTP, or a custom field holding an
-/// `otpauth://` URI) yield the code current at `now`, never the seed.
 pub(crate) fn extract_field(
     item: &NeutralItem,
     selector: &FieldSelector,
@@ -249,7 +231,6 @@ pub(crate) fn totp_code(seed: &SecretString, now: u64) -> Result<(SecretString, 
     Ok((code, config.remaining_secs(now)))
 }
 
-/// Signs a WebAuthn assertion with the one passkey of `item` that matches the request.
 pub(crate) fn sign_passkey_with_item(
     item: &NeutralItem,
     req: &PasskeySignRequest,
@@ -265,7 +246,6 @@ pub(crate) fn sign_passkey_with_item(
         .collect::<Result<Vec<_>, _>>()?;
     let mut matching = Vec::new();
     for passkey in passkeys.iter().filter(|p| p.rp_id == req.rp_id) {
-        // A stored ID Latch cannot decode can never be one the RP allows.
         let Ok(id) = normalize_credential_id_bytes(&passkey.credential_id) else {
             continue;
         };
@@ -306,7 +286,6 @@ pub(crate) fn sign_passkey_with_item(
     })?)
 }
 
-/// Plaintext JSON of a `local` item, encrypted at rest by `VaultStore`.
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct NeutralPayload {

@@ -1,5 +1,3 @@
-//! Secret value registry, outbound real-value leak scanner, and chunk-safe streaming response redactor.
-
 use crate::ProxyError;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -19,9 +17,6 @@ struct RegisteredSecret {
     runtime: bool,
 }
 
-/// Holds all known real secret values currently in memory along with their encoded variants
-/// (raw, URL-encoded, padded/unpadded base64, base64url, JSON-escaped) for outbound leak
-/// blocking and streaming response redaction.
 #[derive(Clone, Default)]
 pub struct SecretRegistry {
     secrets: Vec<RegisteredSecret>,
@@ -53,9 +48,6 @@ impl SecretRegistry {
         self.register_inner(id, value, false);
     }
 
-    /// Registers a runtime-minted or captured secret (GitHub App token, Tailscale token,
-    /// captured OAuth token, or brokered cookie) that persists across static binding rebuilds
-    /// until `clear()` is called on vault lock.
     pub fn register_runtime(&mut self, id: impl Into<String>, value: &SecretString) {
         self.register_inner(id, value, true);
     }
@@ -82,7 +74,6 @@ impl SecretRegistry {
         });
     }
 
-    /// Replaces static vault-bound secrets while preserving all runtime-minted/captured secrets.
     pub fn replace_static_from(&mut self, mut static_registry: SecretRegistry) {
         let mut preserved: Vec<RegisteredSecret> = Vec::new();
         for entry in self.secrets.drain(..) {
@@ -121,7 +112,6 @@ impl SecretRegistry {
                 }
             }
         }
-        // Longest needles first so overlapping encoded/raw forms mask completely.
         needles.sort_by_key(|a| std::cmp::Reverse(a.len()));
         needles
     }
@@ -131,9 +121,6 @@ impl SecretRegistry {
     }
 }
 
-/// Computes all detectable encodings of a secret:
-/// raw, URL-encoded (upper & lower hex), unpadded & padded standard base64,
-/// unpadded base64url, and JSON-escaped string body.
 pub fn compute_secret_variants(raw: &str) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::new();
     let mut push_unique = |bytes: Vec<u8>| {
@@ -145,18 +132,15 @@ pub fn compute_secret_variants(raw: &str) -> Vec<Vec<u8>> {
     let raw_bytes = raw.as_bytes();
     push_unique(raw_bytes.to_vec());
 
-    // URL-encoded (RFC 3986 uppercase hex and lowercase hex)
     let pct_upper = utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string();
     let pct_lower = lowercase_percent_escapes(&pct_upper);
     push_unique(pct_upper.into_bytes());
     push_unique(pct_lower.into_bytes());
 
-    // Unpadded base64, padded base64, and base64url
     push_unique(STANDARD_NO_PAD.encode(raw_bytes).into_bytes());
     push_unique(STANDARD.encode(raw_bytes).into_bytes());
     push_unique(URL_SAFE_NO_PAD.encode(raw_bytes).into_bytes());
 
-    // JSON-escaped form (strip outer quotes from serde_json::to_string)
     if let Ok(json_quoted) = serde_json::to_string(raw)
         && let Some(inner) = json_quoted
             .strip_prefix('"')
@@ -190,8 +174,6 @@ fn lowercase_percent_escapes(encoded: &str) -> String {
     out
 }
 
-/// Scans an outbound HTTP request (URI, headers, body) BEFORE injection to block any attempt
-/// by an agent to exfiltrate a known real secret to a disallowed host or non-bound header slot.
 pub fn scan_outbound_for_leaks(
     registry: &SecretRegistry,
     dest_host: &str,
@@ -205,7 +187,6 @@ pub fn scan_outbound_for_leaks(
     for secret in &registry.secrets {
         let secret_permitted_here = allowed_secret_ids.contains(&secret.id);
 
-        // URI/query is never an allowed injection slot
         for variant in &secret.variants {
             if contains_subslice(uri_bytes, variant) {
                 return Err(ProxyError::SecretLeakBlocked(format!(
@@ -215,7 +196,6 @@ pub fn scan_outbound_for_leaks(
             }
         }
 
-        // Headers
         for (name, val) in headers {
             let slot_allowed = secret_permitted_here
                 && matches!(allowed_slot, Some(InjectionSlot::Header(h)) if h.eq_ignore_ascii_case(name));
@@ -233,7 +213,6 @@ pub fn scan_outbound_for_leaks(
             }
         }
 
-        // Body
         let body_allowed =
             secret_permitted_here && matches!(allowed_slot, Some(InjectionSlot::BodyField(_)));
         if !body_allowed && !body.is_empty() {
@@ -250,10 +229,6 @@ pub fn scan_outbound_for_leaks(
     Ok(())
 }
 
-/// Chunk-safe streaming response redactor.
-/// Replaces every registered secret variant with an equal-length run of `*` bytes,
-/// holding back `max_needle_len - 1` trailing bytes across chunks so secrets split across
-/// chunk boundaries never leak.
 pub struct StreamingRedactor {
     needles: Vec<Vec<u8>>,
     max_needle_len: usize,
@@ -281,7 +256,6 @@ impl StreamingRedactor {
         reg.streaming_redactor()
     }
 
-    /// Processes an incoming chunk and returns the safe redacted prefix ready to flush.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.needles.is_empty() {
             return chunk.to_vec();
@@ -297,8 +271,6 @@ impl StreamingRedactor {
         self.pending.drain(..emit_len).collect()
     }
 
-    /// Flushes any buffered bytes when an idle timeout fires (for interactive CLI tail hold)
-    /// without zeroizing the redactor, masking any completed matches first.
     pub fn flush_idle(&mut self) -> Vec<u8> {
         if self.pending.is_empty() {
             return Vec::new();
@@ -307,7 +279,6 @@ impl StreamingRedactor {
         std::mem::take(&mut self.pending)
     }
 
-    /// Finalizes the stream at EOF, masking and returning all remaining buffered bytes.
     pub fn finish(&mut self) -> Vec<u8> {
         let out = self.flush_idle();
         self.pending.zeroize();
@@ -377,7 +348,6 @@ mod tests {
         let payload = format!("raw={secret} url={url_enc} b64={b64_nopad} json={json_esc} tail");
         let mut redactor = reg.streaming_redactor();
         let mut output = Vec::new();
-        // Feed 2 bytes at a time to stress chunk boundaries
         for chunk in payload.as_bytes().chunks(2) {
             output.extend_from_slice(&redactor.push_chunk(chunk));
         }
@@ -398,7 +368,6 @@ mod tests {
         let mut reg = SecretRegistry::new();
         reg.register_str("cf", "cf-super-secret-token-999");
 
-        // Blocked on attacker host in header
         let res = scan_outbound_for_leaks(
             &reg,
             "evil.example.com",
@@ -410,7 +379,6 @@ mod tests {
         );
         assert!(matches!(res, Err(ProxyError::SecretLeakBlocked(_))));
 
-        // Blocked in query string even if secret is permitted in Authorization header
         let allowed = HashSet::from(["cf".to_owned()]);
         let res2 = scan_outbound_for_leaks(
             &reg,
@@ -423,7 +391,6 @@ mod tests {
         );
         assert!(matches!(res2, Err(ProxyError::SecretLeakBlocked(_))));
 
-        // Allowed ONLY in bound header slot for permitted secret
         let res3 = scan_outbound_for_leaks(
             &reg,
             "api.cloudflare.com",

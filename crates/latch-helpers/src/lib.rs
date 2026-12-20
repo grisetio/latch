@@ -1,7 +1,3 @@
-//! Lightweight ecosystem helpers (`git-credential-latch`, `docker-credential-latch`,
-//! `latch-browser-host`, `latch-approve-fido2`) speaking `latch-protocol` over Latch Unix
-//! sockets and stdio NDJSON approval channels.
-
 pub mod browser_host;
 pub mod browser_manifest;
 pub mod client;
@@ -17,8 +13,6 @@ pub(crate) mod test_util {
 
     static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// Short-path temporary directory under `/tmp` so Unix socket paths stay well
-    /// under macOS's 104-byte `sun_path` limit without extra crate dependencies.
     pub(crate) struct TestTempDir {
         path: PathBuf,
     }

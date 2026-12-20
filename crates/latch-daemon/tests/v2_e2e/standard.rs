@@ -70,7 +70,6 @@ async fn manual_unlock_reuses_the_configured_unsealer_for_an_age_file() -> TestR
     std::fs::write(&sealed, "-----BEGIN AGE ENCRYPTED FILE-----\n")?;
     cfg.daemon.age_se_identity_path = Some(tmp.path().join("se-identity.txt"));
     cfg.daemon.sealed_master_key_path = Some(sealed);
-    // The in-memory unsealer stands in for the hardware used at startup.
     let daemon = start(cfg).await?;
     let admin = daemon.admin_socket_path();
     assert!(!daemon.state().is_locked());
@@ -651,7 +650,6 @@ async fn push_fill_uses_configured_default_vault_and_binds_resolution() -> TestR
     });
     let daemon = start(cfg).await?;
     let origin = "https://login.example.com";
-    // Primary vault holds a login WITH TOTP; secondary default vault `"work"` holds the same ID WITHOUT TOTP.
     let primary_login = fill_test_item(
         "shared",
         origin,
@@ -823,8 +821,6 @@ async fn inject_binds_single_use_approvals_to_stdout_or_the_canonical_file() -> 
     };
     let stdout_token = approve(&stdout_id, "stdout").await?;
     let file_token = approve(&file_id, &canonical).await?;
-    // Both leases are live and unused. A mismatch must neither fall back to the
-    // session's other lease nor debit the token supplied by the caller.
     for (target, wrong) in [
         (file.clone(), &stdout_token),
         (InjectTarget::Stdout, &file_token),
@@ -846,7 +842,6 @@ async fn inject_binds_single_use_approvals_to_stdout_or_the_canonical_file() -> 
         );
     }
 
-    // Legacy clients can also use a matching session lease without sending a token.
     let renewal = pending(InjectTarget::Stdout).await?;
     approve(&renewal, "stdout").await?;
     let reply = exchange(&mut wire, legacy).await?;
@@ -1109,7 +1104,6 @@ esac"#.into()],
         ("helper", "a", "synthetic-exec-value"),
         ("remote", "b", "synthetic-deadbolt-value"),
     ] {
-        // Each run is owned by its connection.
         let mut direct = BufReader::new(UnixStream::connect(daemon.agent_socket_path()).await?);
         let reply = exchange(
             &mut direct,
@@ -1724,8 +1718,6 @@ pub(super) fn seed_mirror_row(store: &VaultStore, id: &str) -> TestResult {
         &[],
         false,
     );
-    // A pre-existing row from an earlier sync. Its neutral metadata is the same four-field
-    // `BitwardenItemMeta` the store projects from a pre-upgrade v1 row.
     latch_bitwarden::write_mirror_item(store, latch_bitwarden::LEGACY_STORE_VAULT, &item)?;
     Ok(())
 }
@@ -1960,7 +1952,6 @@ async fn relay_gets_expired_for_a_late_signature_or_denial() -> TestResult {
         let bytes =
             b64::decode(request["payload"].as_str().ok_or("challenge")?).ok_or("encoding")?;
         let sig: DerSignature = sk.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &bytes));
-        // Expire the request after dispatch without cancelling the transport.
         daemon
             .state()
             .pending_approvals
@@ -2229,7 +2220,6 @@ async fn named_vault_ids_bind_discovery_delivery_and_approvals() -> TestResult {
         "{:?}",
         work["message"]
     );
-    // The work run belongs to `wire`; open the next run on its own connection.
     let mut wire = BufReader::new(UnixStream::connect(sock).await?);
     exec["vault_id"] = json!("personal");
     let other = exchange(&mut wire, exec).await?;

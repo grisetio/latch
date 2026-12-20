@@ -1,5 +1,3 @@
-//! RFC 6238 TOTP generator and `otpauth://` URI parser.
-
 use crate::CryptoError;
 use crate::secret::SecretBytes;
 use hmac::{Hmac, Mac as _};
@@ -68,7 +66,6 @@ impl TotpConfig {
         })
     }
 
-    /// Parses either an `otpauth://totp/...` URI or a raw Base32 secret (as Bitwarden stores).
     pub fn parse(input: &str) -> Result<Self, CryptoError> {
         let trimmed = input.trim();
         if trimmed.starts_with("otpauth://") {
@@ -163,18 +160,15 @@ impl TotpConfig {
         self.account.as_deref()
     }
 
-    /// Seconds remaining in the current TOTP time step (always in `1..=period`).
     pub fn remaining_secs(&self, unix_secs: u64) -> u64 {
         self.period - (unix_secs % self.period)
     }
 
-    /// Returns `Some(wait_secs)` if fewer than `min_remaining_secs` remain in the current window.
     pub fn wait_secs_if_near_expiry(&self, unix_secs: u64, min_remaining_secs: u64) -> Option<u64> {
         let rem = self.remaining_secs(unix_secs);
         (rem < min_remaining_secs).then_some(rem)
     }
 
-    /// Generates the zero-padded TOTP code for the given Unix timestamp (seconds).
     pub fn generate_at(&self, unix_secs: u64) -> Result<String, CryptoError> {
         let counter = (unix_secs / self.period).to_be_bytes();
         let digest = match self.algorithm {
@@ -217,7 +211,6 @@ impl TotpConfig {
     }
 }
 
-/// Decodes RFC 4648 Base32 (case-insensitive, ignoring whitespace, dashes, and `=` padding).
 fn decode_base32(input: &str) -> Result<SecretBytes, CryptoError> {
     let mut out = Vec::new();
     let mut buffer: u32 = 0;
@@ -268,7 +261,6 @@ mod tests {
         let totp256 = TotpConfig::new(sha256_secret, TotpAlgorithm::Sha256, 8, 30)?;
         let totp512 = TotpConfig::new(sha512_secret, TotpAlgorithm::Sha512, 8, 30)?;
 
-        // RFC 6238 Appendix B test vectors
         assert_eq!(totp1.generate_at(59)?, "94287082");
         assert_eq!(totp256.generate_at(59)?, "46119246");
         assert_eq!(totp512.generate_at(59)?, "90693936");

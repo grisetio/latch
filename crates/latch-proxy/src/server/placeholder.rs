@@ -1,5 +1,3 @@
-//! Locate credentials before selecting a route or spending its lease.
-
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderValue,
@@ -18,8 +16,6 @@ pub(super) struct Placeholder<'a> {
 #[derive(Debug)]
 pub(super) struct Misplaced;
 
-/// A validated occurrence. Reuse its exact byte range for injection, so the
-/// credential is never searched for again with a variable-time string matcher.
 #[derive(Clone, Copy)]
 pub(super) struct Located<'a> {
     pub slot: &'a InjectionSlot,
@@ -72,32 +68,35 @@ impl Located<'_> {
 #[derive(Default)]
 struct Matches {
     count: usize,
-    // Used only when the count is exactly one.
-    offset: usize,
+    single_match_offset: usize,
 }
 
-// Scan every candidate and every byte, including after a match. The placeholder
-// can be embedded in a Bearer value or in a synthetic SigV4 Credential scope.
-fn scan(input: &[u8], needle: &[u8]) -> Matches {
+const SHIFT_AND_MIN_INPUT_LEN: usize = 4096;
+const SHIFT_AND_MAX_NEEDLE_LEN: usize = u64::BITS as usize;
+
+fn shift_and_masks_indexed_only_by_public_input(needle: &[u8]) -> [u64; 256] {
+    let mut masks = [0u64; 256];
+    for (byte, mask) in (0u8..=255).zip(&mut masks) {
+        for (i, &expected) in needle.iter().enumerate() {
+            *mask |= u64::from(byte == expected) << i;
+        }
+    }
+    masks
+}
+
+fn scan_every_candidate_without_early_exit(input: &[u8], needle: &[u8]) -> Matches {
     let mut matches = Matches::default();
     if needle.is_empty() || input.len() < needle.len() {
         return matches;
     }
-    // Shift-And tracks all partial matches in one word for typical run keys.
-    // Build the table in byte order so only public input indexes it.
-    if input.len() >= 4096 && needle.len() <= 64 {
-        let mut masks = [0u64; 256];
-        for (byte, mask) in (0u8..=255).zip(&mut masks) {
-            for (i, &expected) in needle.iter().enumerate() {
-                *mask |= u64::from(byte == expected) << i;
-            }
-        }
+    if input.len() >= SHIFT_AND_MIN_INPUT_LEN && needle.len() <= SHIFT_AND_MAX_NEEDLE_LEN {
+        let masks = shift_and_masks_indexed_only_by_public_input(needle);
         let mut active = 0u64;
         for (i, &byte) in input.iter().enumerate() {
             active = ((active << 1) | 1) & masks[usize::from(byte)];
             let hit = (active >> (needle.len() - 1)) as usize;
             matches.count += hit;
-            matches.offset |= hit * (i + 1).saturating_sub(needle.len());
+            matches.single_match_offset |= hit * (i + 1).saturating_sub(needle.len());
         }
     } else {
         for (i, window) in input.windows(needle.len()).enumerate() {
@@ -107,14 +106,14 @@ fn scan(input: &[u8], needle: &[u8]) -> Matches {
                 .fold(0u8, |diff, (a, b)| diff | (a ^ b));
             let hit = usize::from(std::hint::black_box(diff) == 0);
             matches.count += hit;
-            matches.offset |= hit * i;
+            matches.single_match_offset |= hit * i;
         }
     }
     matches
 }
 
 fn occurrences(input: &[u8], needle: &[u8]) -> usize {
-    scan(input, needle).count
+    scan_every_candidate_without_early_exit(input, needle).count
 }
 
 fn contains_encoded(input: &[u8], needle: &[u8]) -> bool {
@@ -148,20 +147,18 @@ fn media_type(headers: &HeaderMap) -> String {
 
 impl<'a> Placeholder<'a> {
     fn locate(&self, value: &[u8]) -> Result<Option<Located<'a>>, Misplaced> {
-        let matches = scan(value, self.raw.as_bytes());
+        let matches = scan_every_candidate_without_early_exit(value, self.raw.as_bytes());
         match matches.count {
             0 => Ok(None),
             1 => Ok(Some(Located {
                 slot: self.slot,
-                start: matches.offset,
-                end: matches.offset + self.raw.len(),
+                start: matches.single_match_offset,
+                end: matches.single_match_offset + self.raw.len(),
             })),
             _ => Err(Misplaced),
         }
     }
 
-    /// Only one occurrence in the specified slot is valid. Absence is distinct
-    /// from misplacement so that routes can share an upstream.
     pub fn check(
         &self,
         headers: &HeaderMap,
@@ -250,7 +247,10 @@ mod tests {
                 let mut input = vec![0u8; size - 2 * length];
                 let needle = vec![255; length];
                 input.extend_from_slice(&needle);
-                assert_eq!(scan(&input, &needle).offset, size - 2 * length);
+                assert_eq!(
+                    scan_every_candidate_without_early_exit(&input, &needle).single_match_offset,
+                    size - 2 * length
+                );
                 input.extend_from_slice(&needle);
                 assert_eq!(occurrences(&input, &needle), length + 1);
                 input.reverse();

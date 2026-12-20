@@ -1,12 +1,3 @@
-//! `latch inject`: renders `{{ latch://... }}` / `{{ deadbolt://... }}` placeholders in a
-//! template through one `inject_prepare` grant and writes the result atomically.
-//!
-//! A rendered file is recorded in `<data_dir>/injected.json` by `(dev, ino, mtime, sha256)`.
-//! Later renders only replace a file whose identity still matches that record, so a file the
-//! user created or edited is never overwritten without `--force`. Concurrent renders take an
-//! exclusive lock on `injected.json.lock`, reload the records, and merge their own, so no
-//! render loses another's record.
-
 use crate::client::send_agent_request;
 use latch_protocol::{
     AgentRequest, AgentResponse, AgentResponsePayload, DecisionCode, InjectTarget,
@@ -20,14 +11,10 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const STATE_FILE: &str = "injected.json";
-/// Lock file serializing updates of `STATE_FILE`. The state file itself is replaced by
-/// rename on every save, so it cannot carry the lock.
 const LOCK_FILE: &str = "injected.json.lock";
 const STATE_VERSION: u32 = 1;
-/// Templates are config files; refuse anything that would not fit in one agent RPC anyway.
 const MAX_TEMPLATE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// One `{{ ref }}` placeholder: its byte range in the template and the reference inside.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Placeholder {
     start: usize,
@@ -35,8 +22,6 @@ struct Placeholder {
     reference: String,
 }
 
-/// Finds `{{ latch://... }}` and `{{ deadbolt://... }}` placeholders. Any other `{{ ... }}`
-/// (Go, Jinja, Handlebars templates) is left untouched.
 fn find_placeholders(template: &str) -> Vec<Placeholder> {
     let mut out = Vec::new();
     let mut cursor = 0;
@@ -66,7 +51,6 @@ fn find_placeholders(template: &str) -> Vec<Placeholder> {
     out
 }
 
-/// Distinct references in first-seen order.
 fn unique_refs(placeholders: &[Placeholder]) -> Vec<String> {
     let mut refs: Vec<String> = Vec::new();
     for p in placeholders {
@@ -96,8 +80,6 @@ fn render(
     Ok(out)
 }
 
-/// The canonical output path: the parent directory resolved through symlinks, the final
-/// component kept as given. The final component itself must not be a symlink.
 fn canonical_output(path: &Path) -> Result<PathBuf, String> {
     let file_name = path
         .file_name()
@@ -122,7 +104,6 @@ fn canonical_output(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Identity of a file latch wrote, used to detect later edits or replacement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileRecord {
     dev: u64,
@@ -152,8 +133,6 @@ impl StateStore {
         }
     }
 
-    /// Runs `change` on the latest records under an exclusive lock and saves the result.
-    /// Records written by concurrent renders since this process last read them are kept.
     fn update<T>(
         &self,
         change: impl FnOnce(&mut InjectState) -> Result<T, String>,
@@ -179,7 +158,6 @@ impl StateStore {
         let value = change(&mut state)?;
         state.version = STATE_VERSION;
         self.save(&state)?;
-        // Closing the lock file releases the lock, after the rename is durable.
         drop(lock);
         Ok(value)
     }
@@ -196,14 +174,12 @@ impl StateStore {
         }
     }
 
-    /// Callers hold the update lock; the directory already exists.
     fn save(&self, state: &InjectState) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
         atomic_write_0600(&self.path, &bytes)
     }
 }
 
-/// Opens `path` without following a symlink and returns its identity, or `None` if absent.
 fn current_record(path: &Path) -> Result<Option<FileRecord>, String> {
     let mut file = match std::fs::OpenOptions::new()
         .read(true)
@@ -232,7 +208,6 @@ fn current_record(path: &Path) -> Result<Option<FileRecord>, String> {
     }))
 }
 
-/// Refuses to replace a file latch did not write, or one changed since latch wrote it.
 fn check_overwrite(state: &InjectState, key: &str, path: &Path, force: bool) -> Result<(), String> {
     if force {
         return Ok(());
@@ -253,8 +228,6 @@ fn check_overwrite(state: &InjectState, key: &str, path: &Path, force: bool) -> 
     }
 }
 
-/// Writes `bytes` to a fresh `0600` sibling temp file (`O_EXCL | O_NOFOLLOW`), fsyncs, and
-/// renames it over `path`.
 fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = path
         .file_name()
@@ -288,24 +261,17 @@ fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Parsed `latch inject` arguments.
 pub struct InjectArgs {
     pub input: Option<PathBuf>,
-    /// `None` or `-` renders to stdout.
     pub output: Option<PathBuf>,
     pub force: bool,
     pub wait_timeout_secs: Option<u64>,
     pub lease_token: Option<String>,
 }
 
-/// What `latch inject` did, for printing.
 pub enum InjectOutcome {
-    Written {
-        path: PathBuf,
-        refs: usize,
-    },
+    Written { path: PathBuf, refs: usize },
     Stdout,
-    /// latchd answered with something other than resolved values (pending, denied, ...).
     Refused(Box<AgentResponse>),
 }
 
@@ -359,7 +325,6 @@ pub fn inject(
             }
             let store = StateStore::new(data_dir);
             let state = store.load()?;
-            // Refuse before asking for an approval that could not be used.
             check_overwrite(&state, &key, &path, args.force)?;
             Some((path, key, store, wire_target))
         }
@@ -397,8 +362,6 @@ pub fn inject(
             .map_err(|e| format!("cannot write stdout: {e}"))?;
         return Ok(InjectOutcome::Stdout);
     };
-    // Re-check right before replacing, against the latest records and under the lock: the
-    // file may have changed during the approval wait, or another render may have written it.
     store.update(|state| {
         check_overwrite(state, &key, &path, args.force)?;
         atomic_write_0600(&path, rendered.as_bytes())?;
@@ -489,8 +452,6 @@ mod tests {
         Ok(())
     }
 
-    /// Renders racing on one data directory each keep their record: every update reloads
-    /// `injected.json` under the lock and merges into it.
     #[test]
     fn concurrent_renders_keep_every_record() -> Result<(), Box<dyn std::error::Error>> {
         const WRITERS: usize = 16;
@@ -540,7 +501,6 @@ mod tests {
                 );
             }
         }
-        // No temp files are left behind next to the state file.
         let leftovers: Vec<_> = std::fs::read_dir(&data_dir)?
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().into_owned())

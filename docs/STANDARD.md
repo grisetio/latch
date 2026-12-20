@@ -540,7 +540,7 @@ Service-credential exclusion (`ServiceCredentialCheck`) runs across both storage
 
 ### 8.2 `vault-exec-v1` Helper Contract
 
-An `exec` vault provider executes an administrator-configured binary directly (no shell) with fixed arguments, a cleared environment containing only minimal passthrough variables (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`) plus configured extra variables, and `stderr` redirected to `/dev/null`.
+An `exec` vault provider executes an administrator-configured binary directly (no shell) with fixed arguments, a cleared environment containing only the minimal passthrough variables (`HOME`, `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`) when invoked by `latchd`, and `stderr` redirected to `/dev/null`. `ExecProviderConfig::env` is programmatic only in `latch-vault` and is not exposed in `latch.toml`.
 
 The helper reads one compact JSON line from stdin and writes one JSON object to stdout:
 
@@ -595,10 +595,13 @@ Third-party brokers, browser adapters, hardware approvers, and `exec` vault help
 | Conformance Profile | CLI Flag | Scope Verified |
 | --- | --- | --- |
 | Offline vectors and schemas | `--vectors [--vectors-dir <dir>] [--schemas-dir <dir>]` | Canonical JSON encodings, cryptographic signatures, error precedence, URI grammar, and `audit-v1` chains |
+| Schema generation | `--generate-schemas --out <DIR>` | Emits v1 JSON Schema documents (`schemas/v1/`) from `crates/latch-protocol` types |
 | Broker | `--target-agent <sock> [--session-id <id>] [--test-cap <cap_id>]` | `agent-v1` framing (`status`, `catalog`, `lease_status`), unsupported-version (`v: 2`) rejection, and optional catalog membership check for `--test-cap` |
 | Browser Adapter | `--target-browser <sock>` | `browser-v1` pull-mode `origin.list` cross-origin frame rejection (`origin_mismatch`) and `capture.check` `ok`-discriminated response framing |
 | Hardware Approver | `--target-approver <cmd> [--arg <arg>...] --keys-dir <dir> [--now <unix>]` | `approval-v1` NDJSON request handling, rejection of non-canonical and expired payloads, and local `verify_capability` signature verification |
 | Exec Vault Provider | `--target-vault-exec <cmd> [--arg <arg>...] [--item <item>] [--field <field>] [--missing-item <item>]` | `vault-exec-v1` `list` by default, plus `resolve` (including `totp_code` format) when `--item` is supplied and structured `not_found` check when `--missing-item` is supplied |
+
+Global `latch-conformance` flags: `--format <text|json>` selects plain-text (`PASS` / `FAIL`, default) or JSON (`{"ok":...}`) output, and `--timeout-secs <N>` sets the overall timeout in seconds for live target probes (default `10`).
 
 ## 10. Reference Implementation and Ecosystem
 

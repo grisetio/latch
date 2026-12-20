@@ -28,7 +28,6 @@ const LOGIN_PASSWORD: &str = "cloudflare-login-password-424242";
 const CF_TOTP_ITEM: &str = "9b2f6c1e-0d4a-4f7e-8a51-3c2d1e0f9a01";
 const CF_PLAIN_ITEM: &str = "1a7e3d9c-5b2f-4e6a-9c80-7d4b2a1f0e02";
 
-/// An `ExecInject` capability bound to `item_id` that injects `DEMO_INJECTED_SECRET`.
 fn test_cap(id: &str, approval_tier: ApprovalTier, item_id: &str) -> CapabilityConfig {
     CapabilityConfig {
         id: id.to_owned(),
@@ -173,7 +172,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
     let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
 
-    // Store secret item in vault
     daemon.state().store_vault_item(&VaultItem {
         id: "item-exec".to_owned(),
         cipher_type: 1,
@@ -198,7 +196,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
     let agent_sock = daemon.agent_socket_path().display().to_string();
     let admin_sock = daemon.admin_socket_path().display().to_string();
 
-    // 1. `latch catalog --json`
     let cat_out = Command::new(latch_bin)
         .args(["--agent-socket", &agent_sock, "catalog", "--json"])
         .output()?;
@@ -208,7 +205,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
     assert!(cat_text.contains("stripe.onboard"));
     assert!(!cat_text.contains(EXEC_SECRET));
 
-    // 2. `latch run demo.exec -- /bin/sh -c ...` injects env ephemerally AND masks stdout!
     let run_out = Command::new(latch_bin)
         .args([
             "--agent-socket",
@@ -233,7 +229,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
         )
     );
 
-    // 3. A pending-onboarding capability refuses with a nonzero exit and a `latch:` hint.
     let pending_out = Command::new(latch_bin)
         .args([
             "--agent-socket",
@@ -247,7 +242,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
     assert!(!pending_out.status.success());
     assert!(String::from_utf8(pending_out.stderr)?.starts_with("latch: "));
 
-    // 4. `latch audit verify` via admin.sock AND offline `--path`/`--head`
     let audit_out = Command::new(latch_bin)
         .args(["--admin-socket", &admin_sock, "audit", "verify"])
         .output()?;
@@ -266,7 +260,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
         .output()?;
     assert!(offline_audit.status.success());
 
-    // 5. Fixed exit code 4 (denied/forbidden) + `latch:` stderr hint on unknown capability
     let denied_out = Command::new(latch_bin)
         .args([
             "--agent-socket",
@@ -280,8 +273,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
     assert_eq!(denied_out.status.code(), Some(4));
     assert!(String::from_utf8(denied_out.stderr)?.starts_with("latch: "));
 
-    // 6. `latch request` on an Auto cap returns `lease_token`. With no `LATCH_SESSION_ID`, the
-    // session comes from the first set name in the default `LATCH_SESSION_ENV_VARS` list (`SESSION_ID`).
     let req_out = Command::new(latch_bin)
         .env_remove("LATCH_SESSION_ID")
         .env_remove("LATCH_SESSION_ENV_VARS")
@@ -331,7 +322,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
         Some("custom-agent-run")
     );
 
-    // 7. S6: `latch vault backup --passphrase-stdin` writes 0600 file and rejects empty stdin!
     let backup_path = tmp.path().join("cli-backup.latch");
     let mut empty_backup = Command::new(latch_bin)
         .args([
@@ -378,7 +368,6 @@ async fn cli_catalog_run_masked_audit_and_exit_codes() -> TestResult {
     let backup_mode = std::fs::metadata(&backup_path)?.permissions().mode() & 0o777;
     assert_eq!(backup_mode, 0o600);
 
-    // 8. `latch vault lock` -> `latch status` exits with fixed exit code 3 (locked)!
     let lock_out = Command::new(latch_bin)
         .args(["--admin-socket", &admin_sock, "vault", "lock"])
         .output()?;
@@ -461,13 +450,11 @@ async fn cli_passphrase_unlock_rejects_wrong_passphrase_and_imports_backup() -> 
         alias_providers: Vec::new(),
     };
 
-    // Start locked (no hardware unsealer) to test S7 passphrase KDF + key verification via CLI!
     let daemon = LatchDaemon::start(cfg, None, None, Vec::new()).await?;
     let latch_bin = env!("CARGO_BIN_EXE_latch");
     let agent_sock = daemon.agent_socket_path().display().to_string();
     let admin_sock = daemon.admin_socket_path().display().to_string();
 
-    // First unlock initializes the Argon2id salt + encrypted key-check sentinel in SQLite.
     let mut init_unlock = Command::new(latch_bin)
         .args([
             "--admin-socket",
@@ -485,7 +472,6 @@ async fn cli_passphrase_unlock_rejects_wrong_passphrase_and_imports_backup() -> 
     }
     assert!(init_unlock.wait_with_output()?.status.success());
 
-    // Lock, then try wrong passphrase: must fail and remain locked!
     assert!(
         Command::new(latch_bin)
             .args(["--admin-socket", &admin_sock, "vault", "lock"])
@@ -512,13 +498,11 @@ async fn cli_passphrase_unlock_rejects_wrong_passphrase_and_imports_backup() -> 
     let wrong_out = wrong_unlock.wait_with_output()?;
     assert!(!wrong_out.status.success());
 
-    // Confirm vault is STILL locked (exit code 3) after wrong passphrase!
     let still_locked = Command::new(latch_bin)
         .args(["--agent-socket", &agent_sock, "status"])
         .output()?;
     assert_eq!(still_locked.status.code(), Some(3));
 
-    // Unlock again with the correct passphrase: succeeds!
     let mut right_unlock = Command::new(latch_bin)
         .args([
             "--admin-socket",
@@ -554,7 +538,6 @@ fn spawn_labeled_agent_socket(path: &std::path::Path, label: &str) -> std::io::R
     )
 }
 
-/// Serves `reply` as the answer to every request on a fake `agent.sock`.
 fn spawn_canned_agent_socket(
     path: &std::path::Path,
     reply: &serde_json::Value,
@@ -746,8 +729,6 @@ fn spawn_labeled_admin_socket(path: &std::path::Path, label: &str) -> std::io::R
     Ok(())
 }
 
-// `profile destroy` and `backup run` against a profile with backup targets need the
-// `backup` feature; minimal builds refuse both before dialing any socket.
 #[cfg(feature = "backup")]
 #[test]
 fn positional_profile_and_backup_config_ignore_personal_admin_socket_env() -> TestResult {
@@ -817,7 +798,6 @@ path = "{backup}"
             .map_err(|e| e.to_string())
     };
 
-    // S1: `profile handover acme` (positional target, no `--profile`) must hit `acme`, NOT `personal`.
     let handover = run(&["profile", "handover", "acme", "--json"])?;
     assert!(
         handover.status.success(),
@@ -827,7 +807,6 @@ path = "{backup}"
     let handover_json: serde_json::Value = serde_json::from_slice(&handover.stdout)?;
     assert_eq!(handover_json["manifest"]["profile"], "acme");
 
-    // S1: explicit CLI `--admin-socket` still overrides on `profile handover acme`.
     let custom_str = custom_admin.display().to_string();
     let handover_custom = run(&[
         "profile",
@@ -841,7 +820,6 @@ path = "{backup}"
     let handover_custom_json: serde_json::Value = serde_json::from_slice(&handover_custom.stdout)?;
     assert_eq!(handover_custom_json["manifest"]["profile"], "custom");
 
-    // S1: `profile destroy acme` dials `acme`'s admin socket first, not `personal`'s env socket.
     let destroy = run(&["profile", "destroy", "acme"])?;
     assert!(!destroy.status.success());
     let destroy_err = String::from_utf8_lossy(&destroy.stderr);
@@ -850,7 +828,6 @@ path = "{backup}"
         "expected acme admin socket first, got: {destroy_err}"
     );
 
-    // S2: `backup run --config <acme-latch.toml>` (no `--profile`) must export from `acme`, NOT `personal`.
     let acme_cfg_str = acme_cfg.display().to_string();
     let backup = run(&["backup", "run", "--config", &acme_cfg_str])?;
     assert!(!backup.status.success());
@@ -889,8 +866,6 @@ fn setup_enrolled_key(keys_dir: &Path) -> Result<(SigningKey, String), Box<dyn s
     Ok((sk, kid))
 }
 
-/// Mock relay `elevation.sock`: signs every capability approval with the enrolled
-/// key while `approve` is set, and denies otherwise.
 fn spawn_relay_approver(
     sock_path: &Path,
     signing_key: SigningKey,
@@ -933,7 +908,6 @@ fn spawn_relay_approver(
                 let _ = stream.write_all(resp_line.as_bytes());
                 let _ = stream.flush();
             }
-            // Drain the trailing `result` notification before closing.
             let mut result_line = String::new();
             let _ = reader.read_line(&mut result_line);
         }
@@ -1014,7 +988,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
             .output()
     };
 
-    // 1. `latch logins <origin>`: one value-free tab-separated line per item, full item_id first.
     let plain = latch("s-logins", &["logins", "https://dash.cloudflare.com"])?;
     assert!(plain.status.success(), "{plain:?}");
     let plain_text = String::from_utf8(plain.stdout)?;
@@ -1041,7 +1014,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
         "{CF_PLAIN_ITEM}\tCloudflare billing\tfields=username,password\t"
     )));
 
-    // 2. `--json` emits the full response envelope; `--field totp` filters.
     let json_out = latch(
         "s-logins",
         &[
@@ -1064,7 +1036,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
     assert_eq!(items[0]["requires_approval"], true);
     assert!(!String::from_utf8(json_out.stdout.clone())?.contains(LOGIN_PASSWORD));
 
-    // 3. No match prints a clear message; non-HTTPS origins are rejected with exit 4.
     let none = latch("s-logins", &["logins", "https://example.org"])?;
     assert!(none.status.success());
     assert!(String::from_utf8(none.stdout)?.starts_with("no saved logins for https://example.org"));
@@ -1075,7 +1046,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
     assert!(insecure_err.contains("origin_mismatch"), "{insecure_err}");
     assert!(insecure.stdout.is_empty());
 
-    // 4. `latch request --wait` on an Auto capability returns the lease without waiting.
     let auto = latch(
         "s-auto",
         &["request", "demo.auto", "--why", "auto fast path", "--wait"],
@@ -1085,8 +1055,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
     assert!(auto_text.starts_with("granted lease_id="), "{auto_text}");
     assert!(auto.stderr.is_empty());
 
-    // 5. `latch request --wait=10` on a SignedApproval capability waits inline for the
-    //    hardware-signed approval and prints exactly what `latch wait` prints.
     let signed = latch(
         "s-signed",
         &[
@@ -1126,7 +1094,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
         kid.as_str()
     );
 
-    // 6. Without `--wait` the request stays pending; `latch wait <request_id>` resolves it.
     let pending = latch(
         "s-explicit-wait",
         &["request", "demo.signed", "--why", "explicit wait", "--json"],
@@ -1146,7 +1113,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
     assert_eq!(resolved["code"], "ok", "{resolved}");
     assert_eq!(resolved["payload"]["kind"], "lease_granted");
 
-    // 7. A denied inline wait keeps `latch wait`'s exit code 4 and `latch:` stderr.
     approve.store(false, Ordering::SeqCst);
     let denied = latch(
         "s-denied",
@@ -1163,7 +1129,6 @@ async fn cli_logins_request_and_wait() -> TestResult {
     let denied_err = String::from_utf8(denied.stderr)?;
     assert!(denied_err.contains("latch: denied"), "{denied_err}");
 
-    // 8. Real daemon status without a sync omits `last_sync_unix`.
     let status = latch("s-status", &["status"])?;
     assert!(status.status.success());
     assert!(!String::from_utf8(status.stdout)?.contains("last_sync_unix"));
@@ -1229,7 +1194,6 @@ fn browser_rpc<Resp: serde::de::DeserializeOwned>(
     Ok(decode_ndjson_line(&line)?)
 }
 
-/// Simulates a browser helper capturing `CAPTURE_SECRET` from a page; returns the capture id.
 fn blind_capture(browser_sock: &Path, label: &str) -> Result<String, Box<dyn std::error::Error>> {
     let reply: CaptureSecretResponse = browser_rpc(
         browser_sock,
@@ -1251,7 +1215,6 @@ fn blind_capture(browser_sock: &Path, label: &str) -> Result<String, Box<dyn std
     Ok(ok.capture_id)
 }
 
-/// Daemon with a local vault, plus a `latch.toml` copy of its config for `latch doctor`.
 async fn capture_daemon(
     tmp: &Path,
     exec_tier: ApprovalTier,
@@ -1288,7 +1251,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Fails if the raw capture leaked into any stdout/stderr byte.
 fn assert_value_free(out: &std::process::Output) {
     for stream in [&out.stdout, &out.stderr] {
         assert!(
@@ -1332,7 +1294,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
             .map(str::to_owned))
     };
 
-    // 1. browser preflight + capture, then `latch capture list` (plain and --json).
     let check: CaptureCheckResponse = browser_rpc(
         &browser,
         &BrowserRequest::CaptureCheck(CaptureCheckRequest {
@@ -1377,14 +1338,12 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
         json["payload"]["captures"][0]["byte_len"],
         CAPTURE_SECRET.len()
     );
-    // Captures are scoped to their session.
     let other = Command::new(latch_bin)
         .args(["--agent-socket", &agent_sock, "--session-id", "s-other"])
         .args(["capture", "list"])
         .output()?;
     assert_eq!(text(&other.stdout), "no active captures\n");
 
-    // 2. `run --capture --stdin`: exact bytes on stdin, echoes masked, dropped on exit 0.
     let dump = tmp.path().join("stdin.bin");
     let dump_arg = dump.display().to_string();
     let run = latch(&[
@@ -1406,7 +1365,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
     assert_eq!(std::fs::read(&dump)?, CAPTURE_SECRET.as_bytes());
     assert_eq!(listed(&stdin_id)?, None, "capture not dropped after exit 0");
 
-    // 3. `--keep` and a failing command both preserve the capture; `--env` delivers via env.
     let env_id = blind_capture(&browser, "env")?;
     let kept = latch(&[
         "run",
@@ -1458,7 +1416,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
     assert_eq!(std::fs::read(&env_dump)?, CAPTURE_SECRET.as_bytes());
     assert_eq!(listed(&env_id)?, None);
 
-    // Exactly one delivery mode, and a gone capture is refused before anything runs.
     let no_mode = latch(&["run", "--capture", &env_id, "--", "true"])?;
     assert_eq!(no_mode.status.code(), Some(2));
     assert!(text(&no_mode.stderr).contains("--stdin"));
@@ -1466,7 +1423,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
     assert_eq!(gone.status.code(), Some(4), "{gone:?}");
     assert!(text(&gone.stderr).starts_with("latch: "));
 
-    // 4. `capture save`: create-only local Secure Note, idempotent retry, then --drop.
     let save_id = blind_capture(&browser, "pat")?;
     let save = |extra: &[&str]| {
         latch(
@@ -1525,7 +1481,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
     assert!(saved.contains("\tBlind PAT\tsecure_note\t"), "{saved}");
     assert!(saved.contains("token"), "{saved}");
 
-    // 5. `capture drop`, plain and --json.
     let drop_id = blind_capture(&browser, "drop")?;
     let drop_out = latch(&["capture", "drop", &drop_id])?;
     assert!(drop_out.status.success());
@@ -1544,7 +1499,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
     assert_eq!(again["payload"]["kind"], "capture_dropped");
     assert_eq!(again["payload"]["dropped"], false);
 
-    // 6. `latch doctor --config` shows the effective approval tiers.
     let cfg_arg = cfg_path.display().to_string();
     let doctor = Command::new(latch_bin)
         .args([
@@ -1583,7 +1537,6 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
         doctor_json["details"]["config"]["default_vault_exec_tier"],
         "signed_approval"
     );
-    // latchd reports its own effective floor alongside the local config's.
     assert_eq!(
         doctor_json["details"]["default_vault_exec_tier"],
         "signed_approval"
@@ -1630,7 +1583,6 @@ async fn cli_capture_signed_tiers_report_needs_approval_and_wait_inline() -> Tes
     let stars = "*".repeat(CAPTURE_SECRET.len());
     let echo = ["--", "/bin/sh", "-c", "v=$(cat); printf 'got=%s' \"$v\""];
 
-    // Without --wait: needs_approval on stdout, next step on stderr, exit 4, nothing ran.
     let id = blind_capture(&browser, "signed")?;
     let pending = latch(&[&["run", "--capture", &id, "--stdin"][..], &echo].concat())?;
     assert_eq!(pending.status.code(), Some(4), "{pending:?}");
@@ -1646,7 +1598,6 @@ async fn cli_capture_signed_tiers_report_needs_approval_and_wait_inline() -> Tes
     assert!(hint.contains(&format!("latch wait {request_id}")), "{hint}");
     assert!(hint.contains("--wait"), "{hint}");
 
-    // Follow the hint: `latch wait`, then rerun with the minted lease token.
     let waited = latch(&["wait", &request_id, "--timeout", "10"])?;
     assert!(waited.status.success(), "{waited:?}");
     let token = text(&waited.stdout)
@@ -1664,7 +1615,6 @@ async fn cli_capture_signed_tiers_report_needs_approval_and_wait_inline() -> Tes
     assert_eq!(leased.status.code(), Some(0), "{leased:?}");
     assert_eq!(text(&leased.stdout), format!("got={stars}"));
 
-    // --wait approves inline and runs in one step, ignoring an unrelated LATCH_LEASE_TOKEN env var.
     let id = blind_capture(&browser, "signed-wait")?;
     let inline = Command::new(latch_bin)
         .env("LATCH_LEASE_TOKEN", "unrelated-other-capability-lease")
@@ -1685,7 +1635,6 @@ async fn cli_capture_signed_tiers_report_needs_approval_and_wait_inline() -> Tes
     assert_eq!(inline.status.code(), Some(0), "{inline:?}");
     assert_eq!(text(&inline.stdout), format!("got={stars}"));
 
-    // Signed save: pending without --wait, saved with --wait.
     let id = blind_capture(&browser, "signed-save")?;
     let pending = latch(&["capture", "save", &id, "--name", "Signed PAT"])?;
     assert_eq!(pending.status.code(), Some(4), "{pending:?}");
@@ -1800,7 +1749,6 @@ fn cli_onboard_ddg_uses_admin_socket_and_stdin_only() -> TestResult {
             );
         }
     }
-    // `latch alias onboard <provider>` sends the same provider-neutral admin op.
     let alias = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_latch"));
         cmd.arg("--admin-socket").arg(&socket).args([
@@ -1832,7 +1780,6 @@ fn cli_onboard_ddg_uses_admin_socket_and_stdin_only() -> TestResult {
 const GEN_SESSION: &str = "s-generate";
 const GEN_ORIGIN: &str = "https://newsite.example";
 
-/// Local-vault daemon with browser fill on and a local `catchall` alias provider.
 async fn generate_daemon(
     tmp: &Path,
 ) -> Result<latch_daemon::DaemonHandle, Box<dyn std::error::Error>> {
@@ -1854,7 +1801,6 @@ async fn generate_daemon(
     Ok(LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?)
 }
 
-/// Fails if `needle` appears in any stdout/stderr byte of `out`.
 fn assert_absent(out: &std::process::Output, needle: &str) {
     assert!(needle.len() >= 13, "needle too short to be meaningful");
     for stream in [&out.stdout, &out.stderr] {
@@ -1880,7 +1826,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
     let json_of = |out: &std::process::Output| -> serde_json::Result<serde_json::Value> {
         serde_json::from_slice(&out.stdout)
     };
-    // Delivers a capture on stdin to a command that writes it to a file and echoes it.
     let reveal = |capture_id: &str,
                   file: &str|
      -> Result<(String, std::process::Output), Box<dyn std::error::Error>> {
@@ -1903,7 +1848,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
         Ok((std::fs::read_to_string(&dump)?, run))
     };
 
-    // 1. `generate providers`: the provider list and the security floor.
     let providers = latch(&["generate", "providers", "--json"])?;
     assert!(providers.status.success(), "{providers:?}");
     let providers = json_of(&providers)?;
@@ -1939,7 +1883,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
     );
     assert!(human.contains("\nfloor: min_password_bits=80 "), "{human}");
 
-    // 2. `generate alias`: a local catch-all address, plain and --json.
     let alias = latch(&["generate", "alias", "--origin", GEN_ORIGIN, "--json"])?;
     assert!(alias.status.success(), "{alias:?}");
     let alias = json_of(&alias)?;
@@ -1960,7 +1903,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
         "{human}"
     );
 
-    // 3. `generate login --capture --json`: saved, listed, deliverable, never printed.
     let login = latch(&[
         "generate",
         "login",
@@ -2014,7 +1956,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
         assert_absent(out, &password);
     }
 
-    // Human output with `--wait` before the origin: value-free key=value lines.
     let human = latch(&[
         "generate",
         "login",
@@ -2062,7 +2003,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
     assert_absent(&human, &passphrase);
     assert_absent(&run, &passphrase);
 
-    // 4. `generate secret --bytes 32 --encoding hex`: delivered via env, masked.
     let secret = latch(&[
         "generate",
         "secret",
@@ -2122,7 +2062,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
     );
     assert!(stderr.contains("latch capture save cap_"), "{stderr}");
 
-    // 5. Below the 80-bit floor: refused before anything is generated.
     let weak = latch(&["generate", "secret", "--length", "10"])?;
     assert_eq!(weak.status.code(), Some(4), "{weak:?}");
     let stderr = text(&weak.stderr);
@@ -2130,7 +2069,6 @@ async fn cli_generate_login_secret_alias_and_providers() -> TestResult {
     assert!(stderr.contains("minimum 80 bits"), "{stderr}");
     assert!(weak.stdout.is_empty());
 
-    // 6. Conflicting password modes are usage errors that never reach latchd.
     let conflict = latch(&[
         "generate",
         "login",
@@ -2172,7 +2110,6 @@ fn exec_login(id: &str, name: &str, uri: &str, password: &str, revision: &str) -
     item
 }
 
-/// Fails if any vault item value leaked into any stdout/stderr byte.
 fn assert_items_value_free(out: &std::process::Output) {
     for secret in ITEM_SECRETS {
         assert_absent(out, secret);
@@ -2202,7 +2139,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
     let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
     let state = daemon.state();
-    // Bound to `svc.exec`: newest, yet never listed or deliverable by item ID.
     state.store_vault_item(&exec_login(
         "svc-item",
         "Service token",
@@ -2245,7 +2181,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
 
     let latch_bin = env!("CARGO_BIN_EXE_latch");
     let agent_sock = daemon.agent_socket_path().display().to_string();
-    // Every call carries an unrelated ambient lease token: `--item` must ignore it.
     let latch = |args: &[&str]| -> std::io::Result<std::process::Output> {
         let out = Command::new(latch_bin)
             .env("LATCH_LEASE_TOKEN", "ambient-unrelated-capability-lease")
@@ -2256,7 +2191,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
         Ok(out)
     };
 
-    // 1. `latch items`: value-free lines, newest first, the service-bound item excluded.
     let all = latch(&["items"])?;
     assert!(all.status.success(), "{all:?}");
     assert_eq!(
@@ -2302,7 +2236,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
         }])
     );
 
-    // 2. `--item --stdin`: the login password arrives byte-exact on stdin, echoes are masked.
     let dump = tmp.path().join("item-stdin.bin");
     let dump_arg = dump.display().to_string();
     let run = latch(&[
@@ -2323,7 +2256,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     assert_eq!(text(&run.stderr), format!("err={stars}"));
     assert_eq!(std::fs::read(&dump)?, ITEM_PASSWORD.as_bytes());
 
-    // 3. `--item --env --field field:api`: env delivery, masking, and the child's exit code.
     let env_dump = tmp.path().join("item-env.bin");
     let env_dump_arg = env_dump.display().to_string();
     let via_env = latch(&[
@@ -2349,7 +2281,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     );
     assert_eq!(text(&via_env.stderr), stars);
     assert_eq!(std::fs::read(&env_dump)?, ITEM_API_KEY.as_bytes());
-    // A username is an identifier, so it is delivered but not masked.
     let user = latch(&[
         "run",
         "--item",
@@ -2366,8 +2297,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     assert_eq!(user.status.code(), Some(0), "{user:?}");
     assert_eq!(text(&user.stdout), "ops@example.com");
 
-    // 4. Refusals exit 4 before anything runs: static-bound items, reserved `latch.*`
-    //    fields, unknown items, and reserved env vars.
     let marker = tmp.path().join("must-not-run");
     let marker_arg = marker.display().to_string();
     let touch = ["--", "/bin/sh", "-c", "touch \"$1\"", "sh", &marker_arg];
@@ -2398,8 +2327,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
         assert!(!marker.exists(), "{args:?} ran the command");
     }
 
-    // 5. A per-item `latch.approval_tier=signed_approval` raises the auto floor: pending
-    //    without `--wait`, with the `latch wait` hint, and nothing runs.
     let echo = ["--", "/bin/sh", "-c", "v=$(cat); printf 'got=%s' \"$v\""];
     let signed_stars = "*".repeat(SIGNED_SECRET.len());
     let pending = latch(&[&["run", "--item", "dyn-signed", "--stdin"][..], &echo].concat())?;
@@ -2430,11 +2357,9 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     )?;
     assert_eq!(leased.status.code(), Some(0), "{leased:?}");
     assert_eq!(text(&leased.stdout), format!("got={signed_stars}"));
-    // The approval is timer-scoped: the same item and field reuse it in this session.
     let reused = latch(&[&["run", "--item", "dyn-signed", "--stdin"][..], &echo].concat())?;
     assert_eq!(reused.status.code(), Some(0), "{reused:?}");
     assert_eq!(text(&reused.stdout), format!("got={signed_stars}"));
-    // Another field needs its own approval; `--wait` approves inline and runs.
     let other_field = [
         "run",
         "--item",
@@ -2449,7 +2374,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     assert_eq!(inline.status.code(), Some(0), "{inline:?}");
     assert_eq!(text(&inline.stdout), "got=ops@example.com");
 
-    // 6. Static `<CAP> --stdin`: the capability's secret on stdin instead of its env var.
     let cap_dump = tmp.path().join("cap-stdin.bin");
     let cap_dump_arg = cap_dump.display().to_string();
     let cap_run = latch(&[
@@ -2477,10 +2401,6 @@ async fn cli_items_and_run_item_or_cap_stdin_deliver_masked_and_value_free() -> 
     Ok(())
 }
 
-/// Mock `exec` approver speaking the approver line protocol. latchd's own fan-out to it (no
-/// `MOCK_APPROVER_REPLY`) waits like an unanswered prompt until latchd closes its stdin, so
-/// the request stays pending for `latch approve`. The `latch approve` instance records the
-/// request it got, and cancels if its stdin closes before it replies.
 const MOCK_EXEC_APPROVER: &str = r#"#!/bin/sh
 IFS= read -r request || exit 1
 if [ -z "$MOCK_APPROVER_REPLY" ]; then
@@ -2498,9 +2418,6 @@ fi
 cat "$MOCK_APPROVER_REPLY"
 "#;
 
-/// `latch approve <REQUEST_ID>` with no `--payload-b64url` and no `--key-file`: it fetches
-/// the pending payload over `admin.sock`, signs it with the `exec` approver configured in
-/// the profile's `latch.toml`, and delivers it, which unblocks the waiting `latch wait`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approve_fetches_pending_payload_and_signs_with_configured_approver() -> TestResult {
     let tmp = tempfile::tempdir()?;
@@ -2543,7 +2460,6 @@ async fn approve_fetches_pending_payload_and_signs_with_configured_approver() ->
         .ok_or("missing request_id")?
         .to_owned();
 
-    // An agent blocks on the approval.
     let waiter = Command::new(latch_bin)
         .args(["--agent-socket", &agent_sock, "--session-id", "s-approve"])
         .args(["wait", &request_id, "--timeout", "30", "--json"])
@@ -2551,7 +2467,6 @@ async fn approve_fetches_pending_payload_and_signs_with_configured_approver() ->
         .stderr(Stdio::piped())
         .spawn()?;
 
-    // The mock approver's signature over the payload latchd holds for this request.
     let payload_b64url = {
         use std::io::BufRead as _;
         let mut stream = std::os::unix::net::UnixStream::connect(&admin_sock)?;
@@ -2589,7 +2504,6 @@ async fn approve_fetches_pending_payload_and_signs_with_configured_approver() ->
         ),
     )?;
 
-    // No `--payload-b64url`, no `--key-file`: everything comes from latchd and `latch.toml`.
     let approved = Command::new(latch_bin)
         .env("LATCH_CONFIG", &cfg_path)
         .env("MOCK_APPROVER_REPLY", &reply_file)
@@ -2604,7 +2518,6 @@ async fn approve_fetches_pending_payload_and_signs_with_configured_approver() ->
             .starts_with(&format!("approved request_id={request_id}")),
     );
     assert!(String::from_utf8(approved.stderr)?.contains("approve exec demo.signed"));
-    // The approver got the payload `latch approve` fetched from latchd.
     let request_line = std::fs::read_to_string(tmp.path().join("approver-reply.json.request"))?;
     let request: serde_json::Value = serde_json::from_str(&request_line)?;
     assert_eq!(
@@ -2623,7 +2536,6 @@ async fn approve_fetches_pending_payload_and_signs_with_configured_approver() ->
         kid.as_str()
     );
 
-    // An unknown request ID is refused by latchd before any approver runs.
     let unknown = Command::new(latch_bin)
         .env("LATCH_CONFIG", &cfg_path)
         .env("MOCK_APPROVER_REPLY", &reply_file)

@@ -1,5 +1,3 @@
-//! `docker-credential-latch` — standard Docker/OCI credential helper speaking `agent.sock`.
-
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

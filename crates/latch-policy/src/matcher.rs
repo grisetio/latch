@@ -1,5 +1,3 @@
-//! Strict canonical HTTP policy matcher, credential-minting denylist, and exact origin matcher.
-
 use latch_protocol::DecisionCode;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -90,12 +88,9 @@ pub struct HttpRequestTarget {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub slot: InjectionSlot,
-    /// All action names extracted from headers (`x-amz-target`) or form body (`Action=...`).
     pub action_hints: Vec<String>,
 }
 
-/// Validates a raw HTTP request against smuggling rules, credential-minting denylist,
-/// and exact `(scheme, host, port, method, canonical path glob, slot)` rule constraints.
 pub fn match_http_request(
     rule: &HttpPolicyRule,
     req: &HttpRequestTarget,
@@ -190,7 +185,6 @@ fn reject_raw_url_smuggling(raw_url: &str) -> Result<(), MatchError> {
         return Err(MatchError::SmugglingRejected("backslash `\\` rejected"));
     }
 
-    // Isolate the raw path+query portion (after scheme://authority) for strict inspection.
     let Some((_, after_scheme)) = raw_url.split_once("://") else {
         return Err(MatchError::InvalidUrl("missing scheme://".to_owned()));
     };
@@ -364,9 +358,6 @@ fn check_credential_minting_denylist(
     Ok(())
 }
 
-/// Segment-aware canonical path glob matcher:
-/// - `*` matches any characters within a single path segment (never crosses `/`).
-/// - `**` matches zero or more path segments.
 pub fn path_glob_matches(pattern: &str, path: &str) -> bool {
     let pat_segs: Vec<&str> = pattern.split('/').collect();
     let path_segs: Vec<&str> = path.split('/').collect();
@@ -426,7 +417,6 @@ fn segment_wildcard_matches(pattern: &str, text: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OriginPolicy {
-    /// Only enable in local test configs; production requires `https://`.
     pub allow_loopback_http: bool,
 }
 
@@ -573,8 +563,6 @@ impl ParsedOrigin {
     }
 }
 
-/// Origin matcher for browser-plane blind-fill supporting strict exact matching for page/frame/form
-/// origins and Public Suffix List (eTLD+1) base-domain matching for HTTPS port-443 credential URIs.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OriginMatcher {
     policy: OriginPolicy,
@@ -605,13 +593,6 @@ impl OriginMatcher {
         Ok(())
     }
 
-    /// Matches a saved vault credential URI against a browser `page_origin`.
-    ///
-    /// - Exact `(scheme, host, port)` match returns `OriginMatchKind::Exact`.
-    /// - Otherwise, ONLY for `https` on default port `443` with non-IP domain hosts, computes
-    ///   eTLD+1 via the Public Suffix List (`psl`) and accepts `OriginMatchKind::BaseDomain`
-    ///   when both hosts share an identical known registrable domain strictly longer than its suffix.
-    /// - Never allows base-domain relaxation for loopback, HTTP, IP addresses, or non-443 ports.
     pub fn match_credential_uri(
         &self,
         saved_uri: &str,
@@ -672,10 +653,6 @@ impl OriginMatcher {
         })
     }
 
-    /// Validates all four origins involved in a browser-plane `fill.resolve` request.
-    ///
-    /// `frame_origin` and `form_action_origin` MUST exactly match `page_origin`;
-    /// `credential_origin` is matched against `page_origin` via `match_credential_uri`.
     pub fn verify_blind_fill_origins(
         &self,
         credential_origin: &str,
@@ -776,7 +753,6 @@ mod tests {
             );
         }
 
-        // Method override header smuggling
         let override_req = HttpRequestTarget {
             raw_url: "https://api.cloudflare.com/client/v4/zones/abc/dns_records".to_owned(),
             method: "POST".to_owned(),
@@ -802,7 +778,6 @@ mod tests {
             allow_credential_minting: false,
         };
 
-        // Covers direct paths, percent-encoded unreserved chars (`%73` -> `s`), repeated slashes, and GHES prefix!
         for path in [
             "/user/keys",
             "/user/gpg_keys",
@@ -827,7 +802,6 @@ mod tests {
             );
         }
 
-        // AWS IAM/STS bare action names, percent-encoded actions, and SECOND Action parameter
         let aws_rule = HttpPolicyRule {
             scheme: "https".to_owned(),
             host: "iam.amazonaws.com".to_owned(),
@@ -861,7 +835,6 @@ mod tests {
             );
         }
 
-        // Multiple body Action hints: benign first, malicious second must STILL be blocked!
         let multi_hint_req = HttpRequestTarget {
             raw_url: "https://iam.amazonaws.com/".to_owned(),
             method: "POST".to_owned(),
@@ -874,7 +847,6 @@ mod tests {
             Err(MatchError::CredentialMintingDenied(_))
         ));
 
-        // Explicit override allows it
         gh_rule.allow_credential_minting = true;
         let allowed_req = HttpRequestTarget {
             raw_url: "https://api.github.com/user/keys".to_owned(),
@@ -902,28 +874,24 @@ mod tests {
                 .is_ok()
         );
 
-        // Subdomain MUST NOT match base domain
         assert!(
             strict
                 .verify_exact_origin("https://example.com", "https://sub.example.com")
                 .is_err()
         );
 
-        // Different port MUST NOT match
         assert!(
             strict
                 .verify_exact_origin("https://example.com", "https://example.com:8443")
                 .is_err()
         );
 
-        // HTTP rejected in production mode
         assert!(
             strict
                 .verify_exact_origin("http://127.0.0.1:8080", "http://127.0.0.1:8080")
                 .is_err()
         );
 
-        // HTTP loopback allowed only when explicitly enabled in test mode
         let test_mode = OriginMatcher::new(OriginPolicy {
             allow_loopback_http: true,
         });
@@ -945,7 +913,6 @@ mod tests {
             allow_loopback_http: false,
         });
 
-        // Exact match returns Exact and canonical page_origin
         let exact = strict
             .match_credential_uri("https://my.samsonite.com/login", "https://my.samsonite.com");
         assert_eq!(
@@ -958,7 +925,6 @@ mod tests {
             })
         );
 
-        // Same registrable domain matches via PSL BaseDomain
         for (saved, page) in [
             ("https://samsonite.com", "https://my.samsonite.com"),
             ("https://www.samsonite.com", "https://my.samsonite.com"),
@@ -993,7 +959,6 @@ mod tests {
             );
         }
 
-        // Shared hosting public suffixes, lookalike domains, and evil subdomains MUST FAIL
         for (saved, page) in [
             ("https://a.github.io", "https://b.github.io"),
             ("https://a.vercel.app", "https://b.vercel.app"),
@@ -1003,13 +968,11 @@ mod tests {
             ("https://my-samsonite.com", "https://samsonite.com"),
             ("https://samsonite.com", "https://my-samsonite.com"),
             ("https://github.io", "https://a.github.io"),
-            // Non-default port MUST NOT relax via PSL
             (
                 "https://samsonite.com:8443",
                 "https://my.samsonite.com:8443",
             ),
             ("https://samsonite.com", "https://my.samsonite.com:8443"),
-            // IP addresses MUST NOT relax
             ("https://1.2.3.4", "https://1.2.3.5"),
         ] {
             let res = strict.match_credential_uri(saved, page);
@@ -1019,7 +982,6 @@ mod tests {
             );
         }
 
-        // Loopback HTTP in test mode: exact only, never base-domain relaxed
         let test_mode = OriginMatcher::new(OriginPolicy {
             allow_loopback_http: true,
         });
@@ -1035,7 +997,6 @@ mod tests {
             Err(MatchError::OriginMismatch { .. })
         ));
 
-        // verify_blind_fill_origins allows PSL for credential->page while keeping frame & form_action STRICT exact
         assert!(matches!(
             strict.verify_blind_fill_origins(
                 "https://samsonite.com",
@@ -1074,7 +1035,6 @@ mod tests {
             allow_loopback_http: false,
         });
 
-        // Exact match (canonical lowercased host, stripping path/query)
         let exact = strict.match_credential_uri(
             "https://Dash.Cloudflare.COM/login?next=/zones",
             "https://dash.cloudflare.com",
@@ -1086,7 +1046,6 @@ mod tests {
         assert_eq!(exact.match_kind.rank(), 0);
         assert_eq!(exact.match_kind.wire_label(), "exact");
 
-        // Apex parent -> subdomain
         let apex_parent =
             strict.match_credential_uri("https://cloudflare.com", "https://dash.cloudflare.com")?;
         assert_eq!(apex_parent.saved_host, "cloudflare.com");
@@ -1100,7 +1059,6 @@ mod tests {
         assert_eq!(apex_parent.rank(), 1);
         assert_eq!(apex_parent.wire_label(), "parent");
 
-        // www. parent -> subdomain
         let www_sub = strict.match_credential_uri(
             "https://WWW.Cloudflare.com/account",
             "https://dash.cloudflare.com",
@@ -1116,7 +1074,6 @@ mod tests {
         assert_eq!(www_sub.rank(), 1);
         assert_eq!(www_sub.wire_label(), "parent");
 
-        // www. parent -> apex
         let www_apex =
             strict.match_credential_uri("https://www.cloudflare.com", "https://cloudflare.com")?;
         assert_eq!(www_apex.saved_host, "www.cloudflare.com");
@@ -1130,7 +1087,6 @@ mod tests {
         assert_eq!(www_apex.rank(), 1);
         assert_eq!(www_apex.wire_label(), "parent");
 
-        // Nested subdomain parent
         let nested_parent =
             strict.match_credential_uri("https://sub.example.com", "https://a.sub.example.com")?;
         assert_eq!(nested_parent.saved_host, "sub.example.com");
@@ -1144,7 +1100,6 @@ mod tests {
         assert_eq!(nested_parent.rank(), 1);
         assert_eq!(nested_parent.wire_label(), "parent");
 
-        // Nested www. subdomain strips at most one leading "www."
         let nested_www_parent = strict
             .match_credential_uri("https://www.sub.example.com", "https://a.sub.example.com")?;
         assert_eq!(
@@ -1166,7 +1121,6 @@ mod tests {
             }
         );
 
-        // Sibling subdomains
         let sibling = strict.match_credential_uri(
             "https://community.cloudflare.com",
             "https://dash.cloudflare.com",
@@ -1182,7 +1136,6 @@ mod tests {
         assert_eq!(sibling.rank(), 2);
         assert_eq!(sibling.wire_label(), "sibling");
 
-        // Saved subdomain on apex page is NOT a parent match (it is a sibling/non-parent)
         let sub_to_apex =
             strict.match_credential_uri("https://dash.cloudflare.com", "https://cloudflare.com")?;
         assert_eq!(
@@ -1195,7 +1148,6 @@ mod tests {
         assert_eq!(sub_to_apex.rank(), 2);
         assert_eq!(sub_to_apex.wire_label(), "sibling");
 
-        // Label boundary check: `mysub.example.com` is NOT a child of `sub.example.com`
         let label_boundary =
             strict.match_credential_uri("https://sub.example.com", "https://mysub.example.com")?;
         assert_eq!(
@@ -1206,7 +1158,6 @@ mod tests {
             }
         );
 
-        // Multi-label PSL: example.co.uk -> dash.example.co.uk vs other.co.uk
         let uk_parent =
             strict.match_credential_uri("https://example.co.uk", "https://dash.example.co.uk")?;
         assert_eq!(uk_parent.saved_host, "example.co.uk");
@@ -1245,7 +1196,6 @@ mod tests {
             Err(MatchError::OriginMismatch { .. })
         ));
 
-        // Helper edge cases: trailing dot normalization and `www.` registrable-domain floor
         assert!(is_parent_base_domain_host(
             "WWW.Cloudflare.COM.",
             "DASH.Cloudflare.COM.",

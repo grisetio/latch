@@ -13,6 +13,7 @@ Latch bundles or links the following third-party data sets and trust roots under
 
 ## Mozilla Root Certificates (`webpki-roots`)
 
+- **Path:** `crates/latch-proxy/src/webpki-roots.pem`
 - **Dependency:** `webpki-roots` (https://github.com/rustls/webpki-roots)
 - **Source:** Derived from the Mozilla CA Certificate Program root store (https://www.mozilla.org/en-US/about/governance/policies/security-group/certs/)
 - **License:** Community Data License Agreement - Permissive, Version 2.0 (CDLA-Permissive-2.0) (https://cdla.dev/permissive-2-0/)

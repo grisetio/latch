@@ -1,7 +1,3 @@
-//! AWS SigV4 signer & verifier: parses dummy SigV4 scope, derives upstream `*.amazonaws.com`
-//! host strictly from scope (ignoring client `Host`), caps body at 16 MiB, strips dummy headers,
-//! hashes body, and re-signs cleanly.
-
 use crate::ProxyError;
 use chrono::Utc;
 use hmac::{Hmac, Mac as _};
@@ -14,7 +10,6 @@ use std::fmt;
 
 pub const MAX_SIGV4_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-// AWS SigV4 unreserved characters: A-Z a-z 0-9 - _ . ~
 const AWS_URI_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'!')
@@ -53,11 +48,7 @@ pub struct AwsSignerConfig {
     pub session_token: Option<SecretString>,
     pub default_region: String,
     pub default_service: String,
-    /// Optional list of allowed regions (when empty and `endpoint_override` is `None`,
-    /// `policy.host` pins the exact `{service}.{region}.amazonaws.com` host).
     pub allowed_regions: Vec<String>,
-    /// Optional upstream override (`scheme://host:port`) used ONLY in local test configs;
-    /// when `None`, upstream host is derived strictly from SigV4 scope (`*.amazonaws.com`).
     pub endpoint_override: Option<String>,
 }
 
@@ -80,7 +71,6 @@ pub struct SigV4Scope {
     pub service: String,
 }
 
-/// Parses `region` and `service` from an incoming dummy `Authorization: AWS4-HMAC-SHA256 Credential=...` header.
 pub fn parse_dummy_sigv4_scope(headers: &HeaderMap) -> Option<SigV4Scope> {
     let auth = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let rest = auth.strip_prefix("AWS4-HMAC-SHA256 ")?;
@@ -107,8 +97,6 @@ fn is_valid_aws_label(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Derives the canonical upstream AWS hostname strictly from the SigV4 `(service, region)` scope,
-/// never trusting the incoming `Host` header.
 pub fn derive_aws_upstream_host(scope: &SigV4Scope) -> String {
     match scope.service.as_str() {
         "iam" | "route53" | "cloudfront" | "waf" => format!("{}.amazonaws.com", scope.service),
@@ -116,8 +104,6 @@ pub fn derive_aws_upstream_host(scope: &SigV4Scope) -> String {
     }
 }
 
-/// Re-signs an HTTP request using AWS SigV4, returning the derived upstream host (canonical AWS
-/// host from scope, or configured test override host).
 pub fn sign_aws_request(
     cfg: &AwsSignerConfig,
     method: &Method,
@@ -151,7 +137,6 @@ pub fn sign_aws_request(
         None => canonical_aws_host.clone(),
     };
 
-    // Strip any dummy SigV4 headers from the agent
     headers.remove(AUTHORIZATION);
     headers.remove("x-amz-date");
     headers.remove("x-amz-security-token");
@@ -323,7 +308,6 @@ fn encode_canonical_query(query: Option<&str>) -> String {
         .join("&")
 }
 
-/// Cryptographically verifies an AWS SigV4 `Authorization` header against the known real credentials.
 pub fn verify_sigv4_signature(
     expected_access_key_id: &str,
     secret_access_key: &str,

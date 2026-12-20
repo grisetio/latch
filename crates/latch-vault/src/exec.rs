@@ -1,16 +1,3 @@
-//! `exec` provider: a Live adapter over an administrator-configured helper program.
-//!
-//! The helper runs directly (no shell) with fixed arguments and a minimal environment. It reads
-//! one JSON request line on stdin and writes one JSON object on stdout, as defined in
-//! [`latch_protocol::vault_exec`].
-//!
-//! `value_kind` defaults to `totp_seed` for `totp` and `secret` otherwise. Latch turns TOTP seeds
-//! into the current code, so a seed never leaves the provider. Before every run the program must
-//! be an absolute path to an executable regular file owned by root or this user and not group- or
-//! world-writable, reached only through directories with the same properties (sticky directories
-//! such as `/nix/store` excepted), whether named directly or through symlinks. Runs are limited to
-//! 10 seconds and 64 KiB of output, and the output buffer is zeroized.
-
 use crate::error::VaultError;
 use crate::mirror::totp_code;
 use crate::model::{NeutralItemMeta, ResolvedField, VaultCapabilities, VaultStorageMode};
@@ -31,22 +18,16 @@ pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 
 const READ_CHUNK: usize = 4096;
-/// Variables passed through from `latchd`; everything else is cleared.
 const PASSTHROUGH_ENV: &[&str] = &[
     "HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecProviderConfig {
-    /// Latch vault ID (registry ID).
     pub id: String,
-    /// Absolute path of the helper.
     pub program: PathBuf,
-    /// Fixed arguments, passed verbatim (no shell).
     pub args: Vec<String>,
-    /// Extra environment variables for the helper.
     pub env: BTreeMap<String, String>,
-    /// Limit for one whole run.
     pub timeout: Duration,
 }
 
@@ -68,8 +49,6 @@ pub struct ExecVaultProvider {
 }
 
 impl ExecVaultProvider {
-    /// Validates the configuration and the program now; the program is checked again before
-    /// every run.
     pub fn new(config: ExecProviderConfig) -> Result<Self, VaultError> {
         if config.id.trim().is_empty() {
             return Err(VaultError::Config(
@@ -205,7 +184,6 @@ impl ExecVaultProvider {
 
         let exchange = async {
             if let Some(stdin) = stdin.as_mut() {
-                // A helper that answers without reading its input closes the pipe early.
                 match stdin.write_all(&line).await {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
@@ -254,7 +232,6 @@ fn parse_response(status: ExitStatus, output: &[u8]) -> Result<VaultExecResponse
             }
             Ok(response)
         }
-        // A failed run's unreadable output is reported as the exit status, never echoed.
         Some(Err(_)) | None if !status.success() => Err(exit_error(status)),
         Some(Err(e)) => Err(VaultError::Protocol(format!(
             "unreadable exec helper output at line {}, column {}",
@@ -289,7 +266,6 @@ fn map_error(code: &str, message: String) -> VaultError {
     }
 }
 
-/// Checks the helper and every directory leading to it; returns the resolved program path.
 pub fn verify_program(program: &Path, uid: u32) -> Result<PathBuf, VaultError> {
     let insecure = |path: &Path, reason: &str| {
         VaultError::Config(format!(
@@ -315,8 +291,6 @@ pub fn verify_program(program: &Path, uid: u32) -> Result<PathBuf, VaultError> {
     if meta.mode() & 0o100 == 0 {
         return Err(insecure(&target, "is not executable by its owner"));
     }
-    // Directories of the resolved file, then those holding the configured path (whose symlinks
-    // could otherwise be repointed).
     let literal_dirs = if target == program {
         None
     } else {
@@ -349,7 +323,6 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// A helper that answers by request content, in a private (0700) directory.
     const HELPER: &str = r#"#!/bin/sh
 read -r request
 case "$request" in
@@ -475,7 +448,6 @@ esac
         let not_exec = fixture(0o600)?;
         assert!(matches!(provider(&not_exec), Err(VaultError::Config(_))));
 
-        // A safe symlink to a world-writable file is still refused.
         let link = world._dir.path().join("link.sh");
         std::os::unix::fs::symlink(&world.program, &link)?;
         let linked = Fixture {
@@ -484,7 +456,6 @@ esac
         };
         assert!(matches!(provider(&linked), Err(VaultError::Config(_))));
 
-        // A writable directory on the path is refused too.
         let open_dir = fixture(0o700)?;
         std::fs::set_permissions(open_dir._dir.path(), std::fs::Permissions::from_mode(0o777))?;
         assert!(

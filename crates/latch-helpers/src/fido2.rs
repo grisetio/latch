@@ -1,20 +1,3 @@
-//! Standalone FIDO2/CTAP2 local hardware approver and enrollment tool (`latch-approve-fido2`).
-//!
-//! `latch-approve-fido2 approve [--pin] [--device <path>] [--key-file <path>] [--keys-dir <dir>]...
-//! [--fido2-assert-bin <path>] [--fido2-token-bin <path>]` is invoked by `latchd`'s `local_fido2`
-//! approver transport. It reads one `latch-approval-v1` NDJSON request line from stdin
-//! (`{"type":"request","payload":"<b64url>"}`), validates the canonical
-//! `CapabilityApprovalPayload`, signs the `latch-capability-v1\0` WebAuthn challenge via
-//! `fido2-assert -G -t up=true -t uv=true <device>` (adding `-v` only when `--pin` is explicitly
-//! requested for interactive terminal PIN entry), and prints one NDJSON `response` or `cancel`
-//! line to stdout.
-//!
-//! `latch-approve-fido2 enroll --label <label> [--rp-id <rp-id>] [--origin <origin>]
-//! [--device <path>] [--out <path>] [--pin] [--allow-synced]` registers a WebAuthn ES256
-//! credential with `fido2-cred -M`, verifies its attestation signature and user verification with
-//! `fido2-cred -V -v es256`, and emits a v1 `<keyId>.json` key file for
-//! `/etc/latch/keys/<user>/`.
-
 use crate::client::ZeroizingLineReader;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -41,13 +24,10 @@ const DEFAULT_FIDO2_CRED_BIN: &str = "fido2-cred";
 const DEFAULT_FIDO2_TOKEN_BIN: &str = "fido2-token";
 const DEFAULT_KEYS_DIRS_ENV: &str = "LATCH_KEYS_DIRS";
 
-/// Default WebAuthn relying party ID for enrolled Latch approver credentials.
 pub const DEFAULT_ENROLL_RP_ID: &str = "approve.latch.local";
 
-/// Maximum length (in characters) of an enrolled key label.
 const MAX_LABEL_CHARS: usize = 128;
 
-/// Maximum credential ID length accepted from an authenticator (CTAP2 caps it at 1023 bytes).
 const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
 
 const FLAG_UP: u8 = 0x01;
@@ -72,7 +52,6 @@ enroll   Register a new FIDO2 credential and emit its <keyId>.json key file.
          Existing files are never overwritten. --pin prompts for the token PIN on the
          terminal. --allow-synced accepts backup-eligible (synced) passkeys.";
 
-/// Errors produced by `latch-approve-fido2` CLI argument parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fido2CliError {
     InvalidArgument(String),
@@ -92,7 +71,6 @@ fn invalid(msg: impl Into<String>) -> Fido2CliError {
     Fido2CliError::InvalidArgument(msg.into())
 }
 
-/// A parsed `latch-approve-fido2` invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fido2Command {
     Help,
@@ -100,7 +78,6 @@ pub enum Fido2Command {
     Enroll(EnrollArgs),
 }
 
-/// Options for `latch-approve-fido2 approve`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApproveArgs {
     pub pin: bool,
@@ -111,7 +88,6 @@ pub struct ApproveArgs {
     pub fido2_token_bin: PathBuf,
 }
 
-/// Options for `latch-approve-fido2 enroll`. `rp_id` and `origin` are a validated WebAuthn site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrollArgs {
     pub label: String,
@@ -125,7 +101,6 @@ pub struct EnrollArgs {
     pub fido2_token_bin: PathBuf,
 }
 
-/// Walks `--flag value` / `--flag=value` arguments.
 struct FlagParser<'a> {
     iter: std::slice::Iter<'a, String>,
 }
@@ -162,7 +137,6 @@ impl<'a> FlagParser<'a> {
     }
 }
 
-/// Parses `latch-approve-fido2 <approve|enroll> [...]`.
 pub fn parse_cli_args(args: &[String]) -> Result<Fido2Command, Fido2CliError> {
     let Some(subcmd) = args.get(1).map(String::as_str) else {
         return Err(invalid(
@@ -281,7 +255,6 @@ fn parse_enroll_args(mut flags: FlagParser<'_>) -> Result<Fido2Command, Fido2Cli
     }))
 }
 
-/// `https://<rp-id>`, except `http://localhost` for the `localhost` RP ID.
 fn default_origin_for(rp_id: &str) -> String {
     if rp_id == "localhost" {
         "http://localhost".to_owned()
@@ -290,7 +263,6 @@ fn default_origin_for(rp_id: &str) -> String {
     }
 }
 
-/// Rejects values that would corrupt `fido2-cred`'s newline-delimited stdin protocol.
 fn reject_control_chars(name: &str, value: &str) -> Result<(), Fido2CliError> {
     if value.trim().is_empty() {
         return Err(invalid(format!("{name} must not be empty")));
@@ -303,8 +275,6 @@ fn reject_control_chars(name: &str, value: &str) -> Result<(), Fido2CliError> {
     Ok(())
 }
 
-/// WebAuthn `clientDataJSON` matching `latch_cli::approve::client_data_json` and
-/// `latch_protocol::check_webauthn_with_context`.
 #[derive(Serialize)]
 struct ClientData<'a> {
     #[serde(rename = "type")]
@@ -315,7 +285,6 @@ struct ClientData<'a> {
     cross_origin: bool,
 }
 
-/// Builds the canonical `clientDataJSON` bytes for a `latch-capability-v1\0` WebAuthn assertion.
 pub fn build_client_data_json(payload: &[u8], origin: &str) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&ClientData {
         kind: "webauthn.get",
@@ -326,7 +295,6 @@ pub fn build_client_data_json(payload: &[u8], origin: &str) -> Result<Vec<u8>, S
     .map_err(|e| format!("failed encoding clientDataJSON: {e}"))
 }
 
-/// Builds the `clientDataJSON` bytes for a WebAuthn registration (`webauthn.create`) ceremony.
 pub fn build_registration_client_data_json(
     challenge: &[u8],
     origin: &str,
@@ -340,8 +308,6 @@ pub fn build_registration_client_data_json(
     .map_err(|e| format!("failed encoding clientDataJSON: {e}"))
 }
 
-/// Decodes a CBOR byte string (`fido2-assert` and `fido2-cred` emit CBOR-wrapped
-/// authenticatorData); raw authenticatorData passes through unchanged.
 pub fn unwrap_cbor_bytes(data: &[u8]) -> &[u8] {
     let Some((&head, rest)) = data.split_first() else {
         return data;
@@ -370,20 +336,12 @@ fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// How a spawned FIDO2 tool's stderr is wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ToolStderr {
-    /// Captured so its diagnostic can be reported.
     Capture,
-    /// Inherited so the user sees PIN prompts on the terminal.
     Terminal,
 }
 
-/// Runs `bin args...`, feeds `input` on stdin, and always collects the exit status and output.
-///
-/// A tool that fails early (for example with `FIDO_ERR_PIN_REQUIRED`) may exit before reading
-/// stdin, so writing fails with `BrokenPipe`. That error is ignored: stdin is closed and the
-/// child's own status and stderr diagnostic are returned instead.
 fn run_tool(bin: &Path, args: &[&str], input: &[u8], stderr: ToolStderr) -> Result<Output, String> {
     let mut child = Command::new(bin)
         .args(args)
@@ -424,7 +382,6 @@ fn is_pin_or_uv_error(stderr: &str) -> bool {
         || lower.contains("user verification")
 }
 
-/// Describes a failed tool run, including its captured stderr diagnostic when available.
 fn tool_failure(bin: &Path, out: &Output) -> String {
     let detail = String::from_utf8_lossy(&out.stderr);
     let detail = detail.trim();
@@ -435,8 +392,6 @@ fn tool_failure(bin: &Path, out: &Output) -> String {
     }
 }
 
-/// Parses `fido2-token -L` output (`<device>: vendor=0x..., product=0x... (<name>)`) into
-/// device paths, in listing order.
 pub fn parse_fido2_token_list(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
@@ -551,8 +506,6 @@ fn discover_matching_keys(
     Ok(matching)
 }
 
-/// Key directories searched when neither `--key-file` nor `--keys-dir` is given: the
-/// colon-separated `LATCH_KEYS_DIRS` value when non-blank, else `/etc/latch/keys/<user>`.
 fn default_keys_dirs(env_value: Option<&str>) -> Vec<PathBuf> {
     let env_dirs: Vec<PathBuf> = env_value
         .unwrap_or_default()
@@ -697,8 +650,6 @@ fn write_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), s
     writer.flush()
 }
 
-/// Runs one `latch-approve-fido2` NDJSON approval exchange against injected I/O streams.
-/// Always emits one NDJSON line (`response` or `cancel`) to `stdout` on valid invocation.
 pub fn run_fido2_approve<R: Read, W: Write>(
     stdin: R,
     mut stdout: W,
@@ -720,17 +671,13 @@ pub fn run_fido2_approve<R: Read, W: Write>(
     }
 }
 
-/// Result of `fido2-cred -M` after checking it against the registration request.
 #[derive(Debug)]
 struct MadeCredential {
-    /// The complete `-M` stdout, fed unchanged into `fido2-cred -V`.
     raw: Vec<u8>,
     credential_id: Vec<u8>,
     backup_eligible: bool,
 }
 
-/// One registration ceremony: a fresh challenge bound into `clientDataJSON` and a fresh user
-/// handle, both from the OS CSPRNG.
 struct Registration {
     client_data_hash: [u8; 32],
     user_handle: [u8; 32],
@@ -752,7 +699,6 @@ impl Registration {
         })
     }
 
-    /// The four newline-terminated `fido2-cred -M` input fields.
     fn make_credential_input(&self, rp_id: &str) -> String {
         format!(
             "{}\n{rp_id}\n{}\n{}\n",
@@ -770,8 +716,6 @@ fn decode_std_line(line: Option<&&str>, what: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| format!("fido2-cred {what} is not valid base64"))
 }
 
-/// Checks `fido2-cred -M` stdout (`cdh`, `rp_id`, `fmt`, `authData`, `credId`, `sig`,
-/// optional `x5c`) against the request and the enrollment policy.
 fn check_made_credential(
     raw: Vec<u8>,
     client_data_hash: &[u8; 32],
@@ -825,7 +769,6 @@ fn check_made_credential(
     if flags & FLAG_AT == 0 {
         return Err("authenticator data carries no attested credential data".to_owned());
     }
-    // rpIdHash(32) | flags(1) | signCount(4) | aaguid(16) | credIdLen(2) | credId | key
     let attested_id = auth_data
         .get(53..55)
         .map(|len| usize::from(u16::from_be_bytes([len[0], len[1]])))
@@ -844,8 +787,6 @@ fn check_made_credential(
     })
 }
 
-/// Parses `fido2-cred -V` stdout: a standard Base64 credential ID line followed by the PEM
-/// `PUBLIC KEY` block. Returns `(credential_id, spki_der)`.
 fn parse_verified_credential(stdout: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let text =
         std::str::from_utf8(stdout).map_err(|_| "fido2-cred -V output is not UTF-8".to_owned())?;
@@ -876,11 +817,9 @@ fn parse_verified_credential(stdout: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String
     Ok((credential_id, spki))
 }
 
-/// A verified, serialized key file ready to install.
 #[derive(Debug)]
 pub struct Enrollment {
     pub key_file: KeyFile,
-    /// Pretty-printed JSON with a trailing newline; accepted by `parse_key_file`.
     pub json: String,
 }
 
@@ -904,7 +843,6 @@ fn enroll_device(args: &EnrollArgs) -> Result<String, String> {
     }
 }
 
-/// Quotes `word` for a POSIX shell, leaving words made only of unambiguous characters bare.
 fn shell_quote(word: &str) -> String {
     let bare = !word.is_empty()
         && word
@@ -917,8 +855,6 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
-/// The `enroll` command to re-run in a terminal with `--pin`. It keeps every option the user
-/// passed (options left at their defaults are omitted) and is shell-quoted for copy and paste.
 fn pin_retry_command(args: &EnrollArgs) -> String {
     let mut words: Vec<String> = vec!["latch-approve-fido2".into(), "enroll".into()];
     let mut option = |flag: &str, value: &str| {
@@ -951,7 +887,6 @@ fn pin_retry_command(args: &EnrollArgs) -> String {
     words.join(" ")
 }
 
-/// Registers a credential and builds its verified key file without touching the filesystem.
 pub fn enroll_credential(args: &EnrollArgs, now: i64) -> Result<Enrollment, String> {
     let username = current_username();
     if username.is_empty() || username.chars().any(char::is_control) {
@@ -961,11 +896,6 @@ pub fn enroll_credential(args: &EnrollArgs, now: i64) -> Result<Enrollment, Stri
     let registration = Registration::new(&args.origin, username)?;
     let cred_bin = &args.fido2_cred_bin;
 
-    // `-v` requests user verification in both modes. On `FIDO_ERR_PIN_REQUIRED`, `fido2-cred`
-    // (libfido2 1.14 and later) prompts for the PIN on the controlling terminal unless `-q` is
-    // given, so `--pin` drops `-q` and inherits stderr for the prompt. `-t pin=true` is avoided
-    // because libfido2 1.14 does not accept `-t` on `fido2-cred`. Stdin stays piped because it
-    // carries the registration parameters; the PIN prompt reads `/dev/tty`.
     let (mode_args, stderr_mode): (&[&str], _) = if args.pin {
         (&["-M", "-v"], ToolStderr::Terminal)
     } else {
@@ -1048,7 +978,6 @@ fn names_directory(out: &Path) -> bool {
     out.as_os_str().as_bytes().ends_with(b"/") || out.is_dir()
 }
 
-/// Rejects an `--out` path that cannot hold a key file before the user touches the token.
 fn precheck_out_path(out: &Path) -> Result<(), Fido2CliError> {
     if names_directory(out) {
         if !out.is_dir() {
@@ -1073,8 +1002,6 @@ fn precheck_out_path(out: &Path) -> Result<(), Fido2CliError> {
     Ok(())
 }
 
-/// Resolves where the key file goes: `<dir>/<keyId>.json`, or `out` itself when its file name
-/// is exactly `<keyId>.json` (latchd ignores key files whose name differs from their keyId).
 fn resolve_out_path(out: &Path, kid: &str) -> Result<PathBuf, String> {
     let file_name = format!("{kid}.json");
     if names_directory(out) {
@@ -1090,8 +1017,6 @@ fn resolve_out_path(out: &Path, kid: &str) -> Result<PathBuf, String> {
     Ok(out.to_path_buf())
 }
 
-/// Publishes `contents` at `target` (mode 0644) atomically and without replacing an existing
-/// file: a hidden temporary file in the same directory is hard-linked into place.
 fn write_new_file(target: &Path, contents: &[u8]) -> Result<(), String> {
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -1133,8 +1058,6 @@ fn install_instructions(source: &str, keys_dir: &Path) -> String {
     )
 }
 
-/// Runs `latch-approve-fido2 enroll`: registers the credential, then writes the key file to
-/// `--out` or prints it to `stdout`, with installation instructions on `stderr`.
 pub fn run_fido2_enroll<W: Write, E: Write>(
     args: &EnrollArgs,
     mut stdout: W,
@@ -1181,7 +1104,6 @@ pub fn run_fido2_enroll<W: Write, E: Write>(
     }
 }
 
-/// Runs the `latch-approve-fido2` CLI with injected I/O streams and explicit timestamp.
 pub fn run_fido2_cli<R: Read, W: Write, E: Write>(
     args: &[String],
     stdin: R,
@@ -1212,7 +1134,6 @@ pub fn run_fido2_cli<R: Read, W: Write, E: Write>(
     }
 }
 
-/// Process entry point for the `latch-approve-fido2` binary.
 pub fn run_cli_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let stdin = std::io::stdin();
@@ -1258,9 +1179,6 @@ mod tests {
             .collect()
     }
 
-    /// Writes an executable mock through a short-lived `sh` child. Writing it in-process would
-    /// let a concurrently forked test child inherit the writable descriptor, making the later
-    /// exec fail with `ETXTBSY` ("Text file busy").
     fn write_executable_script(path: &Path, body: &str) -> TestResult {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
@@ -1417,7 +1335,6 @@ mod tests {
              --fido2-token-bin '/opt/fido2 tools/fido2-token' --allow-synced --pin"
         );
 
-        // A derived origin is a default and is not repeated.
         let derived = parse_enroll(&["--label=k", "--rp-id=localhost"])?;
         assert_eq!(
             pin_retry_command(&derived),
@@ -1638,8 +1555,6 @@ mod tests {
             Self::from_enrolled(dir, keys_dir, enrolled_key, &signing_key)
         }
 
-        /// Builds an approval request for `enrolled_key` and the assertion its authenticator
-        /// (holding `signing_key`) would return.
         fn from_enrolled(
             dir: TestTempDir,
             keys_dir: PathBuf,
@@ -1785,7 +1700,6 @@ mod tests {
             )
         }
 
-        /// Verifies a `response` line exactly as `latchd` does.
         fn verify_response(&self, stdout: &str) -> Result<String, Box<dyn std::error::Error>> {
             assert!(stdout.ends_with('\n'));
             assert_eq!(stdout.lines().count(), 1);
@@ -1834,7 +1748,6 @@ mod tests {
     #[test]
     fn mock_fido2_assert_produces_verifiable_elevation_response() -> TestResult {
         let fx = MockFido2Fixture::new("fido2-e2e")?;
-        // Default daemon/non-interactive mode invokes fido2-assert WITHOUT `-v`.
         let mock_assert = fx.write_mock_assert("-G -t up=true -t uv=true ioreg://mock-yubikey")?;
 
         let (exit, stdout, stderr) = fx.run_approve(&mock_assert, &[]);
@@ -1845,7 +1758,6 @@ mod tests {
         assert_eq!(wire["keyId"], fx.kid);
         assert_eq!(fx.verify_response(&stdout)?, fx.kid);
 
-        // Verify cancel output when payload is already expired.
         let mut cancel_out = Vec::new();
         let mut cancel_err = Vec::new();
         let expired_exit = run_fido2_cli(
@@ -1885,8 +1797,6 @@ mod tests {
     #[test]
     fn pin_required_error_emits_cancel_instructing_interactive_approve() -> TestResult {
         let fx = MockFido2Fixture::new("fido2-pin-req")?;
-        // The mock consumes its whole input before failing, like fido2-assert does once it has
-        // parsed the request and contacted the token.
         let mock_assert = fx.write_script(
             "mock-fido2-assert-pin-req",
             "#!/bin/sh\ncat >/dev/null\necho 'fido_dev_get_assert: FIDO_ERR_PIN_REQUIRED' >&2\nexit 1\n",
@@ -1933,7 +1843,6 @@ mod tests {
             &bin,
             "#!/bin/sh\nexec 0<&-\necho 'fido_dev_make_cred: FIDO_ERR_PIN_REQUIRED' >&2\nexit 3\n",
         )?;
-        // Far larger than any pipe buffer, so the write must hit the closed pipe.
         let input = vec![b'x'; 8 * 1024 * 1024];
         let out = run_tool(&bin, &[], &input, ToolStderr::Capture)?;
         assert_eq!(out.status.code(), Some(3));
@@ -1945,7 +1854,6 @@ mod tests {
     #[test]
     fn pin_flag_passes_v_to_fido2_assert() -> TestResult {
         let fx = MockFido2Fixture::new("fido2-pin-flag")?;
-        // Interactive `--pin` mode passes `-v` to fido2-assert.
         let mock_assert =
             fx.write_mock_assert("-G -v -t up=true -t uv=true ioreg://mock-yubikey")?;
         let (exit, stdout, stderr) = fx.run_approve(&mock_assert, &["--pin"]);
@@ -1954,7 +1862,6 @@ mod tests {
         Ok(())
     }
 
-    /// Scripted `fido2-cred` covering both `-M` (make) and `-V -v es256` (verify).
     struct CredMock {
         signing_key: SigningKey,
         rp_id: String,
@@ -1991,7 +1898,6 @@ mod tests {
             raw.extend_from_slice(&[0x2f; 16]);
             raw.extend_from_slice(&u16::try_from(self.credential_id.len())?.to_be_bytes());
             raw.extend_from_slice(&self.credential_id);
-            // Placeholder COSE key; only the mocked `-V` step interprets it.
             raw.extend_from_slice(&[0xa5; 77]);
             let mut wrapped = vec![0x58, u8::try_from(raw.len())?];
             wrapped.extend_from_slice(&raw);
@@ -2066,8 +1972,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
         stderr: String,
     }
 
-    /// Runs `enroll --label "Desk key" --rp-id <rp> --fido2-cred-bin <mock>` plus `extra`, where
-    /// `extra` receives the keys directory so it can name `--out` targets.
     fn run_enroll(
         prefix: &str,
         mock: &CredMock,
@@ -2163,7 +2067,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
         );
         assert_eq!(load_keys_dir(&run.keys_dir)?.len(), 1);
 
-        // The enrolled key verifies an approval signed by the same authenticator.
         let fx =
             MockFido2Fixture::from_enrolled(run.dir, run.keys_dir, enrolled, &mock.signing_key)?;
         let mock_assert = fx.write_mock_assert("-G -t up=true -t uv=true ioreg://mock-yubikey")?;
@@ -2198,8 +2101,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
 
     #[test]
     fn enroll_pin_mode_prompts_via_fido2_cred_and_discovers_single_linux_device() -> TestResult {
-        // `--pin` must run `fido2-cred -M -v` with neither `-q` (which suppresses the PIN
-        // prompt) nor `-t` (unsupported by libfido2 1.14); the mock rejects any other argv.
         let mock = CredMock::new("-M -v /dev/hidraw0 es256")?;
         let run = run_enroll("fido2-enroll-pin", &mock, |keys_dir| {
             let token = keys_dir.with_file_name("mock-fido2-token");
@@ -2291,7 +2192,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
         assert!(enrolled.file.synced);
         assert_eq!(enrolled.file.security_level, "synced_passkey");
 
-        // A device-bound credential stays unsynced even when --allow-synced is passed.
         let bound = CredMock::new("-M -q -v /dev/hidraw0 es256")?;
         let run = run_enroll("fido2-bound-allow", &bound, |keys_dir| {
             let mut args = device_and_out_dir(keys_dir);
@@ -2311,7 +2211,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
         let mock = CredMock::new("-M -q -v /dev/hidraw0 es256")?;
         let kid = key_id(&mock.spki()?);
 
-        // A keyId-shaped name for a different key is rejected after enrollment.
         let other_id = "AAAAAAAAAAAAAAAAAAAAAA";
         let run = run_enroll("fido2-out-name", &mock, |keys_dir| {
             vec![
@@ -2332,7 +2231,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
         );
         assert!(dir_entries(&run.keys_dir)?.is_empty());
 
-        // Any other file name is rejected before the token is touched.
         let run = run_enroll("fido2-out-shape", &mock, |keys_dir| {
             vec![
                 "--device".to_owned(),
@@ -2344,7 +2242,6 @@ printf '%s\n' "{cdh_out}" "{rp_out}" packed '{auth}' '{cred}' '{sig}' '{cert}'
         assert_eq!(run.exit, 2);
         assert!(run.stderr.contains("<keyId>.json"), "{}", run.stderr);
 
-        // The exact file name works, and a second enrollment never replaces it.
         let run = run_enroll("fido2-out-exact", &mock, |keys_dir| {
             vec![
                 "--device".to_owned(),

@@ -175,7 +175,6 @@ async fn static_stdin_and_env_spend_the_signed_limit_shown_on_the_card() -> Test
             limit
         );
         let cap = CapId::new(id)?;
-        // Stdin delivery takes exactly one exec capability; env delivery opens a capability run.
         let request = |cap_ids, stdin| AgentRequest::RunOpen {
             cap_ids,
             adhoc_routes: Vec::new(),
@@ -511,7 +510,6 @@ async fn signed_execution_reuses_the_field_binding_and_rechecks_after_revoke_rel
         );
         assert_eq!((card.max_uses, card.lease_ttl_secs), (100, 300));
     }
-    // The count also covers a run grant whose connection latchd has not reaped yet.
     assert_eq!(state.active_leases().len(), 1);
     assert!(state.revoke_thread("agent-inspection") >= 1);
     assert!(state.active_leases().is_empty());

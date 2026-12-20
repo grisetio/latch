@@ -1,12 +1,3 @@
-//! `latch-browser-v1` messages exchanged over `browser.sock`.
-//!
-//! Pull mode (agent-driven browsers such as Playwright or CDP/BiDi drivers) sends a
-//! [`BrowserRequest`] per line and reads one response. Push mode (registered browser hosts)
-//! sends `host.hello` once and then receives [`BrowserServerMessage`] frames from `latchd`.
-//!
-//! Every response that carries a boolean `ok` field is decoded by inspecting `ok` first
-//! ([`deserialize_ok_response`]), so a failure frame can never be mistaken for a success.
-
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -20,21 +11,15 @@ pub struct ListForOriginRequest {
     pub origin: String,
     pub frame_origin: String,
     pub session_id: String,
-    /// Optional field filter (`username`, `password`, `totp`, ...). Empty means no filter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
-    /// Optional exact WebAuthn relying-party ID. When set, `latchd` lists only items holding a
-    /// passkey for this `rp_id` before ranking. Omitted from the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
 }
 
-/// Public, value-free summary of one WebAuthn credential stored on a vault item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginPasskeySummary {
-    /// Public WebAuthn credential ID (unpadded base64url).
     pub credential_id: String,
-    /// Relying-party ID the credential is bound to.
     pub rp_id: String,
 }
 
@@ -46,26 +31,18 @@ pub struct OriginItemSummary {
     pub fields: Vec<String>,
     pub has_passkey: bool,
     pub requires_approval: bool,
-    /// How the saved URI matched the requested origin: `exact`, `parent`, or `sibling`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_kind: Option<String>,
-    /// Canonical host of the saved URI only; never a path, query, or userinfo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_host: Option<String>,
-    /// Where the item came from: `static` or `dynamic`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Vault revision timestamp of the item, as reported by the vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_date: Option<String>,
-    /// Public WebAuthn credential IDs (unpadded base64url) stored on this item for the origin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passkey_credential_ids: Vec<String>,
-    /// Vault (account or profile) that owns `item_id`, so callers can address the item
-    /// unambiguously when several vaults hold the same ID. Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
-    /// Passkeys stored on this item, each tagged with its relying-party ID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passkeys: Vec<OriginPasskeySummary>,
 }
@@ -91,15 +68,12 @@ pub struct ResolveFillRequest {
     pub session_id: String,
     pub tab_id: String,
     pub nonce: String,
-    /// Wait inline up to this many seconds for a pending approval before answering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_timeout_secs: Option<u64>,
-    /// Vault that owns `item_id`. Omitted from the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
 }
 
-/// Sensitive blind-fill credential values transferred exclusively over `browser.sock`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedFillValues {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,12 +189,6 @@ pub struct FillFailureResponse {
     pub candidates: Vec<ItemCandidate>,
 }
 
-/// Decodes a `browser.sock` response by its boolean `ok` field before looking at anything else.
-///
-/// `ok: true` must parse as `T` and `ok: false` must parse as `E`; a frame that is missing `ok`,
-/// or carries a non-boolean `ok`, is rejected. Success-shaped fields on an `ok: false` frame
-/// therefore never produce a success value, unlike `#[serde(untagged)]`, which tries each shape
-/// in order and accepts the first that fits.
 pub fn deserialize_ok_response<'de, D, T, E>(deserializer: D) -> Result<Result<T, E>, D::Error>
 where
     D: Deserializer<'de>,
@@ -244,8 +212,6 @@ where
     }
 }
 
-/// Implements `Serialize` (delegating to the inner struct unchanged) and an `ok`-discriminated
-/// `Deserialize` for a two-variant `Ok(T)` / `Err(E)` response enum.
 macro_rules! ok_discriminated_response {
     ($name:ident, $success:ty, $failure:ty) => {
         impl Serialize for $name {
@@ -282,12 +248,6 @@ fn default_user_verification() -> String {
     "preferred".to_owned()
 }
 
-/// `passkey.sign`: ask `latchd` to sign a WebAuthn assertion with a vault passkey.
-///
-/// `latchd` validates `origin == frame_origin`, checks that `rp_id` is a registrable suffix of
-/// `origin`, refuses any `rp_id` bound to an enrolled Latch approver key, builds
-/// `clientDataJSON` itself, and signs inside the broker. The passkey private key never crosses
-/// `browser.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignPasskeyRequest {
     pub v: u32,
@@ -296,25 +256,20 @@ pub struct SignPasskeyRequest {
     pub frame_origin: String,
     pub rp_id: String,
     pub item_id: String,
-    /// `allowCredentials` from the relying party, base64url without padding. Empty means any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_credential_ids_b64url: Vec<String>,
     pub challenge_b64url: String,
-    /// WebAuthn `userVerification`: `required`, `preferred`, or `discouraged`.
     #[serde(default = "default_user_verification")]
     pub user_verification: String,
     pub purpose: String,
     pub session_id: String,
     pub nonce: String,
-    /// Wait inline up to this many seconds for a pending approval before answering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_timeout_secs: Option<u64>,
-    /// Vault that owns `item_id`. Omitted from the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
 }
 
-/// A WebAuthn assertion signed inside `latchd`. Carries no private key material.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SignPasskeySuccess {
     pub v: u32,
@@ -354,8 +309,6 @@ pub enum SignPasskeyResponse {
 
 ok_discriminated_response!(SignPasskeyResponse, SignPasskeySuccess, FillFailureResponse);
 
-/// `session.read_cookies`: read allowlisted cookies for `domain` from a browser host that
-/// advertised the `browser_session` capability.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookieReadRequest {
     pub v: u32,
@@ -422,7 +375,6 @@ pub enum CookieReadResponse {
 
 ok_discriminated_response!(CookieReadResponse, CookieReadSuccess, FillFailureResponse);
 
-/// Value-free preflight: may this page capture a secret, and under which limits?
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureCheckRequest {
     pub v: u32,
@@ -455,7 +407,6 @@ ok_discriminated_response!(
     FillFailureResponse
 );
 
-/// Blind capture of a user-typed secret, transferred exclusively over `browser.sock`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CaptureSecretRequest {
     pub v: u32,
@@ -484,7 +435,6 @@ impl fmt::Debug for CaptureSecretRequest {
     }
 }
 
-/// Value-free acknowledgement of a blind capture; only metadata leaves the broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSecretSuccess {
     pub v: u32,
@@ -508,8 +458,6 @@ ok_discriminated_response!(
     FillFailureResponse
 );
 
-/// `host.hello`: a push-mode browser host registers and advertises what it can do
-/// (for example `browser_fill` or `browser_session`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserHostHelloRequest {
     pub v: u32,
@@ -539,7 +487,6 @@ ok_discriminated_response!(
     FillFailureResponse
 );
 
-/// Value-free state of a push-mode `browser fill` ceremony.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BrowserFillState {
     #[serde(rename = "pending")]
@@ -571,7 +518,6 @@ impl BrowserFillState {
         }
     }
 
-    /// Whether the ceremony is over and no further `login.report` can change the outcome.
     pub const fn is_terminal(self) -> bool {
         match self {
             Self::Pending | Self::Filled | Self::Submitted => false,
@@ -586,8 +532,6 @@ impl fmt::Display for BrowserFillState {
     }
 }
 
-/// Value-free tab readiness reported by a browser host (`ready`, `hidden`, `signed_in`,
-/// `no_sign_in`). Never carries titles, usernames, or page content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserTabCandidate {
     pub tab_id: String,
@@ -595,8 +539,6 @@ pub struct BrowserTabCandidate {
     pub origin: String,
 }
 
-/// `login.report`: a browser host reports preflight candidates or ceremony progress for
-/// `request_id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserLoginReportRequest {
     pub v: u32,
@@ -609,7 +551,6 @@ pub struct BrowserLoginReportRequest {
     pub candidates: Vec<BrowserTabCandidate>,
 }
 
-/// Generic value-free acknowledgement (for example of a `login.report`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserAckSuccess {
     pub v: u32,
@@ -625,10 +566,6 @@ pub enum BrowserAckResponse {
 
 ok_discriminated_response!(BrowserAckResponse, BrowserAckSuccess, FillFailureResponse);
 
-/// Tagged envelope for every request a browser client sends on `browser.sock`.
-///
-/// Every `op` name is dotted; the retired undotted names (`list_for_origin`, `resolve_fill`,
-/// `read_domain_cookies`, `capture_check`, `capture_secret`) are rejected.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum BrowserRequest {
@@ -651,7 +588,6 @@ pub enum BrowserRequest {
 }
 
 impl BrowserRequest {
-    /// Canonical wire `op` name of this request.
     pub const fn op(&self) -> &'static str {
         match self {
             Self::ListForOrigin(_) => "origin.list",
@@ -666,11 +602,9 @@ impl BrowserRequest {
     }
 }
 
-/// Frames `latchd` pushes to a registered browser host after `host.hello`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum BrowserServerMessage {
-    /// Ask the host for value-free tab readiness on `origin`.
     #[serde(rename = "browser.preflight")]
     Preflight {
         v: u32,
@@ -678,7 +612,6 @@ pub enum BrowserServerMessage {
         request_id: String,
         origin: String,
     },
-    /// Fill `values` into tab `tab_id`. The only frame that carries secret values.
     #[serde(rename = "browser.go")]
     Go {
         v: u32,
@@ -702,7 +635,6 @@ pub enum BrowserServerMessage {
 }
 
 impl BrowserServerMessage {
-    /// Canonical wire `op` name of this frame.
     pub const fn op(&self) -> &'static str {
         match self {
             Self::Preflight { .. } => "browser.preflight",
@@ -802,12 +734,10 @@ mod tests {
 
     #[test]
     fn ok_false_with_success_fields_never_parses_as_success() -> TestResult {
-        // Every success field present, but `ok` is false and failure fields are present.
         let spoof = r#"{"v":1,"id":"r-1","ok":false,"code":"denied","message":"no","item_id":"i","origin":"https://e.com","values":{"password":"p"},"scrub_values":["p"]}"#;
         let parsed: ResolveFillResponse = decode_ndjson_line(spoof)?;
         assert!(matches!(parsed, ResolveFillResponse::Err(_)));
 
-        // Success fields only with `ok: false` cannot fall back to the success shape.
         let success_shape_false = r#"{"v":1,"id":"r-1","ok":false,"item_id":"i","origin":"https://e.com","values":{},"scrub_values":[]}"#;
         assert!(decode_ndjson_line::<ResolveFillResponse>(success_shape_false).is_err());
 
@@ -835,7 +765,6 @@ mod tests {
             decode_ndjson_line::<BrowserAckResponse>(ack)?,
             BrowserAckResponse::Ok(_)
         ));
-        // A failure-only frame claiming success does not satisfy the success shape.
         assert!(decode_ndjson_line::<CaptureCheckResponse>(ack).is_err());
         Ok(())
     }
@@ -898,7 +827,6 @@ mod tests {
         assert!(line.contains(r#""user_verification":"required""#));
         assert_eq!(decode_ndjson_line::<BrowserRequest>(&line)?, full);
 
-        // The removed PKCS#8-exporting op is no longer accepted.
         let legacy = r#"{"op":"resolve_passkey","v":1,"id":"p-1","origin":"https://example.com","rp_id":"example.com","item_id":"item-1","purpose":"sign in","session_id":"s","nonce":"n"}"#;
         assert!(decode_ndjson_line::<BrowserRequest>(legacy).is_err());
         Ok(())
@@ -919,7 +847,6 @@ mod tests {
         assert!(value.get("private_key_pkcs8_b64url").is_none());
         assert_eq!(value, serde_json::from_str::<serde_json::Value>(json)?);
 
-        // A legacy PKCS#8 export frame is not a valid success.
         let legacy = r#"{"v":1,"id":"p-1","ok":true,"credential_id_b64url":"AAEC","rp_id":"example.com","user_handle_b64url":"AQID","private_key_pkcs8_b64url":"BAUG","sign_count":0}"#;
         assert!(decode_ndjson_line::<SignPasskeyResponse>(legacy).is_err());
         Ok(())
@@ -927,7 +854,6 @@ mod tests {
 
     #[test]
     fn canonical_dotted_ops_roundtrip_and_legacy_ops_are_rejected() -> TestResult {
-        // (op, fields) for every request kind; the same fields are tried with the retired name.
         let cases = [
             (
                 "origin.list",

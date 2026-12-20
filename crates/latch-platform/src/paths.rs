@@ -1,13 +1,9 @@
-//! Profile names, default directories and client socket selection shared by Latch programs.
-
 use crate::current_uid;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The only profile whose files live directly under the Latch roots.
 pub const PERSONAL_PROFILE_NAME: &str = "personal";
 
-/// Accept a single ASCII path component matching `^[a-z0-9][a-z0-9_-]{0,31}$`.
 pub fn validate_profile_name(name: &str) -> Result<(), String> {
     let Some((&first, rest)) = name.as_bytes().split_first() else {
         return Err("profile name must not be empty".to_owned());
@@ -30,12 +26,10 @@ fn env_dir(value: Option<impl Into<PathBuf>>) -> Option<PathBuf> {
     value.map(Into::into).filter(|p| !p.as_os_str().is_empty())
 }
 
-/// Resolve the runtime root from the process environment.
 pub fn default_runtime_dir() -> PathBuf {
     default_runtime_dir_with(|key| std::env::var_os(key), current_uid())
 }
 
-/// Resolve the runtime root with a supplied environment and effective UID.
 pub fn default_runtime_dir_with<S: Into<PathBuf>>(
     env: impl Fn(&str) -> Option<S>,
     uid: u32,
@@ -67,12 +61,10 @@ fn user_dir<S: Into<PathBuf>>(
     base.join("latch")
 }
 
-/// Resolve the configuration root under `XDG_CONFIG_HOME` or `~/.config`.
 pub fn default_config_dir() -> PathBuf {
     default_config_dir_with(|key| std::env::var_os(key), current_uid())
 }
 
-/// Resolve the configuration root with a supplied environment and effective UID.
 pub fn default_config_dir_with<S: Into<PathBuf>>(
     env: impl Fn(&str) -> Option<S>,
     uid: u32,
@@ -80,12 +72,10 @@ pub fn default_config_dir_with<S: Into<PathBuf>>(
     user_dir(env, uid, "XDG_CONFIG_HOME", ".config")
 }
 
-/// Resolve the data root under `XDG_DATA_HOME` or `~/.local/share`.
 pub fn default_data_dir() -> PathBuf {
     default_data_dir_with(|key| std::env::var_os(key), current_uid())
 }
 
-/// Resolve the data root with a supplied environment and effective UID.
 pub fn default_data_dir_with<S: Into<PathBuf>>(
     env: impl Fn(&str) -> Option<S>,
     uid: u32,
@@ -93,7 +83,6 @@ pub fn default_data_dir_with<S: Into<PathBuf>>(
     user_dir(env, uid, "XDG_DATA_HOME", ".local/share")
 }
 
-/// Default paths for one validated profile. Construction does no filesystem I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfilePaths {
     pub profile: String,
@@ -113,7 +102,6 @@ pub struct ProfilePaths {
 }
 
 impl ProfilePaths {
-    /// Resolve a profile using the current user's default directories.
     pub fn for_profile(profile: &str) -> Result<Self, String> {
         Self::for_profile_with_base(
             profile,
@@ -123,7 +111,6 @@ impl ProfilePaths {
         )
     }
 
-    /// Each root is already Latch-specific. Only named profiles add `profiles/<name>`.
     pub fn for_profile_with_base(
         profile: &str,
         config_root: &Path,
@@ -170,7 +157,6 @@ fn username_segment(value: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Resolve a single directory name using `USER`, `LOGNAME`, `id -un`, then the effective UID.
 pub fn current_username() -> String {
     for key in ["USER", "LOGNAME"] {
         if let Ok(value) = std::env::var(key)
@@ -189,15 +175,10 @@ pub fn current_username() -> String {
     format!("uid-{}", current_uid())
 }
 
-/// The current user's directory of enrolled approval keys.
 pub fn default_keys_dir_for_current_user() -> PathBuf {
     Path::new("/etc/latch/keys").join(current_username())
 }
 
-/// Choose a client socket for a validated profile. Pass the explicit flag separately
-/// from the ambient socket variable, even when the argument parser combines them.
-/// Only `personal` uses that variable. All profiles consult their own configuration
-/// before falling back to the corresponding socket from [`ProfilePaths`].
 pub fn resolve_client_socket(
     profile: &str,
     explicit: Option<&Path>,

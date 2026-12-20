@@ -1,5 +1,3 @@
-//! Shared `latchd` runtime state, vault/capability/proxy/SSH binding, and approval coordinator.
-
 pub(crate) mod access;
 mod bitwarden;
 mod oauth;
@@ -203,7 +201,6 @@ fn capture_error(reason: &str) -> (DecisionCode, String) {
 struct CaptureStore {
     entries: BTreeMap<String, Capture>,
     in_flight: HashMap<String, GenerationReservation>,
-    // Distinct creations, including notes recovered after a lost server response.
     saves: HashMap<(u32, String), HashSet<String>>,
 }
 
@@ -281,8 +278,6 @@ pub(crate) enum CaptureAction<'a> {
     },
 }
 
-/// A secret released to one child process, or the approval it still waits on. `run_open`
-/// binds a ready release to a run grant; it never travels on the wire by itself.
 pub(crate) enum ExecRelease {
     Ready(RedactedExecEnv, Option<CapId>),
     Pending { request_id: String, expires_at: i64 },
@@ -390,8 +385,6 @@ impl CaptureAction<'_> {
             Self::Save {
                 name, field_name, ..
             } => {
-                // The last colon separates the field. Escape that component so
-                // ("a:b", "c") and ("a", "b:c") cannot share an approval.
                 let bound_field = field_name.replace('%', "%25").replace(':', "%3A");
                 (
                     "save",
@@ -506,8 +499,6 @@ fn capture_folder(bw: &BitwardenConfig) -> CaptureResult<&str> {
         .ok_or_else(|| capture_denied("set [bitwarden].capture_folder_id or configure exactly one allowed_folder_ids entry"))
 }
 
-// A target folder can be outside the normal sync scope. Apply its snapshot to
-// an isolated encrypted store so duplicate checks cannot prune the live mirror.
 struct CaptureFolder {
     folder_id: String,
     client: BitwardenClient,
@@ -568,7 +559,6 @@ impl CaptureFolder {
 fn verify_created_item(item: &VaultItem, mut returned: VaultItem) -> bool {
     if let (Some(expected), Some(actual)) = (&item.login, &mut returned.login) {
         for (want, got) in expected.uris.iter().zip(&mut actual.uris) {
-            // None and Some(0) both mean Bitwarden's default domain match.
             if want.match_type.unwrap_or_default() == got.match_type.unwrap_or_default() {
                 got.match_type = want.match_type;
             }
@@ -631,7 +621,6 @@ fn allowed_capture_env(name: &str, blocked: &[String]) -> bool {
         )
 }
 
-/// Cached Bitwarden auto-sync credentials sealed in `vault_meta` (NEVER stores master password).
 #[derive(Clone, serde::Serialize, serde::Deserialize, zeroize::Zeroize, ZeroizeOnDrop)]
 struct CachedBitwardenAutoSyncCreds {
     #[serde(default)]
@@ -727,7 +716,6 @@ impl PendingApproval {
     }
 }
 
-// Match the neutral backup record format inside the age-encrypted bundle.
 #[derive(serde::Serialize, ZeroizeOnDrop)]
 struct HandoverRecord {
     #[zeroize(skip)]
@@ -759,8 +747,6 @@ type BrokeredCookieMap = HashMap<String, Vec<(String, SecretString)>>;
 struct IssuedLease {
     uid: u32,
     token_hash: [u8; 32],
-    // Static proxy routes and exec releases require the exact minted token.
-    // Bound grants can be authorized by session and keep only a digest here.
     static_token: Option<LeaseToken>,
 }
 
@@ -827,7 +813,6 @@ impl DaemonState {
         )?;
         let session_ca = Arc::new(SessionCa::generate()?);
 
-        // Generate an ephemeral broker P-256 identity key for `brokerKeyId`.
         let broker_sk = SigningKey::random(&mut OsRng);
         let broker_spki = broker_sk
             .verifying_key()
@@ -879,7 +864,6 @@ impl DaemonState {
             shutdown_notify: Arc::new(Notify::new()),
         });
 
-        // If an unsealer is provided at startup, unlock immediately.
         if let Some(u) = &state.unsealer {
             let mk = u.unseal()?;
             state.unlock_with_master_key(mk)?;
@@ -888,8 +872,6 @@ impl DaemonState {
         Ok(state)
     }
 
-    // Dropping the sender cancels every outstanding fill for this item, even
-    // when the browser is already waiting for a login report from the host.
     pub(crate) fn watch_fill(
         &self,
         vault: Option<&str>,
@@ -933,8 +915,6 @@ impl DaemonState {
         }
     }
 
-    // The table owns expiry, revocation and use counts. The index supplies
-    // the issuing UID and proof for a live lease ID.
     fn index_lease(&self, table: &CapTable, grant: &latch_policy::LeaseGrant, uid: u32) {
         if matches!(grant.summary.verb, CapVerb::Http | CapVerb::Exec)
             && let Ok(mut issued) = self.issued.lock()
@@ -993,7 +973,6 @@ impl DaemonState {
     }
 
     pub fn unlock_with_passphrase(&self, passphrase: &str) -> Result<(), DaemonError> {
-        // The startup unsealer owns the sealed file's format, including age.
         if let Some(unsealer) = &self.unsealer {
             return self.unlock_with_master_key(unsealer.unseal()?);
         }
@@ -1016,8 +995,6 @@ impl DaemonState {
             );
             return self.unlock_with_master_key(unsealer.unseal()?);
         }
-        // S7: Derive vault master key with Argon2id (persisted random salt) and verify the
-        // encrypted key-check sentinel BEFORE mutating `self.vault_store`!
         let store = VaultStore::open_with_passphrase(
             &cfg.daemon.vault_db_path,
             &SecretString::from(passphrase),
@@ -1035,13 +1012,6 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Inspects legacy `bitwarden_sync_creds_v1` upon vault unlock:
-    /// - If `bitwarden_auto_sync_v2` already exists, deletes `v1` immediately.
-    /// - If `v1` cannot be migrated to passwordless `v2` (missing API credentials, local backend,
-    ///   missing `[bitwarden]` section, or malformed JSON), deletes `v1` immediately so no master
-    ///   password remains sealed in `vault.sqlite`.
-    /// - If `v1` is migratable (API key + master password on Bitwarden backend), logs a warning
-    ///   and lets the next sync derive `UserKey`, seal `v2`, and delete `v1`.
     fn inspect_legacy_bw_sync_creds_on_unlock(&self) -> Result<(), DaemonError> {
         let cfg = self
             .config
@@ -1105,12 +1075,7 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Locks the vault: drops `VaultStore`, wipes all active leases and token digests,
-    /// clears `SecretRegistry`, clears captured OAuth tokens, brokered cookies, loaded SSH keys,
-    /// and empties proxy injection routes.
     pub fn lock_vault(&self) -> usize {
-        // Capture operations take this lock before checking vault state, so no
-        // delivery or insertion can race the wipe.
         let mut captures = self.captures.lock().unwrap_or_else(|e| e.into_inner());
         *captures = CaptureStore::default();
         *self.gen_state.lock().unwrap_or_else(|e| e.into_inner()) = GenerationState::default();
@@ -1166,8 +1131,6 @@ impl DaemonState {
         }
     }
 
-    // Register and cancel delayed deliveries under the capability table lock.
-    // A weak reference lets a cancelled RPC release its metadata immediately.
     fn cancel_totp(&self, matches: impl Fn(&PendingTotp) -> bool) {
         self.pending_totp
             .lock()
@@ -1186,8 +1149,6 @@ impl DaemonState {
         let mut table = self.cap_table.lock().unwrap_or_else(|e| e.into_inner());
         let mut revoked =
             table.revoke_thread(thread_id) + self.run_registry.revoke_session(thread_id);
-        // Invalidate lookups already waiting on a live provider. No new grant
-        // for the revoked session may be published after the table is unlocked.
         if let Some(revoked) = self
             .in_flight_access
             .lock()
@@ -1262,8 +1223,6 @@ impl DaemonState {
         Ok(store)
     }
 
-    // A login starts its TTL before network I/O. It can arrive with an
-    // earlier deadline than a capture already being timed, even while idle.
     pub(crate) async fn expire_captures(&self) {
         loop {
             let deadline = self
@@ -1588,8 +1547,6 @@ impl DaemonState {
         }
     }
 
-    /// Validates `action` and authorizes it, waiting up to the caller's timeout for approval.
-    /// Returns the terminal step: delivery, save authorization, or a prompt still pending.
     async fn authorize_capture<'a>(
         self: &Arc<Self>,
         caller: GenerationCaller<'a>,
@@ -1655,7 +1612,6 @@ impl DaemonState {
         }
     }
 
-    /// Releases a blind capture to one child process, by env var or on stdin.
     pub(crate) async fn exec_capture(
         self: &Arc<Self>,
         caller: GenerationCaller<'_>,
@@ -1682,7 +1638,6 @@ impl DaemonState {
         }
     }
 
-    /// Persists a blind capture into the vault as Secure Note `name`.
     pub(crate) async fn save_capture(
         self: &Arc<Self>,
         caller: GenerationCaller<'_>,
@@ -1780,7 +1735,6 @@ impl DaemonState {
         else {
             return Err(capture_denied("invalid save request"));
         };
-        // Never hold a synchronous lock while waiting for the server or approval.
         let _write = self.vault_writes.lock().await;
         self.live_captures()?.owned(uid, session, id)?;
         let destination = self.capture_destination(lease.is_some())?;
@@ -1919,7 +1873,6 @@ impl DaemonState {
         .await
     }
 
-    /// The admin RPC always uses DDG_BASE. Only tests can supply a loopback service.
     pub async fn onboard_duckduckgo_with_base(
         &self,
         base_url: &str,
@@ -1950,8 +1903,6 @@ impl DaemonState {
         };
         let otp = validate_ddg_otp(&otp).map_err(capture_denied)?;
 
-        // A lock (even followed by an unlock) revokes this reservation, while
-        // agent revoke_thread("admin") cannot cancel an admin-socket operation.
         let guard = self.reserve_admin_generation(caller_uid)?;
         self.check_new_vault_item(name)?;
         let destination = match cfg.effective_vault_backend() {
@@ -1962,7 +1913,6 @@ impl DaemonState {
                     .as_ref()
                     .ok_or_else(|| capture_denied("Bitwarden is not configured"))?;
                 let folder_id = capture_folder(bw)?;
-                // include_personal_logins does not cover Secure Notes.
                 if !bw.allowed_folder_ids.iter().any(|id| id == folder_id) {
                     return Err(capture_denied(
                         "add the capture folder to bitwarden.allowed_folder_ids to sync Secure Notes",
@@ -2009,7 +1959,6 @@ impl DaemonState {
         self.check_generation_config(&cfg)?;
         self.store_created_item(&item, cfg.effective_vault_backend())
             .map_err(|_| capture_error("cannot store DuckDuckGo Secure Note"))?;
-        // A provider may only be configured after the caller receives the ID.
         self.secret_registry
             .write()
             .map_err(|_| capture_error("secret registry lock poisoned"))?
@@ -2028,13 +1977,6 @@ impl DaemonState {
         ]))
     }
 
-    /// Syncs from configured Bitwarden/Vaultwarden server into the encrypted local SQLite store.
-    ///
-    /// - Initial sync with `api_client_id` + `api_client_secret` + `master_password` derives the
-    ///   Bitwarden `UserKey`; when `save_credentials == true`, ONLY `(server_url, collections,
-    ///   client_id, client_secret, user_key)` is sealed in `vault_meta` — NEVER the master password!
-    /// - Subsequent syncs with `credentials: None` (and automatic/on-demand syncs) reuse the sealed
-    ///   `UserKey` + API key (`grant_type=client_credentials`), zero master password required.
     pub async fn sync_bitwarden(
         &self,
         supplied_creds: Option<BitwardenSyncCredentials>,
@@ -2172,7 +2114,6 @@ impl DaemonState {
                     json.zeroize();
                 }
             }
-            // Always retire legacy v1 credentials so no master password remains sealed in SQLite.
             let _ = store.delete_sealed_meta(SEALED_BW_CREDS_META_KEY);
             res
         };
@@ -2289,7 +2230,6 @@ impl DaemonState {
         &self,
         cached: &CachedBitwardenAutoSyncCreds,
     ) -> Result<latch_bitwarden::SyncReport, DaemonError> {
-        // Never apply a snapshot fetched before a concurrent create or delete.
         let _write = self.vault_writes.lock().await;
         let bw = {
             let cfg = self
@@ -2336,14 +2276,10 @@ impl DaemonState {
         self.finish_bitwarden_sync(report, &sync, &bw.base_url)
     }
 
-    /// Runs a rate-limited Bitwarden sync using sealed `UserKey` + API key (no master password).
-    /// Returns `Ok(true)` if a sync ran, `Ok(false)` if locked, unconfigured, or rate-limited.
     pub async fn try_auto_sync_if_configured(
         &self,
         min_interval: Duration,
     ) -> Result<bool, DaemonError> {
-        // A concurrent attempt sets its timer before fetching. Wait for it to finish
-        // before consulting that timer so callers can immediately read the new cache.
         let mut last_attempt = self.last_auto_sync.lock().await;
         if self.is_locked()
             || !self.is_bitwarden_auto_sync_enabled_in_config()
@@ -2365,14 +2301,6 @@ impl DaemonState {
         Ok(true)
     }
 
-    /// Copies every active item in `[bitwarden].allowed_collection_ids` into the personal folder
-    /// `folder_name`, re-encrypted with the sealed `UserKey`, and returns the folder ID with a
-    /// value-free `old_id -> new_id` mapping.
-    ///
-    /// Runs entirely inside latchd on the sealed API key and `UserKey`, so no master password or
-    /// secret value crosses `admin.sock`. Non-destructive and idempotent: organization items,
-    /// local `vault.sqlite` items, and capability bindings stay untouched, and a re-run reuses
-    /// copies already in the folder.
     pub async fn migrate_collections_to_folder(
         &self,
         actor_uid: u32,
@@ -2475,8 +2403,6 @@ impl DaemonState {
         Ok((report.folder_id, items))
     }
 
-    /// Exports an encrypted offline backup using `BackupKey::live_passphrase` (Argon2id >= 32 MiB,
-    /// >= 3 iters) or a raw 32-byte recovery key, written atomically with mode `0600` (S6).
     pub fn export_backup(
         &self,
         output_path: &Path,
@@ -2539,8 +2465,6 @@ impl DaemonState {
         Ok(imported)
     }
 
-    /// Reseals captured OAuth tokens (`access_token`, `refresh_token`, `id_token`) into memory,
-    /// runtime redactor, and encrypted local SQLite vault metadata (S17).
     pub fn on_oauth_tokens_captured(&self, cap_id: &CapId, captured: &CapturedOAuthTokens) {
         if captured.is_empty() {
             return;
@@ -2593,7 +2517,6 @@ impl DaemonState {
             }
         }
 
-        // Persist sealed copy inside encrypted VaultStore so captured tokens survive reloads.
         let mut sealed_map: BTreeMap<String, String> = BTreeMap::new();
         if let Some((ph, tok)) = &captured.access_token {
             sealed_map.insert(ph.clone(), tok.as_str().to_owned());
@@ -2619,7 +2542,6 @@ impl DaemonState {
         }
     }
 
-    /// Prefer a registered session host, with a legacy cookie socket fallback.
     pub async fn reauth_capability(
         &self,
         caller_uid: u32,
@@ -2758,8 +2680,6 @@ impl DaemonState {
                     ));
                 }
 
-                // Publish only while the same vault is still open. A late host
-                // response must never repopulate cookies after a lock or reload.
                 {
                     let unavailable =
                         |_| (DecisionCode::BrokerDown, "vault unavailable".to_owned());
@@ -2859,8 +2779,6 @@ impl DaemonState {
         }
     }
 
-    /// Hot-reloads `latch.toml` from disk and rebuilds all runtime capability, proxy, and SSH
-    /// bindings live without restarting listeners.
     pub fn reload_policy(&self) -> Result<usize, DaemonError> {
         let fresh = self
             .config_path
@@ -2905,8 +2823,6 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Rebuilds `ProxyRoutingTable`, `SecretRegistry`, and `ManagedSshKey`s from the current
-    /// config and decrypted vault items.
     pub fn rebuild_runtime_bindings(&self) -> Result<(), DaemonError> {
         let cfg = self
             .config
@@ -2959,8 +2875,6 @@ impl DaemonState {
                 registry.register_str(format!("{}:password", item.id), password);
             }
         }
-        // S25: Only register fields actually used as secrets by configured capabilities
-        // (NOT metadata fields like `app_id`, `installation_id`, `region`, `oci_key_id`, `client_id`).
 
         let mut routing = ProxyRoutingTable {
             reverse_routes: HashMap::new(),
@@ -3060,7 +2974,6 @@ impl DaemonState {
                 &mut registry,
             );
 
-            // Reload any previously sealed captured OAuth tokens for this capability (S17)
             if cap.oauth_capture
                 && let Some(store) = store.as_deref()
                 && let Ok(Some(sealed)) =
@@ -3120,7 +3033,6 @@ impl DaemonState {
         if let Ok(mut r) = self.proxy_routing.write() {
             *r = routing;
         }
-        // S17: Preserve runtime-minted and captured secret values across static binding rebuilds!
         if let Ok(mut reg) = self.secret_registry.write() {
             reg.replace_static_from(registry);
         }
@@ -3130,8 +3042,6 @@ impl DaemonState {
         Ok(())
     }
 
-    // Called with the config and vault locked so sync, reload and item changes all
-    // reconcile the same policy snapshot before another vault request can use it.
     fn refresh_dynamic_rules(
         &self,
         cfg: &DaemonConfig,
@@ -3178,8 +3088,6 @@ impl DaemonState {
                 }
             }
         }
-        // A policy reload invalidates direct vault execution grants. Ordinary vault
-        // updates preserve retries only for items that still have the same tier.
         if rules.is_none()
             && dynamic.iter().any(|id| {
                 id.as_str().starts_with(DYNAMIC_VAULT_EXEC_PREFIX)
@@ -3229,7 +3137,6 @@ impl DaemonState {
                 continue;
             }
             if id.as_str().starts_with(GENERATE_PREFIX) {
-                // A reload can change provider destinations as well as tiers.
                 if generation_changed {
                     removed.insert(id);
                 }
@@ -3311,11 +3218,6 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Handles an agent capability request:
-    /// - `Auto` tier -> mints a session-scoped lease + `LeaseToken` immediately.
-    /// - `SignedApproval` tier -> checks UID-keyed anti-fatigue cooldown, rejects widening
-    ///   overrides, creates a `PendingApproval`, dispatches to configured approvers,
-    ///   and returns a high-entropy `request_id`.
     #[expect(
         clippy::too_many_arguments,
         reason = "capability request carries explicit caller, session, scope, and fill-binding parameters"
@@ -3401,7 +3303,6 @@ impl DaemonState {
             return Ok(RequestOutcome::Cooldown { remaining_secs });
         }
 
-        // S3: Reject agent-supplied `host` or `methods` overrides that widen the declarative rule!
         let effective_target = match (&rule.target, &host_override) {
             (Some(rule_target), Some(req_target)) => {
                 if !is_scope_attenuation(rule_target, req_target) {
@@ -3494,7 +3395,6 @@ impl DaemonState {
             });
         }
 
-        // Tier 2: SignedApproval required
         let cfg = self.config.read().map_err(|_| PolicyError::Rng)?.clone();
         let enrolled_keys = load_verified_enrolled_keys(&cfg)
             .map_err(|_| PolicyError::NeedsApproval(cap_id.clone()))?;
@@ -3503,7 +3403,6 @@ impl DaemonState {
         let target_str = approval_target_display
             .or_else(|| effective_target.clone())
             .unwrap_or_else(|| cap_id.as_str().to_owned());
-        // S4: Always serialize a positive `maxUses` (>= 1) in `CapabilityApprovalPayload`!
         let positive_max_uses = max_uses.unwrap_or(DEFAULT_TIMED_APPROVAL_MAX_USES).max(1);
 
         let spec = CapabilityApprovalSpec {
@@ -3525,13 +3424,11 @@ impl DaemonState {
         )
         .map_err(|_| PolicyError::NeedsApproval(cap_id.clone()))?;
 
-        // S20: High-entropy random request ID (`r_<32 random hex>`)
         let rand_id = random_bytes::<16>().map_err(|_| PolicyError::Rng)?;
         let request_id = format!("r_{}", hex::encode(rand_id));
         let expires_at = payload.expires_at;
 
         {
-            // Reload may have removed a dynamic rule while the card was being built.
             let table = self.cap_table.lock().map_err(|_| PolicyError::Rng)?;
             if table.check_rule(&cap_id, verb)?.approval_tier != ApprovalTier::SignedApproval {
                 return Err(PolicyError::Denied(cap_id));
@@ -3546,7 +3443,6 @@ impl DaemonState {
             {
                 return Ok(RequestOutcome::Cooldown { remaining_secs });
             }
-            // Only explicitly bound requests have an unambiguous scope to deduplicate.
             if binding.is_some()
                 && let Some(existing) = pending.values().find(|p| {
                     p.caller_uid == caller_uid
@@ -3609,8 +3505,6 @@ impl DaemonState {
         })
     }
 
-    /// Locally verifies a hardware-signed `ApprovalResponse` against `keys_dirs` and atomically
-    /// consumes the single-use `PendingApproval` to mint the capability lease (S8).
     pub fn deliver_signed_approval(
         &self,
         request_id: &str,
@@ -3621,7 +3515,6 @@ impl DaemonState {
             .map_err(|(_, msg)| DaemonError::Approval(msg))
     }
 
-    /// Verifies and consumes a pending approval, returning the relay `result.outcome` on failure.
     pub fn deliver_signed_approval_with_outcome(
         &self,
         request_id: &str,
@@ -3637,8 +3530,6 @@ impl DaemonState {
         let supplied_bytes = b64::decode(payload_b64url)
             .ok_or_else(|| ("invalid_encoding", "invalid base64url payload".to_owned()))?;
 
-        // Verification must never reserve a pending entry. Competing transports may
-        // independently verify the same bytes. Only the commit below serializes.
         let expires_at = {
             let guard = self
                 .pending_approvals
@@ -3668,7 +3559,6 @@ impl DaemonState {
                     )
                 })?;
 
-        // Always acquire table before pending, as in revocation and policy reload.
         let mut table = self
             .cap_table
             .lock()
@@ -3808,7 +3698,6 @@ impl DaemonState {
         Ok(grant.summary)
     }
 
-    /// Returns the canonical approval payload bytes for a pending request (value-free metadata).
     pub fn pending_payload_bytes(&self, request_id: &str) -> Option<Vec<u8>> {
         self.pending_approval(request_id)
             .ok()
@@ -3953,14 +3842,12 @@ impl DaemonState {
                         if now >= deadline {
                             return PendingResolution::Pending;
                         }
-                        // Completion is retained even if the sender wins before our first poll.
                         (
                             p.done.subscribe(),
                             now + Duration::from_millis(remaining_ms as u64),
                         )
                     }
                     PendingResolution::Approved { lease, lease_token } => {
-                        // S1: Return the minted `LeaseToken` ONCE when first observed.
                         let token_once = lease_token.take();
                         return PendingResolution::Approved {
                             lease: lease.clone(),
@@ -3987,8 +3874,6 @@ impl DaemonState {
         }
     }
 
-    /// Resolves ephemeral env vars + scrub values for `latch run <cap> -- <cmd...>`.
-    /// SignedApproval caps MUST present a valid `LeaseToken` (S28), never an unverified `session_id`.
     pub fn resolve_exec_env(
         &self,
         caller_uid: u32,
@@ -4141,7 +4026,6 @@ impl DaemonState {
         result
     }
 
-    /// Releases one field of a vault item to one child process, by env var or on stdin.
     pub(crate) async fn release_vault_item(
         self: &Arc<Self>,
         caller_uid: u32,
@@ -4311,8 +4195,6 @@ impl DaemonState {
         }
     }
 
-    // Re-enter with a fresh policy and vault snapshot after every await. Keep both
-    // locks until delivery so a concurrent lock, sync or reload cannot change the item.
     fn try_vault_exec(
         &self,
         op: &mut VaultExec<'_>,
@@ -4496,7 +4378,6 @@ impl DaemonState {
         )))
     }
 
-    /// Authorizes a browser fill request bound to `(kind, origin, item_id, nonce)` (S9).
     fn authorize_browser_fill_or_auto(
         &self,
         session_id: &str,
@@ -4700,7 +4581,6 @@ impl DaemonState {
             }) {
                 continue;
             }
-            // Prioritize explicitly requested names within the per-item wire budget.
             let requested_name = |name: &&str| requested.contains(&BrowserField::Custom(name));
             let names = custom_names
                 .clone()
@@ -4730,8 +4610,6 @@ impl DaemonState {
         }
         drop(guard);
         for tier in &mut tiers {
-            // Compare instants, including fractional seconds and offsets. Keep a
-            // deterministic fallback for older records with non-RFC3339 revisions.
             tier.sort_by_cached_key(|s| {
                 (
                     newest_revision(&s.revision_date),
@@ -4815,7 +4693,6 @@ impl DaemonState {
             .await?;
         if items.is_empty() && self.is_bitwarden_auto_sync_enabled_in_config() {
             self.refresh_browser_cache(sync_timeout).await;
-            // Another caller may have performed the refresh while we waited.
             items = self
                 .list_origin_summaries(
                     &req.id,
@@ -4832,7 +4709,6 @@ impl DaemonState {
             ok: true,
             items,
         };
-        // Never shorten an ambiguous result into a singleton that a client could auto-select.
         encode_ndjson_line_with_limit(&response, 60 * 1024 - 2)
             .map_err(|_| broker_error(&req.id, "origin results exceed the response limit"))?;
         Ok(response)
@@ -4853,8 +4729,6 @@ impl DaemonState {
             .await
     }
 
-    /// A read-only policy check shared by listing and resolution. A missing
-    /// field must never create a rule, consume a lease, or prompt the user.
     fn browser_capability(
         &self,
         cfg: &DaemonConfig,
@@ -4913,8 +4787,6 @@ impl DaemonState {
         }
     }
 
-    /// One synchronous attempt reads the vault and policy together. The only
-    /// results carried into a sync or approval wait contain no credential values.
     fn try_browser_request(
         &self,
         req: &BrowserRequest<'_>,
@@ -5223,7 +5095,6 @@ impl DaemonState {
                             ));
                         }
                         RequestOutcome::Pending { request_id, .. } => request_id,
-                        // The policy changed to Auto between checking and requesting.
                         RequestOutcome::Granted { .. } => {
                             approved = true;
                             continue;
@@ -5243,7 +5114,6 @@ impl DaemonState {
                     };
                     match resolution {
                         PendingResolution::Approved { .. } => {
-                            // Restart from the vault read and consume only the live, matching lease.
                             approved = true;
                         }
                         PendingResolution::Pending => {
@@ -5347,10 +5217,6 @@ impl DaemonState {
         ResolveFillResponse::Ok(response)
     }
 
-    // -----------------------------------------------------------------------
-    // Local vault backend CRUD, handover manifest/export, and Tier 3 admin approvals
-    // -----------------------------------------------------------------------
-
     #[expect(
         clippy::too_many_arguments,
         reason = "secret_set carries explicit vault item metadata, secret fields, and replace flag"
@@ -5394,8 +5260,6 @@ impl DaemonState {
             ));
         }
 
-        // Read, merge and replace under one lock so a concurrent rotation
-        // cannot be lost. Prefer an exact ID even if another row has that name.
         let summary = {
             use latch_vault::{NeutralField, NeutralItem, NeutralLogin};
             let slot = self
@@ -5504,8 +5368,6 @@ impl DaemonState {
             }
             item.revision_date = Utc::now().to_rfc3339();
             if let Some(mut meta) = mirror {
-                // Appended fields are hidden. Keep the original Bitwarden types
-                // for existing fields and the match mode of every URI.
                 if !meta.field_types.is_empty() {
                     meta.field_types.resize(item.fields.len(), 1);
                     item.provider_meta = meta.to_bytes();
@@ -5696,7 +5558,6 @@ impl DaemonState {
         })
     }
 
-    /// Initiates a Tier 3 single-use hardware-signed approval request through configured approvers.
     pub fn request_admin_approval(
         self: &Arc<Self>,
         caller_uid: u32,
@@ -5868,7 +5729,6 @@ impl DaemonState {
         }
     }
 
-    /// Atomically verifies and consumes a single-use hardware-signed `approval_token`.
     pub fn consume_admin_approval(
         &self,
         caller_uid: u32,
@@ -5976,11 +5836,6 @@ impl DaemonState {
         Ok(approving_key_id)
     }
 
-    /// Exports all vault items as JSON encrypted directly to `recipient_age_pubkey` via
-    /// `age -e -r <pubkey> -o <tmp_path>` (atomic rename to `output_path`, mode `0600`) after
-    /// verifying vault unlock state and consuming a Tier 3 `HandoverExport` approval token bound
-    /// to both recipient and canonical output path. Enforces PQ-only recipients and headers by
-    /// default unless `allow_classical_recipient` is explicitly enabled.
     pub async fn handover_export(
         &self,
         caller_uid: u32,
@@ -6000,7 +5855,6 @@ impl DaemonState {
         let canonical_output = canonicalize_handover_output_path(output_path)
             .map_err(|e| (DecisionCode::Denied, e))?;
 
-        // Check unlock state BEFORE consuming the single-use approval token.
         if self.is_locked() {
             return Err((
                 DecisionCode::BrokerDown,
@@ -6043,8 +5897,6 @@ impl DaemonState {
                     "vault is locked; unlock latchd first".to_owned(),
                 )
             })?;
-            // The neutral view also projects authenticated v1 rows. Preserve the
-            // provider's payload verbatim, including data this daemon cannot decode.
             let metas = store
                 .list_neutral_metadata(None)
                 .map_err(|e| (DecisionCode::BrokerDown, e.to_string()))?;
@@ -6092,8 +5944,6 @@ impl DaemonState {
                 tmp_os.push(format!(".tmp.{rand_suffix}"));
                 let tmp_path = PathBuf::from(tmp_os);
 
-                // Pre-create 0600 temp file so `age -o <tmp_path>` writes ciphertext directly to disk
-                // (never deadlocking on stdout pipe buffers for large vaults).
                 let _precreated = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -6240,12 +6090,9 @@ struct AppliedDynamicPolicy {
     generation: [u8; 32],
     providers: [u8; 32],
     references: HashMap<CapId, access::ReferencePolicy>,
-    // Published grants can outlive the leases spent on env fields.
     runs: HashMap<String, HashSet<CapId>>,
 }
 
-// Compare the same fields when reconciling leases and when continuing a
-// generation across network I/O. Unrelated reloads leave approvals intact.
 fn generation_policy(cfg: &DaemonConfig) -> impl serde::Serialize + PartialEq + '_ {
     (
         cfg.daemon.generate_login_approval_tier,
@@ -6338,8 +6185,6 @@ impl GenerationState {
         self.pending.insert(login.id.clone(), Arc::clone(login));
     }
 
-    // Check both budgets before charging either one. Charge a provider attempt
-    // even on transport failure, since it may already have minted an alias.
     fn check_quota(
         &mut self,
         caller: &GenerationCaller<'_>,
@@ -6411,7 +6256,6 @@ impl GenerationState {
                 *count += 1;
             }
             if let Quota::External(id) = &quota {
-                // Capacity two. A first call leaves the second immediately available.
                 let next = self.next_alias.entry(id.clone()).or_insert(now);
                 *next = (*next).max(now) + ALIAS_INTERVAL;
             }
@@ -6433,9 +6277,6 @@ struct GenerationReservation {
     capture: bool,
 }
 
-// Reservations share the capture lock with lock_vault and revoke_thread.
-// No synchronous guard survives a network call. Dropping the future also
-// releases its reserved slot.
 struct GenerationGuard<'a> {
     state: &'a DaemonState,
     id: String,
@@ -6495,7 +6336,6 @@ struct PendingLogin {
     destination: Option<(String, String)>,
     username: Option<String>,
     email: Option<String>,
-    // GeneratedSecret owns a Zeroizing<String> and redacts its Debug output.
     password: GeneratedSecret,
     expires: Instant,
 }
@@ -6943,8 +6783,6 @@ impl DaemonState {
         let cap_id = CapId::new(format!("{GENERATE_PREFIX}{op}"))
             .map_err(|_| capture_error("invalid generation capability"))?;
         let provider = audit.provider.as_deref().unwrap_or("none");
-        // Bind all the inputs, including capture and identifier choices. Raw
-        // identifiers and templates never enter catalog, audit or lease metadata.
         let encoded = serde_json::to_vec(&(
             caller.uid,
             &audit.origin,
@@ -7043,8 +6881,6 @@ impl DaemonState {
         }
     }
 
-    // Called outside the vault writer lock. After approval, repeat all preflight
-    // checks under the lock before spending the single-use grant.
     async fn wait_generation(
         &self,
         caller: &mut GenerationCaller<'_>,
@@ -7452,8 +7288,6 @@ impl DaemonState {
                     .email = Some(alias);
             }
             scan.check_identifier(&login)?;
-            // From this point on the identifier and password are immutable.
-            // A failed POST can be safely retried with the same generation ID.
             let _reservation = guard.check()?;
             {
                 let mut state = self.generation_state()?;
@@ -7500,8 +7334,6 @@ impl DaemonState {
         self.store_created_item(&item, cfg.effective_vault_backend())
             .map_err(|_| capture_error("cannot store generated login"))?;
         let capture = if login.options.capture {
-            // Even when recovering a lost response, take the value exclusively
-            // from this session's pending generation, never from a vault cipher.
             let summary = captures.insert(
                 login.key.uid,
                 &login.key.session,
@@ -7583,8 +7415,6 @@ impl ProxyAuthorizer for DaemonState {
                 message: Some("vault is locked".to_owned()),
             };
         }
-        // S1: Every proxy request MUST present a valid minted LeaseToken in `x-latch-lease` or
-        // `Proxy-Authorization`, verified via `CapTable::authorize_use` with exact method & URL (S3).
         let Some(raw_token) = ctx.lease_token.as_deref() else {
             return AuthDecision {
                 allowed: false,
@@ -7649,7 +7479,6 @@ impl ProxyAuthorizer for DaemonState {
     }
 
     fn record_event(&self, ctx: &AuthContext, decision: DecisionCode, lease_id: Option<String>) {
-        // S26: Record the authenticated lease's caller UID instead of the daemon's own UID.
         self.append_audit(AuditEvent {
             seq: 0,
             timestamp_unix: Utc::now().timestamp(),
@@ -7807,7 +7636,6 @@ fn extract_secret_value(item: &VaultItem, field_name: Option<&str>) -> Option<St
         .or_else(|| item.notes.clone())
 }
 
-// One field is a pre-composed credential, two are the login and password.
 fn basic_credential(primary: &str, password: Option<&str>) -> SecretString {
     let bytes = Zeroizing::new(match password {
         Some(password) => format!("{primary}:{password}"),
@@ -7882,7 +7710,6 @@ fn build_injection_for_cap(
             };
             let refresh = secret("refresh_token", &["refresh_token"]);
             let access = secret("access_token", &["access_token", "password"]).or_else(|| {
-                // Legacy notes-only credentials have no refresh grant.
                 if refresh.is_none() {
                     secret("access_token", &["notes"])
                 } else {
@@ -8155,8 +7982,6 @@ struct VaultExec<'a> {
     lease: Option<LeaseSummary>,
 }
 
-// An authorized TOTP can be the last use of its lease. It remains cancellable
-// during the wait even though the exhausted lease is no longer listed as active.
 struct PendingTotp {
     session: String,
     cap_id: CapId,
@@ -8211,8 +8036,6 @@ fn vault_exec_policy(
     Ok((kind, tier))
 }
 
-// Keep the labels used for discovery, field selection and signed leases identical.
-// Values borrow the decrypted item and must never survive a prompt or a wait.
 fn vault_exec_fields(item: &VaultItem) -> Vec<(String, &str)> {
     let mut fields = Vec::new();
     if item.cipher_type == 1
@@ -8529,14 +8352,10 @@ fn select_login_fields(
     }
 }
 
-/// How a vault item may reach browser fill, derived from the static capabilities bound to it.
 #[derive(Clone, Copy)]
 enum ItemFillBinding<'a> {
-    /// An explicit browser capability governs this operation.
     Static(&'a CapabilityConfig),
-    /// An item bound to other operations is never available through dynamic fill.
     ServiceCredential,
-    /// Not bound to any static capability: eligible for dynamic vault browser fill.
     Dynamic,
 }
 
@@ -8569,8 +8388,6 @@ fn item_browser_binding<'a>(
         c.vault_item_id.as_deref() == Some(item_id)
             && binding_vault(cfg, c.vault_id.as_deref()) == vault
     };
-    // A dedicated assertion policy takes precedence over legacy browser-fill
-    // policy. It never grants access to the login's text fields.
     if matches!(kind, BrowserFillKind::Passkey)
         && let Some(cap) = cfg
             .capabilities
@@ -8612,7 +8429,7 @@ fn item_matching_origin(
     let mut best: Option<OriginMatch> = None;
     for entry in &login.uris {
         if entry.match_type == Some(5) {
-            continue; // Bitwarden Never
+            continue;
         }
         let Ok(found) = matcher.match_credential_uri(&entry.uri, requested_origin) else {
             continue;
@@ -8620,7 +8437,6 @@ fn item_matching_origin(
         if found.match_kind == OriginMatchKind::Exact {
             return Some(found);
         }
-        // Only Bitwarden's default/domain mode may relax the origin.
         if matches!(entry.match_type, None | Some(0))
             && best
                 .as_ref()
@@ -8694,7 +8510,6 @@ fn dynamic_vault_cap_id(prefix: &str, item_id: &str) -> Result<CapId, PolicyErro
         if suffix.is_empty() {
             suffix.push_str("item");
         }
-        // A separate segment keeps hashed IDs disjoint from all verbatim IDs.
         suffix.push('.');
         suffix.push_str(&hex::encode(&Sha256::digest(item_id.as_bytes())[..8]));
     }
@@ -8747,8 +8562,6 @@ fn is_internal_latch_field(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("latch."))
 }
 
-/// Canonical form of a Bitwarden server URL for identity comparison: lowercase scheme and host,
-/// default port elided, no trailing slash.
 fn normalize_bitwarden_base_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let canonical = url::Url::parse(trimmed)
@@ -8792,9 +8605,6 @@ fn fill_err(
     }
 }
 
-/// Validates and converts `BackupMaterial` into a `BackupKey` (S6).
-/// Rejects empty/missing material and requires either a non-empty passphrase (Argon2id live
-/// parameters: >= 32 MiB, >= 3 iterations) or a 32-byte raw recovery key.
 fn parse_backup_key(material: &BackupMaterial) -> Result<BackupKey, DaemonError> {
     if let Some(raw_b64) = &material.raw_key_b64url {
         let trimmed = raw_b64.trim();
@@ -8831,20 +8641,16 @@ fn parse_backup_key(material: &BackupMaterial) -> Result<BackupKey, DaemonError>
     ))
 }
 
-/// Prunes expired pending approvals to prevent unbounded memory growth (S20).
 fn prune_expired_pending(pending: &mut HashMap<String, PendingApproval>) {
     let now = Utc::now().timestamp();
     pending.retain(|_, entry| {
         if matches!(entry.resolution, PendingResolution::Pending) && entry.expires_at <= now {
             entry.resolve(PendingResolution::Expired);
         }
-        // Retain resolved entries briefly so concurrent waiters can still read the outcome.
         entry.expires_at.saturating_add(60) > now
     });
 }
 
-/// Sends a `session.read_cookies` NDJSON request over `browser_cookie_socket` with strict
-/// connect/read timeouts and 64 KiB line bound (S14).
 async fn query_browser_cookie_socket(
     socket_path: &Path,
     req: &CookieReadRequest,
@@ -9105,7 +8911,6 @@ mod tests {
             _ = state.expire_captures() => return Err("expiry task ended".into()),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
         }
-        // Inspect the store directly so on-demand pruning cannot mask timer failures.
         assert!(
             state
                 .captures

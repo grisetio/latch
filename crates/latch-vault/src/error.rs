@@ -1,7 +1,3 @@
-//! Value-free errors shared by every vault provider.
-//!
-//! No variant ever carries a secret value: messages name vaults, items, fields, and codes only.
-
 use latch_bitwarden::BitwardenError;
 use latch_crypto::CryptoError;
 use latch_platform::PlatformError;

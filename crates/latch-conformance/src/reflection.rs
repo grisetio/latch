@@ -1,5 +1,3 @@
-//! Exercise every registered Rust decoder. Expand tagged unions and flatten
-//! compositions before measuring required keys by removing one field at a time.
 use super::*;
 use crate::schema_validate::Validator;
 use std::collections::BTreeSet;
@@ -179,8 +177,6 @@ fn rust_and_schema_agree_on_every_shape() -> Result {
                         && name != "FillFailureResponse"
                         && name != "ListForOriginResponse"
                     {
-                        // An ack only needs v/id/ok. A toggled failure with extra
-                        // fields can therefore also be a valid success.
                         invalid[&k] = json!(full[&k] == false);
                         assert_eq!(
                             codec(invalid.clone()).is_ok(),

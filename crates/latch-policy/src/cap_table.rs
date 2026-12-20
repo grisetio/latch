@@ -1,6 +1,3 @@
-//! Capability lease table with parent-child attenuation, opaque 256-bit constant-time tokens,
-//! monotonic TTLs, cascading revocation, anti-fatigue cooldowns, and live-activating pending rules.
-
 use crate::error::PolicyError;
 use crate::matcher::path_glob_matches;
 use latch_protocol::{
@@ -17,13 +14,9 @@ use subtle::ConstantTimeEq as _;
 use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Silent cooldown duration after a user denies an approval request.
 pub const DENIAL_COOLDOWN_SECS: u64 = 60;
-/// Number of repeated approvals for the same capability before emitting a promotion suggestion.
 pub const PROMOTION_THRESHOLD: u32 = 3;
 
-/// Monotonic clock returning nanoseconds elapsed since an arbitrary process-local epoch.
-/// Immune to wall-clock adjustments or rollback.
 pub trait MonotonicClock: Send + Sync {
     fn now_nanos(&self) -> u64;
 }
@@ -52,7 +45,6 @@ impl MonotonicClock for SystemMonotonicClock {
     }
 }
 
-/// Deterministic monotonic clock for unit and integration tests.
 #[derive(Clone)]
 pub struct FakeMonotonicClock {
     nanos: Arc<AtomicU64>,
@@ -87,7 +79,6 @@ impl MonotonicClock for FakeMonotonicClock {
     }
 }
 
-/// Opaque 256-bit random capability token. Redacted in `Debug` and zeroized on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct LeaseToken([u8; 32]);
 
@@ -146,7 +137,6 @@ pub struct CatalogRule {
     pub state: PendingState,
     pub default_ttl_secs: u64,
     pub default_max_uses: Option<u32>,
-    /// Upstream authentication for `http` rules; `None` for other verbs.
     pub auth_scheme: Option<AuthScheme>,
 }
 
@@ -167,7 +157,6 @@ impl CatalogRule {
     }
 }
 
-/// Binds a `browser_fill` lease to one form fill of one item on one exact origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserFillBinding {
     pub origin: String,
@@ -175,10 +164,8 @@ pub struct BrowserFillBinding {
     pub nonce: String,
 }
 
-/// Binds an `http` lease to one route of a run grant (static capability or ad-hoc route).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HttpRouteBinding {
-    /// Digest of the full route definition, so any change to the route needs a new lease.
     pub route_digest: String,
     pub upstream_origin: String,
     pub methods: Vec<String>,
@@ -186,20 +173,16 @@ pub struct HttpRouteBinding {
     pub field: String,
 }
 
-/// Binds a `browser_passkey` lease to exactly one WebAuthn assertion. Always single-use: a
-/// signature over one challenge can never authorize a signature over another.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PasskeySignBinding {
     pub origin: String,
     pub rp_id: String,
     pub item_id: String,
     pub credential_id: String,
-    /// Hash of the relying party challenge being signed.
     pub challenge_hash: String,
     pub nonce: String,
 }
 
-/// Binds a `reveal` lease to disclosing one target (for example `item:<id>/<field>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RevealBinding {
     pub kind: String,
@@ -218,14 +201,12 @@ pub struct GenerateBinding {
     pub target: String,
 }
 
-/// Binds a lease to delivering one field of one vault item to a child process.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VaultExecBinding {
     pub item_id: String,
     pub field: String,
 }
 
-/// A lease request may set at most one binding; `mint_lease` rejects more than one.
 #[derive(Clone, Debug)]
 pub struct LeaseRequest {
     pub cap_id: CapId,
@@ -277,9 +258,6 @@ pub enum ApprovalPromptCheck {
     SilentCooldown { remaining_secs: u64 },
 }
 
-/// The single binding a lease row may carry. Holding it as one enum (rather than one `Option`
-/// per kind) makes "at most one binding" structural, so every unbound-only authorize path
-/// rejects every bound lease, including kinds added later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LeaseBinding {
     BrowserFill(BrowserFillBinding),
@@ -292,7 +270,6 @@ enum LeaseBinding {
 }
 
 impl LeaseBinding {
-    /// Moves the request's per-kind binding fields into one, rejecting more than one.
     fn take_from_request(req: &mut LeaseRequest) -> Result<Option<Self>, PolicyError> {
         let mut bindings = req
             .fill_binding
@@ -327,8 +304,6 @@ impl LeaseBinding {
         }
     }
 
-    /// The only verb a lease carrying this binding may be minted for, if the binding is
-    /// verb-specific. Capture, generate, and vault-exec bindings follow their rule's verb.
     const fn required_verb(&self) -> Option<CapVerb> {
         match self {
             Self::BrowserFill(_) => Some(CapVerb::BrowserFill),
@@ -352,7 +327,6 @@ impl LeaseBinding {
     }
 }
 
-/// Checks the verb and use-count invariants a binding imposes on a new lease.
 fn check_binding_invariants(
     verb: CapVerb,
     binding: Option<&LeaseBinding>,
@@ -441,8 +415,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.static_rules.insert(rule.id.clone(), rule);
     }
 
-    /// Registers an ephemeral dynamic browser-fill rule. Refuses to shadow or overwrite
-    /// any existing static declarative rule.
     pub fn register_dynamic_rule(&mut self, rule: CatalogRule) -> Result<(), PolicyError> {
         if self.static_rules.contains_key(&rule.id) {
             return Err(PolicyError::Denied(rule.id));
@@ -463,8 +435,6 @@ impl<C: MonotonicClock> CapTable<C> {
             .collect()
     }
 
-    /// Updates the `approval_tier` of an existing dynamic rule, returning its previous tier.
-    /// Returns `None` if `cap_id` is not a dynamic rule (never modifies static rules).
     pub fn update_dynamic_rule_tier(
         &mut self,
         cap_id: &CapId,
@@ -493,8 +463,6 @@ impl<C: MonotonicClock> CapTable<C> {
             .or_else(|| self.dynamic_rules.get(cap_id))
     }
 
-    /// Replaces static declarative rules while preserving dynamic rules that do not collide
-    /// with any newly loaded static rule.
     pub fn replace_rules(&mut self, rules: Vec<CatalogRule>) {
         self.static_rules.clear();
         for rule in rules {
@@ -503,7 +471,6 @@ impl<C: MonotonicClock> CapTable<C> {
         }
     }
 
-    /// Activates a previously `PendingOnboarding` rule live with zero restart.
     pub fn mark_onboarded(&mut self, cap_id: &CapId) -> Result<(), PolicyError> {
         let rule = self
             .static_rules
@@ -514,7 +481,6 @@ impl<C: MonotonicClock> CapTable<C> {
         Ok(())
     }
 
-    /// Returns static declarative catalog entries only; ephemeral dynamic rules are excluded.
     pub fn catalog(&self) -> Vec<CatalogEntry> {
         self.static_rules
             .values()
@@ -522,7 +488,6 @@ impl<C: MonotonicClock> CapTable<C> {
             .collect()
     }
 
-    /// Checks whether a capability rule is currently callable (detects unknown, pending, or denied).
     pub fn check_rule(&self, cap_id: &CapId, verb: CapVerb) -> Result<&CatalogRule, PolicyError> {
         let rule = self
             .get_rule(cap_id)
@@ -542,8 +507,6 @@ impl<C: MonotonicClock> CapTable<C> {
         Ok(rule)
     }
 
-    /// Records a denial for `(caller_uid, cap_id)` and starts a 60-second monotonic cooldown.
-    /// Keyed by OS-verified `caller_uid` so an agent cannot bypass cooldown by rotating `session_id`.
     pub fn record_denial(&mut self, caller_uid: u32, cap_id: &CapId) {
         let until = self
             .clock
@@ -553,7 +516,6 @@ impl<C: MonotonicClock> CapTable<C> {
             .insert((caller_uid, cap_id.clone()), until);
     }
 
-    /// Checks anti-fatigue cooldown state before prompting the human approver.
     pub fn check_approval_prompt(&self, caller_uid: u32, cap_id: &CapId) -> ApprovalPromptCheck {
         let now = self.clock.now_nanos();
         if let Some(&until) = self
@@ -568,12 +530,10 @@ impl<C: MonotonicClock> CapTable<C> {
         ApprovalPromptCheck::Allowed
     }
 
-    /// Mints a root capability lease after rule & approval validation.
     pub fn mint_lease(&mut self, mut req: LeaseRequest) -> Result<LeaseGrant, PolicyError> {
         let rule = self.check_rule(&req.cap_id, req.verb)?.clone();
         let binding = LeaseBinding::take_from_request(&mut req)?;
         check_binding_invariants(req.verb, binding.as_ref(), req.max_uses)?;
-        // An HTTP route lease defaults to, and may only narrow, the route's own methods.
         if let Some(LeaseBinding::HttpRoute(route)) = &binding
             && !route.methods.is_empty()
         {
@@ -589,7 +549,6 @@ impl<C: MonotonicClock> CapTable<C> {
             return Err(PolicyError::NeedsApproval(req.cap_id));
         }
 
-        // Enforce that requested scope and methods never widen the declarative catalog rule.
         let effective_target = match (&rule.target, req.target_scope) {
             (Some(rule_target), Some(req_target)) => {
                 if !is_scope_attenuation(rule_target, &req_target) {
@@ -675,8 +634,6 @@ impl<C: MonotonicClock> CapTable<C> {
         })
     }
 
-    /// Creates an attenuated child lease from a valid parent token.
-    /// Child TTL, max_uses, and scope can only narrow (never widen) the parent.
     pub fn attenuate_lease(
         &mut self,
         parent_token: &LeaseToken,
@@ -702,7 +659,6 @@ impl<C: MonotonicClock> CapTable<C> {
             return Err(PolicyError::UsesExhausted(parent.lease_id.clone()));
         }
         if matches!(parent.binding, Some(LeaseBinding::PasskeySign(_))) {
-            // A child would carry its own use budget for the same challenge.
             return Err(PolicyError::InvalidAttenuation(
                 "single-use passkey_sign leases cannot be attenuated".to_owned(),
             ));
@@ -788,9 +744,6 @@ impl<C: MonotonicClock> CapTable<C> {
         })
     }
 
-    /// Looks up a token in constant time, verifies rule state, exact capability, exact non-implying
-    /// verb, approved HTTP method, approved target scope, revocation, monotonic expiry, and
-    /// decrements remaining uses.
     pub fn authorize_use(
         &mut self,
         token: &LeaseToken,
@@ -813,7 +766,6 @@ impl<C: MonotonicClock> CapTable<C> {
                 requested: expected_cap_id.clone(),
             });
         }
-        // Re-check live catalog rule (handles pending or denied transitions).
         self.check_rule(&row_cap_id, required_verb)?;
 
         let row = self.leases.get_mut(idx).ok_or(PolicyError::InvalidToken)?;
@@ -850,8 +802,6 @@ impl<C: MonotonicClock> CapTable<C> {
         })
     }
 
-    /// Authorizes one use of `(session_id, cap_id, required_verb)` using an active lease bound
-    /// strictly to `session_id` (empty `session_id` is ALWAYS rejected — no wildcard matching!).
     pub fn authorize_session_capability(
         &mut self,
         session_id: &str,
@@ -922,7 +872,6 @@ impl<C: MonotonicClock> CapTable<C> {
         Err(PolicyError::NeedsApproval(cap_id.clone()))
     }
 
-    /// Authorizes one `BrowserFill` use bound to the exact `(origin, item_id, nonce)` tuple.
     pub fn authorize_browser_fill(
         &mut self,
         session_id: &str,
@@ -983,9 +932,6 @@ impl<C: MonotonicClock> CapTable<C> {
         Err(PolicyError::NeedsApproval(cap_id.clone()))
     }
 
-    /// Authorizes one capture-bound use for `(session_id, cap_id, binding)`, either by explicit
-    /// base64url `lease_token` (constant-time digest lookup) or by searching active leases for
-    /// that exact `(session_id, cap_id, CaptureBinding)` tuple.
     pub fn authorize_capture(
         &mut self,
         session_id: &str,
@@ -997,9 +943,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.authorize_bound(session_id, cap_id, &wanted, lease_token, None, None)
     }
 
-    /// Authorizes one generate-bound use for `(session_id, cap_id, binding)`, either by explicit
-    /// base64url `lease_token` (constant-time digest lookup) or by searching active leases for
-    /// that exact `(session_id, cap_id, GenerateBinding)` tuple.
     pub fn authorize_generate(
         &mut self,
         session_id: &str,
@@ -1011,9 +954,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.authorize_bound(session_id, cap_id, &wanted, lease_token, None, None)
     }
 
-    /// Authorizes one vault-exec use for `(session_id, cap_id, binding)`, either by explicit
-    /// base64url `lease_token` (constant-time digest lookup) or by searching active leases for
-    /// that exact `(session_id, cap_id, VaultExecBinding)` tuple.
     pub fn authorize_vault_exec(
         &mut self,
         session_id: &str,
@@ -1025,8 +965,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.authorize_bound(session_id, cap_id, &wanted, lease_token, None, None)
     }
 
-    /// Authorizes and debits one upstream HTTP request on a run-grant route. `method` and
-    /// `target_url` are checked against the lease's methods and target scope.
     pub fn authorize_http_route(
         &mut self,
         session_id: &str,
@@ -1040,8 +978,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.authorize_bound(session_id, cap_id, &wanted, lease_token, method, target_url)
     }
 
-    /// Authorizes exactly one passkey assertion for the bound challenge. The lease is
-    /// single-use, so a second call for the same binding fails with `UsesExhausted`.
     pub fn authorize_passkey_sign(
         &mut self,
         session_id: &str,
@@ -1053,7 +989,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.authorize_bound(session_id, cap_id, &wanted, lease_token, None, None)
     }
 
-    /// Authorizes one explicit disclosure of the bound reveal target.
     pub fn authorize_reveal(
         &mut self,
         session_id: &str,
@@ -1065,8 +1000,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.authorize_bound(session_id, cap_id, &wanted, lease_token, None, None)
     }
 
-    /// Finds a live, unexhausted lease of `session_id` for this exact route without spending
-    /// a use, so `run_open` can reuse an approval and proxy `CONNECT` can validate a run grant.
     pub fn find_reusable_http_route(
         &self,
         session_id: &str,
@@ -1077,8 +1010,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.find_live_bound(session_id, cap_id, &wanted)
     }
 
-    /// Finds a live, unexhausted reveal lease of `session_id` for this exact target without
-    /// spending a use. Passkey leases deliberately have no such lookup: they are never reused.
     pub fn find_reusable_reveal(
         &self,
         session_id: &str,
@@ -1089,7 +1020,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.find_live_bound(session_id, cap_id, &wanted)
     }
 
-    /// Rule verb for `cap_id`, after checking the rule is callable and matches the binding.
     fn bound_rule_verb(
         &self,
         cap_id: &CapId,
@@ -1142,9 +1072,6 @@ impl<C: MonotonicClock> CapTable<C> {
             }))
     }
 
-    /// Shared token-or-session lookup for leases bound to exactly `wanted`. Leases with no
-    /// binding or any other binding never match; uses are consumed only on success. `method`
-    /// and `target_url` (HTTP routes only) are checked against the lease scope before debiting.
     fn authorize_bound(
         &mut self,
         session_id: &str,
@@ -1276,8 +1203,6 @@ impl<C: MonotonicClock> CapTable<C> {
         Err(PolicyError::NeedsApproval(cap_id.clone()))
     }
 
-    /// Explicit SSH-only capability lookup (OpenSSH `ssh-agent` protocol carries no `session_id`
-    /// header, so SSH leases are scoped to `CapVerb::Ssh` and OS-verified `caller_uid`).
     pub fn authorize_ssh_capability(
         &mut self,
         caller_uid: u32,
@@ -1331,13 +1256,11 @@ impl<C: MonotonicClock> CapTable<C> {
         Err(PolicyError::NeedsApproval(cap_id.clone()))
     }
 
-    /// Revokes a single lease AND cascades revocation to all child/descendant attenuations.
     pub fn revoke_lease(&mut self, lease_id: &str) -> usize {
         let mut to_revoke = HashSet::from([lease_id.to_owned()]);
         self.cascade_revoke(&mut to_revoke)
     }
 
-    /// Instantly revokes every lease belonging to `thread_id` AND all descendant attenuations.
     pub fn revoke_thread(&mut self, thread_id: &str) -> usize {
         let mut to_revoke: HashSet<String> = self
             .leases
@@ -1348,7 +1271,6 @@ impl<C: MonotonicClock> CapTable<C> {
         self.cascade_revoke(&mut to_revoke)
     }
 
-    /// Revokes every lease whose capability matches `pred` AND all descendant attenuations.
     pub fn revoke_leases_for_caps<F: FnMut(&CapId) -> bool>(&mut self, mut pred: F) -> usize {
         let mut to_revoke: HashSet<String> = self
             .leases
@@ -1359,12 +1281,10 @@ impl<C: MonotonicClock> CapTable<C> {
         self.cascade_revoke(&mut to_revoke)
     }
 
-    /// Revokes every lease for `cap_id` AND all descendant attenuations.
     pub fn revoke_leases_for_cap(&mut self, cap_id: &CapId) -> usize {
         self.revoke_leases_for_caps(|id| id == cap_id)
     }
 
-    /// Revokes every lease bound to `capture_id` AND all descendant attenuations.
     pub fn revoke_leases_for_capture(&mut self, capture_id: &str) -> usize {
         let mut to_revoke: HashSet<String> = self
             .leases
@@ -1377,15 +1297,12 @@ impl<C: MonotonicClock> CapTable<C> {
         self.cascade_revoke(&mut to_revoke)
     }
 
-    /// Revokes every lease currently backed by a dynamic rule AND all descendant attenuations.
-    /// Call before `clear_dynamic_rules()` when tearing down dynamic fill rules.
     pub fn revoke_dynamic_leases(&mut self) -> usize {
         let dynamic_ids: HashSet<CapId> = self.dynamic_rules.keys().cloned().collect();
         self.revoke_leases_for_caps(|id| dynamic_ids.contains(id))
     }
 
     fn cascade_revoke(&mut self, to_revoke: &mut HashSet<String>) -> usize {
-        // Fixed-point expansion over parent -> child edges.
         loop {
             let mut added = false;
             for row in &self.leases {
@@ -1410,9 +1327,6 @@ impl<C: MonotonicClock> CapTable<C> {
         newly_revoked
     }
 
-    /// Drops revoked and expired rows immediately, and drops exhausted rows only once
-    /// no remaining row references them as `parent_lease_id`, so cascading `revoke_thread`
-    /// never orphans live descendants of an exhausted parent or root.
     fn prune_dead_leases(&mut self, now: u64) {
         self.leases
             .retain(|r| !r.revoked && now < r.expires_at_nanos);
@@ -1432,8 +1346,6 @@ impl<C: MonotonicClock> CapTable<C> {
         }
     }
 
-    /// Wipes all active leases, token digests, and ephemeral dynamic rules immediately
-    /// when the vault locks.
     pub fn wipe_on_lock(&mut self) -> usize {
         let count = self.leases.len();
         for row in &mut self.leases {
@@ -1454,7 +1366,6 @@ impl<C: MonotonicClock> CapTable<C> {
             .collect()
     }
 
-    /// Constant-time scan over all lease rows so lookup timing does not leak matching position.
     fn find_lease_index_ct(&self, token: &LeaseToken) -> Result<usize, PolicyError> {
         let target = token.digest();
         let mut matched: Option<usize> = None;
@@ -1506,7 +1417,6 @@ fn enforce_lease_scope_and_method(
     Ok(())
 }
 
-/// Checks that every method in `child_methods` is allowed by `parent_methods` (case-insensitive).
 pub fn are_methods_attenuation(parent_methods: &[String], child_methods: &[String]) -> bool {
     if child_methods.is_empty() {
         return false;
@@ -1516,7 +1426,6 @@ pub fn are_methods_attenuation(parent_methods: &[String], child_methods: &[Strin
         .all(|cm| !cm.is_empty() && parent_methods.iter().any(|pm| pm.eq_ignore_ascii_case(cm)))
 }
 
-/// Checks whether a concrete `target_url` falls within an approved `scope` pattern.
 pub fn target_matches_scope(scope: &str, target_url: &str) -> bool {
     if scope == target_url {
         return true;
@@ -1543,7 +1452,6 @@ pub fn target_matches_scope(scope: &str, target_url: &str) -> bool {
         }
         return path_glob_matches(scope_u.path(), target_u.path());
     }
-    // Bare hostname scope (no scheme, no slash)
     if !scope.contains("://")
         && !scope.contains('/')
         && let Ok(target_u) = Url::parse(target_url)
@@ -1555,7 +1463,6 @@ pub fn target_matches_scope(scope: &str, target_url: &str) -> bool {
     is_scope_attenuation(scope, target_url)
 }
 
-/// Checks that `child_scope` is equal to or a strict narrowing of `parent_scope`.
 pub fn is_scope_attenuation(parent_scope: &str, child_scope: &str) -> bool {
     if parent_scope == child_scope {
         return true;
@@ -1642,7 +1549,6 @@ mod tests {
         )?);
 
         let cap_id = CapId::new("cf.dns.write")?;
-        // Missing approval must fail with NeedsApproval
         let no_approval = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -1689,7 +1595,6 @@ mod tests {
             Some(grant.token.clone())
         );
 
-        // S3 regression: GET-only approved lease MUST be rejected on POST!
         assert!(matches!(
             table.authorize_use(
                 &grant.token,
@@ -1701,7 +1606,6 @@ mod tests {
             Err(PolicyError::MethodNotAllowed(_))
         ));
 
-        // S3 regression: target outside approved scope MUST be rejected!
         assert!(matches!(
             table.authorize_use(
                 &grant.token,
@@ -1713,19 +1617,16 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // S1 regression: empty session_id wildcard MUST be rejected!
         assert!(matches!(
             table.authorize_session_capability("", &cap_id, CapVerb::Http, None, None),
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // Non-implying verb check: HttpProxy does NOT grant Reveal
         assert!(matches!(
             table.authorize_use(&grant.token, &cap_id, CapVerb::Reveal, None, None),
             Err(PolicyError::VerbMismatch { .. })
         ));
 
-        // Use 1 & Use 2 succeed, Use 3 exhausts max_uses
         let u1 = table.authorize_use(
             &grant.token,
             &cap_id,
@@ -1754,7 +1655,6 @@ mod tests {
             Err(PolicyError::UsesExhausted(_))
         ));
 
-        // Monotonic TTL expiration
         let grant2 = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -1800,7 +1700,6 @@ mod tests {
             ApprovalTier::Auto,
         )?);
 
-        // Attempting to widen declarative rule methods or target fails at mint time
         assert!(matches!(
             table.mint_lease(LeaseRequest {
                 cap_id: cap_id.clone(),
@@ -1844,7 +1743,6 @@ mod tests {
             approved_by_key_id: None,
         })?;
 
-        // Attempting to widen TTL or uses or scope fails
         assert!(
             table
                 .attenuate_lease(&parent.token, 600, Some(5), None, None)
@@ -1867,7 +1765,6 @@ mod tests {
                 .is_err()
         );
 
-        // Narrower child & grandchild succeed
         let child = table.attenuate_lease(
             &parent.token,
             120,
@@ -1883,7 +1780,6 @@ mod tests {
             Some("thread-grandchild".to_owned()),
         )?;
 
-        // Revoking the parent thread cascades to child and grandchild even on different thread IDs!
         let revoked_count = table.revoke_thread("thread-parent");
         assert_eq!(revoked_count, 3);
         assert!(matches!(
@@ -1899,7 +1795,6 @@ mod tests {
             Err(PolicyError::LeaseRevoked(_))
         ));
 
-        // Wipe on lock clears everything
         let fresh = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -1941,7 +1836,6 @@ mod tests {
             ApprovalTier::SignedApproval,
         )?);
 
-        // Case 1: exhausted intermediate child with live grandchild on another thread
         let parent = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -2002,7 +1896,6 @@ mod tests {
             Err(PolicyError::LeaseRevoked(_))
         ));
 
-        // Case 2: exhausted root lease on thread-parent-2 with live child on thread-child-2
         let root = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -2064,7 +1957,6 @@ mod tests {
         let mut table = CapTable::with_clock(clock.clone());
         let cap = CapId::new("stripe.billing.read")?;
 
-        // Pending rule returns PendingOnboarding until marked onboarded live
         table.register_rule(sample_rule(
             "stripe.billing.read",
             CapVerb::Http,
@@ -2078,7 +1970,6 @@ mod tests {
         table.mark_onboarded(&cap)?;
         assert!(table.check_rule(&cap, CapVerb::Http).is_ok());
 
-        // 60-second silent cooldown after denial keyed by OS caller UID (S20)
         assert_eq!(
             table.check_approval_prompt(502, &cap),
             ApprovalPromptCheck::Allowed
@@ -2088,7 +1979,6 @@ mod tests {
             table.check_approval_prompt(502, &cap),
             ApprovalPromptCheck::SilentCooldown { remaining_secs: 60 }
         ));
-        // Different UID is unaffected
         assert_eq!(
             table.check_approval_prompt(503, &cap),
             ApprovalPromptCheck::Allowed
@@ -2104,7 +1994,6 @@ mod tests {
             ApprovalPromptCheck::Allowed
         );
 
-        // 3x repeat approval emits PolicyPromotionSuggestion on the 3rd approval
         for i in 1..=3u32 {
             let grant = table.mint_lease(LeaseRequest {
                 cap_id: cap.clone(),
@@ -2181,7 +2070,6 @@ mod tests {
             approved_by_key_id: Some("doBaY6aYDBgHVCShPzJ3LQ".to_owned()),
         })?;
 
-        // Wrong origin, wrong nonce, or wrong item_id must NOT consume the bound lease!
         let wrong_origin = BrowserFillBinding {
             origin: "https://evil.example.com".to_owned(),
             ..binding.clone()
@@ -2207,7 +2095,6 @@ mod tests {
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // Exact binding succeeds once, then exhausts
         let ok = table.authorize_browser_fill("sess-fill", &cap, &binding)?;
         assert_eq!(ok.summary.remaining_uses, Some(0));
         assert!(matches!(
@@ -2256,7 +2143,6 @@ mod tests {
         table.register_dynamic_rule(dyn_keep.clone())?;
         table.register_dynamic_rule(dyn_shadowed.clone())?;
 
-        // Dynamic rules are queryable and callable, but NEVER appear in catalog()
         assert!(table.is_dynamic_rule(&dyn_keep.id));
         assert!(table.is_dynamic_rule(&dyn_shadowed.id));
         assert!(!table.is_dynamic_rule(&CapId::new("cf.dns.read")?));
@@ -2270,8 +2156,6 @@ mod tests {
             .collect();
         assert_eq!(catalog_ids, vec!["cf.dns.read".to_owned()]);
 
-        // replace_rules replaces ONLY static rules, preserves non-colliding dynamic rules,
-        // and drops any dynamic rule shadowed by a newly loaded static rule.
         let static_b = sample_rule(
             "gh.repo.read",
             CapVerb::Http,
@@ -2294,11 +2178,9 @@ mod tests {
             ]
         );
 
-        // Non-colliding dynamic rule survived reload and still stays out of catalog()
         assert!(table.is_dynamic_rule(&dyn_keep.id));
         assert_eq!(table.get_rule(&dyn_keep.id), Some(&dyn_keep));
 
-        // Colliding dynamic rule was dropped in favor of the static rule
         assert!(!table.is_dynamic_rule(&static_shadow.id));
         assert_eq!(table.get_rule(&static_shadow.id), Some(&static_shadow));
         assert!(matches!(
@@ -2321,7 +2203,6 @@ mod tests {
         let res = table.register_dynamic_rule(attempted_dynamic);
         assert_eq!(res, Err(PolicyError::Denied(static_deny.id.clone())));
 
-        // Static Deny rule remains authoritative and is not dynamic
         assert!(!table.is_dynamic_rule(&static_deny.id));
         assert_eq!(table.get_rule(&static_deny.id), Some(&static_deny));
         assert!(matches!(
@@ -2423,7 +2304,6 @@ mod tests {
             approved_by_key_id: None,
         })?;
 
-        // Prune dyn_a and revoke its leases (parent + attenuated child)
         table.retain_dynamic_rules(|id, _| id != &dyn_a.id);
         assert!(!table.is_dynamic_rule(&dyn_a.id));
         assert!(table.is_dynamic_rule(&dyn_b.id));
@@ -2433,7 +2313,6 @@ mod tests {
             Err(PolicyError::UnknownCapability(_))
         ));
 
-        // Revoke remaining dynamic leases and clear dynamic rules; static lease stays active
         assert_eq!(table.revoke_dynamic_leases(), 1);
         table.clear_dynamic_rules();
         assert!(!table.is_dynamic_rule(&dyn_b.id));
@@ -2453,14 +2332,12 @@ mod tests {
                 .is_ok()
         );
 
-        // Re-registering dyn_b after revocation must NOT revive the previously revoked lease
         table.register_dynamic_rule(dyn_b.clone())?;
         assert!(matches!(
             table.authorize_browser_fill("s-b", &dyn_b.id, &binding_b),
             Err(PolicyError::LeaseRevoked(_))
         ));
 
-        // wipe_on_lock wipes leases AND clears dynamic rules while keeping static rules
         assert!(table.wipe_on_lock() >= 1);
         assert!(!table.is_dynamic_rule(&dyn_b.id));
         assert!(table.get_rule(&dyn_b.id).is_none());
@@ -2534,7 +2411,6 @@ mod tests {
         };
         let pk_binding = passkey_binding("hash-a");
 
-        // A passkey binding cannot ride on a browser_fill lease, nor a fill binding on a passkey one.
         assert!(matches!(
             table.mint_lease(LeaseRequest {
                 passkey_binding: Some(pk_binding.clone()),
@@ -2549,7 +2425,6 @@ mod tests {
             }),
             Err(PolicyError::VerbMismatch { .. })
         ));
-        // Holding browser_fill never implies browser_passkey on the same rule.
         assert!(matches!(
             table.mint_lease(LeaseRequest {
                 passkey_binding: Some(pk_binding.clone()),
@@ -2567,7 +2442,6 @@ mod tests {
             ..bare_request(&passkey_cap, CapVerb::BrowserPasskey, "sess-1")
         })?;
 
-        // Cross-verb authorization fails without consuming either lease.
         assert!(matches!(
             table.authorize_browser_fill("sess-1", &passkey_cap, &fill_binding),
             Err(PolicyError::VerbMismatch { .. })
@@ -2600,7 +2474,6 @@ mod tests {
         table.register_dynamic_rule(passkey_rule("latch.browser_passkey.example")?)?;
         let binding = passkey_binding("hash-a");
 
-        // Only max_uses = 1 is accepted, and an unbound passkey lease is never minted.
         for max_uses in [None, Some(0), Some(2)] {
             assert!(matches!(
                 table.mint_lease(LeaseRequest {
@@ -2621,12 +2494,10 @@ mod tests {
             ..bare_request(&cap, CapVerb::BrowserPasskey, "sess-1")
         })?;
 
-        // Not attenuable: a child would get its own budget for the same challenge.
         assert!(matches!(
             table.attenuate_lease(&grant.token, 30, Some(1), None, None),
             Err(PolicyError::InvalidAttenuation(_))
         ));
-        // Unbound authorize paths never accept it.
         assert!(matches!(
             table.authorize_use(&grant.token, &cap, CapVerb::BrowserPasskey, None, None),
             Err(PolicyError::ScopeMismatch { .. })
@@ -2636,7 +2507,6 @@ mod tests {
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // Another challenge, origin, rp_id, credential, or session never matches.
         for other in [
             passkey_binding("hash-b"),
             PasskeySignBinding {
@@ -2667,7 +2537,6 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // Exactly one signature, then the lease is spent.
         let ok = table.authorize_passkey_sign("sess-1", &cap, &binding, Some(&token))?;
         assert_eq!(ok.summary.remaining_uses, Some(0));
         assert!(matches!(
@@ -2718,7 +2587,6 @@ mod tests {
         table.register_rule(rule);
         let binding = route_binding();
 
-        // Requested methods may only narrow the route's methods.
         assert!(matches!(
             table.mint_lease(LeaseRequest {
                 http_route_binding: Some(binding.clone()),
@@ -2727,7 +2595,6 @@ mod tests {
             }),
             Err(PolicyError::InvalidAttenuation(_))
         ));
-        // Only `http` leases may carry a route binding.
         assert!(matches!(
             table.mint_lease(LeaseRequest {
                 http_route_binding: Some(binding.clone()),
@@ -2747,7 +2614,6 @@ mod tests {
             ..bare_request(&cap, CapVerb::Http, "sess-1")
         })?;
 
-        // CONNECT-style validation finds the lease without spending a use.
         for _ in 0..3 {
             let found = table
                 .find_reusable_http_route("sess-1", &cap, &binding)?
@@ -2775,8 +2641,6 @@ mod tests {
                 .is_none()
         );
 
-        // Methods default to the route's; a disallowed method or out-of-scope URL is refused
-        // without spending a use.
         let url = "https://api.openai.com/v1/chat/completions";
         assert!(matches!(
             table.authorize_http_route("sess-1", &cap, &binding, None, Some("GET"), Some(url)),
@@ -2832,7 +2696,6 @@ mod tests {
                 .is_none()
         );
 
-        // Route leases never satisfy unbound HTTP authorization.
         assert!(matches!(
             table.authorize_session_capability(
                 "sess-1",
@@ -2844,7 +2707,6 @@ mod tests {
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // find_reusable surfaces rule state changes as errors.
         table.replace_rules(vec![CatalogRule {
             approval_tier: ApprovalTier::Deny,
             ..http_route_rule("run.openai")?
@@ -2927,8 +2789,6 @@ mod tests {
 
     #[test]
     fn dynamic_rules_are_prefix_agnostic() -> TestResult {
-        // The table treats ids opaquely: a third-party prefix behaves exactly like a
-        // `latch.` one, and static rules still win over dynamic ones.
         let mut table = CapTable::with_clock(FakeMonotonicClock::new());
         let foreign = dynamic_fill_rule("example-vendor.vault.item", ApprovalTier::Auto)?;
         let neutral = dynamic_fill_rule("latch.browser_fill.neutral", ApprovalTier::Auto)?;
@@ -3015,7 +2875,6 @@ mod tests {
         })?;
         let tok_str = grant.token.to_b64url();
 
-        // Mismatched action (exec:stdin vs exec:env:TOKEN) must fail without consuming uses
         let wrong_action = CaptureBinding {
             capture_id: "cap-001".to_owned(),
             action: "exec:env:TOKEN".to_owned(),
@@ -3029,7 +2888,6 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // Mismatched capture_id must fail without consuming uses
         let wrong_capture = CaptureBinding {
             capture_id: "cap-002".to_owned(),
             action: "exec:stdin".to_owned(),
@@ -3043,7 +2901,6 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // Mismatched or empty session_id must fail without consuming uses
         assert!(matches!(
             table.authorize_capture("sess-other", &cap, &binding, None),
             Err(PolicyError::NeedsApproval(_))
@@ -3061,7 +2918,6 @@ mod tests {
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // Mismatched cap_id and malformed token must fail
         assert!(matches!(
             table.authorize_capture("sess-1", &other_cap, &binding, Some(&tok_str)),
             Err(PolicyError::CapabilityMismatch { .. })
@@ -3071,7 +2927,6 @@ mod tests {
             Err(PolicyError::InvalidToken)
         ));
 
-        // Use 1 via session lookup, Use 2 via explicit lease token, Use 3 exhausts
         let auth_session = table.authorize_capture("sess-1", &cap, &binding, None)?;
         assert_eq!(auth_session.summary.remaining_uses, Some(1));
         assert_eq!(auth_session.session_id, "sess-1");
@@ -3088,7 +2943,6 @@ mod tests {
             Err(PolicyError::UsesExhausted(_))
         ));
 
-        // Expiry check for both session lookup and explicit lease token
         let expiring = table.mint_lease(LeaseRequest {
             cap_id: cap.clone(),
             verb: CapVerb::Exec,
@@ -3144,7 +2998,6 @@ mod tests {
             nonce: "nonce-1".to_owned(),
         };
 
-        // 1. Regular unbound lease MUST NOT authorize capture
         let regular_grant = table.mint_lease(LeaseRequest {
             cap_id: exec_cap.clone(),
             verb: CapVerb::Exec,
@@ -3179,7 +3032,6 @@ mod tests {
                 .is_ok()
         );
 
-        // 2. Capture-bound lease MUST NOT authorize generic use or session capability
         let capture_grant = table.mint_lease(LeaseRequest {
             cap_id: exec_cap.clone(),
             verb: CapVerb::Exec,
@@ -3207,7 +3059,6 @@ mod tests {
             table.authorize_session_capability("sess-cap", &exec_cap, CapVerb::Exec, None, None,),
             Err(PolicyError::NeedsApproval(_))
         ));
-        // Still intact for authorize_capture
         assert_eq!(
             table
                 .authorize_capture("sess-cap", &exec_cap, &capture_binding, None)?
@@ -3216,7 +3067,6 @@ mod tests {
             Some(0)
         );
 
-        // 3. Browser-fill lease MUST NOT authorize generic use or capture
         let fill_grant = table.mint_lease(LeaseRequest {
             cap_id: fill_cap.clone(),
             verb: CapVerb::BrowserFill,
@@ -3263,8 +3113,6 @@ mod tests {
             Some(0)
         );
 
-        // 4. Multi-binding lease MUST be rejected at mint time, and a capture-bound lease on
-        // a BrowserFill rule MUST be rejected by authorize_browser_fill.
         assert!(matches!(
             table.mint_lease(LeaseRequest {
                 cap_id: fill_cap.clone(),
@@ -3465,7 +3313,6 @@ mod tests {
             Err(PolicyError::LeaseRevoked(_))
         ));
 
-        // Unrelated capture and unbound leases remain usable
         assert!(
             table
                 .authorize_capture(
@@ -3505,7 +3352,6 @@ mod tests {
 
         assert_eq!(table.dynamic_rule_ids(), vec![dyn_a.clone(), dyn_b.clone()]);
 
-        // Tightening a dynamic rule returns its previous tier and leaves other dynamic rules intact
         assert_eq!(
             table.update_dynamic_rule_tier(&dyn_a, ApprovalTier::SignedApproval),
             Some(ApprovalTier::Auto)
@@ -3519,7 +3365,6 @@ mod tests {
             Some(ApprovalTier::SignedApproval)
         );
 
-        // Updating to Deny blocks check_rule and authorize_capture immediately
         assert_eq!(
             table.update_dynamic_rule_tier(&dyn_a, ApprovalTier::Deny),
             Some(ApprovalTier::SignedApproval)
@@ -3537,7 +3382,6 @@ mod tests {
             Err(PolicyError::Denied(_))
         ));
 
-        // Static rules and unknown IDs are never modified
         assert_eq!(
             table.update_dynamic_rule_tier(&static_cap, ApprovalTier::Deny),
             None
@@ -3611,7 +3455,6 @@ mod tests {
         let encoded = serde_json::to_string(&binding)?;
         assert_eq!(serde_json::from_str::<GenerateBinding>(&encoded)?, binding);
 
-        // Rule state checks
         assert!(matches!(
             table.authorize_generate("sess-1", &unknown_cap, &binding, None),
             Err(PolicyError::UnknownCapability(_))
@@ -3646,7 +3489,6 @@ mod tests {
         })?;
         let tok_str = grant.token.to_b64url();
 
-        // Mismatched operation must fail without consuming uses
         let wrong_op = GenerateBinding {
             operation: "password".to_owned(),
             target: "github-deploy".to_owned(),
@@ -3660,7 +3502,6 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // Mismatched target must fail without consuming uses
         let wrong_target = GenerateBinding {
             operation: "ssh_keygen".to_owned(),
             target: "prod-bastion".to_owned(),
@@ -3674,7 +3515,6 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // Mismatched or empty session_id must fail without consuming uses
         assert!(matches!(
             table.authorize_generate("sess-other", &cap, &binding, None),
             Err(PolicyError::NeedsApproval(_))
@@ -3692,7 +3532,6 @@ mod tests {
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // Mismatched cap_id and malformed token must fail
         assert!(matches!(
             table.authorize_generate("sess-1", &other_cap, &binding, Some(&tok_str)),
             Err(PolicyError::CapabilityMismatch { .. })
@@ -3702,7 +3541,6 @@ mod tests {
             Err(PolicyError::InvalidToken)
         ));
 
-        // Attenuated child preserves generate_binding
         let child = table.attenuate_lease(
             &grant.token,
             30,
@@ -3723,7 +3561,6 @@ mod tests {
             Err(PolicyError::UsesExhausted(_))
         ));
 
-        // Use 1 via session lookup, Use 2 via explicit lease token, Use 3 exhausts
         let auth_session = table.authorize_generate("sess-1", &cap, &binding, None)?;
         assert_eq!(auth_session.summary.remaining_uses, Some(1));
         assert_eq!(auth_session.session_id, "sess-1");
@@ -3740,7 +3577,6 @@ mod tests {
             Err(PolicyError::UsesExhausted(_))
         ));
 
-        // Expiry check for both session lookup and explicit lease token
         let expiring = table.mint_lease(LeaseRequest {
             cap_id: cap.clone(),
             verb: CapVerb::Discover,
@@ -3771,7 +3607,6 @@ mod tests {
             Err(PolicyError::LeaseExpired(_))
         ));
 
-        // Revocation check for both session lookup and explicit lease token
         let revocable = table.mint_lease(LeaseRequest {
             cap_id: cap.clone(),
             verb: CapVerb::Discover,
@@ -3844,8 +3679,6 @@ mod tests {
             nonce: "nonce-1".to_owned(),
         };
 
-        // 1. Generate-bound lease MUST NOT authorize authorize_use, authorize_session_capability,
-        // authorize_capture, authorize_browser_fill, or authorize_ssh_capability
         let gen_exec_grant = table.mint_lease(LeaseRequest {
             cap_id: exec_cap.clone(),
             verb: CapVerb::Exec,
@@ -3893,7 +3726,6 @@ mod tests {
             ),
             Err(PolicyError::ScopeMismatch { .. })
         ));
-        // Still intact for authorize_generate
         assert_eq!(
             table
                 .authorize_generate("sess-gen-exec", &exec_cap, &generate_binding, None)?
@@ -3974,7 +3806,6 @@ mod tests {
             Some(0)
         );
 
-        // 2. Unbound regular lease MUST NOT authorize generate
         let regular_grant = table.mint_lease(LeaseRequest {
             cap_id: exec_cap.clone(),
             verb: CapVerb::Exec,
@@ -4009,7 +3840,6 @@ mod tests {
                 .is_ok()
         );
 
-        // 3. Browser-fill lease MUST NOT authorize generate
         let fill_grant = table.mint_lease(LeaseRequest {
             cap_id: fill_cap.clone(),
             verb: CapVerb::BrowserFill,
@@ -4039,7 +3869,6 @@ mod tests {
             Err(PolicyError::ScopeMismatch { .. })
         ));
 
-        // 4. Capture-bound lease MUST NOT authorize generate
         let capture_grant = table.mint_lease(LeaseRequest {
             cap_id: exec_cap.clone(),
             verb: CapVerb::Exec,
@@ -4099,7 +3928,6 @@ mod tests {
             field: "password".to_owned(),
         };
 
-        // Every subset of the four binding kinds with two or more members.
         let mut rejected = 0usize;
         for mask in 0u8..16 {
             if mask.count_ones() < 2 {
@@ -4220,7 +4048,6 @@ mod tests {
         let encoded = serde_json::to_string(&binding)?;
         assert_eq!(serde_json::from_str::<VaultExecBinding>(&encoded)?, binding);
 
-        // Rule state checks come before any lease lookup.
         assert!(matches!(
             table.authorize_vault_exec("sess-1", &unknown_cap, &binding, None),
             Err(PolicyError::UnknownCapability(_))
@@ -4234,7 +4061,6 @@ mod tests {
             Err(PolicyError::Denied(_))
         ));
 
-        // SignedApproval rules refuse a vault-exec lease without an approving key.
         let mut unapproved = vault_exec_request(&cap, "sess-1", &binding, 60);
         unapproved.approved_by_key_id = None;
         assert!(matches!(
@@ -4245,7 +4071,6 @@ mod tests {
         let grant = table.mint_lease(vault_exec_request(&cap, "sess-1", &binding, 60))?;
         let tok_str = grant.token.to_b64url();
 
-        // A different field or a different item must fail without consuming uses.
         let wrong_field = VaultExecBinding {
             item_id: "item-gh".to_owned(),
             field: "totp".to_owned(),
@@ -4265,7 +4090,6 @@ mod tests {
             ));
         }
 
-        // A mismatched or empty session must fail without consuming uses.
         assert!(matches!(
             table.authorize_vault_exec("sess-other", &cap, &binding, None),
             Err(PolicyError::NeedsApproval(_))
@@ -4283,7 +4107,6 @@ mod tests {
             Err(PolicyError::NeedsApproval(_))
         ));
 
-        // A mismatched cap_id or a malformed token must fail.
         assert!(matches!(
             table.authorize_vault_exec("sess-1", &other_cap, &binding, Some(&tok_str)),
             Err(PolicyError::CapabilityMismatch { .. })
@@ -4293,7 +4116,6 @@ mod tests {
             Err(PolicyError::InvalidToken)
         ));
 
-        // An attenuated child keeps the vault-exec binding and nothing wider.
         let child = table.attenuate_lease(
             &grant.token,
             30,
@@ -4322,8 +4144,6 @@ mod tests {
             Err(PolicyError::UsesExhausted(_))
         ));
 
-        // Use 1 via session lookup, use 2 via explicit token, use 3 exhausts. The failed
-        // attempts above consumed nothing.
         let auth_session = table.authorize_vault_exec("sess-1", &cap, &binding, None)?;
         assert_eq!(auth_session.summary.remaining_uses, Some(1));
         assert_eq!(auth_session.session_id, "sess-1");
@@ -4338,7 +4158,6 @@ mod tests {
             Err(PolicyError::UsesExhausted(_))
         ));
 
-        // Expiry, for both session lookup and explicit token.
         let expiring = table.mint_lease(vault_exec_request(&cap, "sess-exp", &binding, 30))?;
         let exp_tok = expiring.token.to_b64url();
         clock.advance_secs(30);
@@ -4351,7 +4170,6 @@ mod tests {
             Err(PolicyError::LeaseExpired(_))
         ));
 
-        // Revocation, for both session lookup and explicit token.
         let revocable = table.mint_lease(vault_exec_request(&cap, "sess-rev", &binding, 60))?;
         let rev_tok = revocable.token.to_b64url();
         assert_eq!(table.revoke_lease(&revocable.lease_id), 1);
@@ -4447,7 +4265,6 @@ mod tests {
             table.mint_lease(req)
         };
 
-        // 1. A vault-exec lease authorizes nothing except authorize_vault_exec.
         let vault_grant = mint(
             &mut table,
             &exec_cap,
@@ -4480,7 +4297,6 @@ mod tests {
             table.authorize_generate("sess-vault", &exec_cap, &generate_binding, Some(&vault_tok)),
             Err(PolicyError::ScopeMismatch { .. })
         ));
-        // None of the rejected attempts consumed the single use.
         assert_eq!(
             table
                 .authorize_vault_exec("sess-vault", &exec_cap, &vault_binding, None)?
@@ -4533,7 +4349,6 @@ mod tests {
                 .is_ok()
         );
 
-        // 2. No other lease kind authorizes vault exec, by session lookup or by token.
         let others = [
             ("sess-reg", exec_cap.clone(), CapVerb::Exec, None),
             (
@@ -4571,7 +4386,6 @@ mod tests {
                 Err(PolicyError::ScopeMismatch { .. })
             ));
         }
-        // The unbound lease still works for its own path after the rejected attempts.
         assert!(
             table
                 .authorize_session_capability("sess-reg", &exec_cap, CapVerb::Exec, None, None)

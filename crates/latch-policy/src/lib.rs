@@ -1,5 +1,3 @@
-//! Capability lease management, strict HTTP/origin policy matchers, and hash-chained audit logging.
-
 pub mod audit;
 pub mod cap_table;
 pub mod error;

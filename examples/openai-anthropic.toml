@@ -1,7 +1,3 @@
-# OpenAI and Anthropic HTTP proxy configuration.
-# Supports both base-URL reverse proxy mode (`latch run openai.api -- ...`)
-# and forward HTTPS MITM mode (`latch run --proxy anthropic.api -- ...`).
-
 config_version = 2
 
 [vault]

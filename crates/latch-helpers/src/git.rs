@@ -1,5 +1,3 @@
-//! Standard Git credential helper (`git-credential(1)`) backed by `latchd`'s `agent.sock`.
-
 use crate::client::{
     APPROVAL_READ_HEADROOM_SECS, ClientError, DEFAULT_WAIT_TIMEOUT_SECS, allow_loopback_http,
     is_loopback_host, resolve_agent_socket, resolve_session_id, send_agent_request_with_timeout,
@@ -14,13 +12,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// Upper bound for stdin read from Git (`git-credential(1)` payloads are a few hundred bytes).
 const MAX_GIT_STDIN_BYTES: usize = 64 * 1024;
 
-/// Default username emitted when the broker returns a token without a username.
 pub const DEFAULT_GIT_USERNAME: &str = "x-access-token";
 
-/// Parsed `git-credential(1)` attribute block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitCredentialInput {
     pub protocol: String,
@@ -29,7 +24,6 @@ pub struct GitCredentialInput {
     pub username: Option<String>,
 }
 
-/// Errors produced by `git-credential-latch`. Never embeds secret material.
 #[derive(Debug)]
 pub enum GitHelperError {
     InvalidInput(String),
@@ -41,7 +35,6 @@ pub enum GitHelperError {
 }
 
 impl GitHelperError {
-    /// Formats a concise `latch:` diagnostic safe for stderr (never contains secrets).
     pub fn to_latch_diagnostic(&self) -> String {
         match self {
             Self::InvalidInput(msg) => format!("latch: invalid git credential input: {msg}"),
@@ -104,8 +97,6 @@ fn validate_host_chars(host: &str) -> Result<(), GitHelperError> {
     Ok(())
 }
 
-/// Parses a `git-credential(1)` `key=value\n` input block until a blank line or EOF.
-/// Rejects `\r` and `\0` anywhere in the input to prevent credential smuggling.
 pub fn parse_git_input<R: Read>(reader: R) -> Result<GitCredentialInput, GitHelperError> {
     let mut raw = Zeroizing::new(Vec::new());
     let mut limited = reader.take((MAX_GIT_STDIN_BYTES + 1) as u64);
@@ -120,7 +111,6 @@ pub fn parse_git_input<R: Read>(reader: R) -> Result<GitCredentialInput, GitHelp
     parse_git_input_str(text)
 }
 
-/// Pure string parser for `git-credential(1)` `key=value\n` lines.
 pub fn parse_git_input_str(text: &str) -> Result<GitCredentialInput, GitHelperError> {
     if text.contains('\r') {
         return Err(GitHelperError::InjectionDetected("input"));
@@ -164,10 +154,7 @@ pub fn parse_git_input_str(text: &str) -> Result<GitCredentialInput, GitHelperEr
                     username = Some(value.to_owned());
                 }
             }
-            _ => {
-                // Ignore other standard git-credential attributes (e.g., capability[], wwwauth[],
-                // password, password_expiry_utc, state[]) safely.
-            }
+            _ => {}
         }
     }
 
@@ -186,7 +173,6 @@ pub fn parse_git_input_str(text: &str) -> Result<GitCredentialInput, GitHelperEr
     })
 }
 
-/// Validates a constructed `GitCredentialInput` for newline/control injection and authority safety.
 pub fn validate_git_input(
     input: &GitCredentialInput,
 ) -> Result<GitCredentialInput, GitHelperError> {
@@ -211,8 +197,6 @@ pub fn validate_git_input(
     Ok(input.clone())
 }
 
-/// Enforces HTTPS unless `allow_loopback_http` is enabled for a loopback host.
-/// Returns the normalized lowercase protocol (`"https"` or `"http"`).
 pub fn validate_git_protocol(
     input: &GitCredentialInput,
     allow_loopback_http: bool,
@@ -235,8 +219,6 @@ pub fn validate_git_protocol(
     )))
 }
 
-/// Formats a resolved credential in `git-credential(1)` wire format, rejecting `\r`, `\n`, and
-/// `\0` in both username and secret to prevent attribute injection.
 pub fn format_git_output(cred: &RedactedCredential) -> Result<Zeroizing<String>, GitHelperError> {
     let username = cred
         .username
@@ -259,7 +241,6 @@ pub fn format_git_output(cred: &RedactedCredential) -> Result<Zeroizing<String>,
     )))
 }
 
-/// Executes the Git credential `get` operation end-to-end against `socket_path`.
 pub fn run_git_get<R: Read, W: Write>(
     stdin: R,
     mut stdout: W,
@@ -308,7 +289,6 @@ pub fn run_git_get<R: Read, W: Write>(
     }
 }
 
-/// Runs the `git-credential-latch` CLI logic with injected I/O streams and returns the exit code.
 pub fn run_git_cli<R: Read, W: Write, E: Write>(
     args: &[String],
     stdin: R,
@@ -327,10 +307,7 @@ pub fn run_git_cli<R: Read, W: Write, E: Write>(
                 1
             }
         },
-        Some("store" | "erase") => {
-            // Latch broker owns vault writes; helpers never mutate secrets silently.
-            0
-        }
+        Some("store" | "erase") => 0,
         Some(other) => {
             let _ = writeln!(
                 stderr,
@@ -345,7 +322,6 @@ pub fn run_git_cli<R: Read, W: Write, E: Write>(
     }
 }
 
-/// Process entry point for the `git-credential-latch` binary.
 pub fn run_cli_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let socket_path = match resolve_agent_socket() {
@@ -410,7 +386,6 @@ mod tests {
 
     #[test]
     fn rejects_newline_and_cr_injection_in_input_and_output() {
-        // \r in input (CVE-2020-5260 style smuggling)
         assert!(matches!(
             parse_git_input_str("protocol=https\r\nhost=github.com\n"),
             Err(GitHelperError::InjectionDetected(_))
@@ -424,7 +399,6 @@ mod tests {
             Err(GitHelperError::InjectionDetected(_))
         ));
 
-        // Direct struct validation rejects \n and \r in protocol, host, username
         assert!(matches!(
             validate_git_input(&GitCredentialInput {
                 protocol: "https\nfoo".to_owned(),
@@ -453,7 +427,6 @@ mod tests {
             Err(GitHelperError::InjectionDetected("username"))
         ));
 
-        // Authority smuggling characters in host
         assert!(matches!(
             parse_git_input_str("protocol=https\nhost=user@github.com\n"),
             Err(GitHelperError::InvalidInput(_))
@@ -463,7 +436,6 @@ mod tests {
             Err(GitHelperError::InvalidInput(_))
         ));
 
-        // Output formatting rejects \r and \n in username and secret
         let bad_user = RedactedCredential {
             username: Some("alice\npassword=injected".to_owned()),
             secret: "tok".to_owned(),
@@ -482,7 +454,6 @@ mod tests {
             err,
             Err(GitHelperError::InjectionDetected("secret"))
         ));
-        // Ensure diagnostic never leaks the secret.
         if let Err(e) = err {
             assert!(!e.to_latch_diagnostic().contains("tok"));
         }
@@ -600,7 +571,6 @@ mod tests {
             Ok(seen)
         });
 
-        // 1. Successful get
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let exit = run_git_cli(
@@ -619,7 +589,6 @@ mod tests {
         );
         assert!(stderr.is_empty());
 
-        // 2. Denied get -> non-zero exit with `latch:` stderr diagnostic
         let mut stdout_denied = Vec::new();
         let mut stderr_denied = Vec::new();
         let exit_denied = run_git_cli(
@@ -637,7 +606,6 @@ mod tests {
         assert!(err_text.starts_with("latch: denied"));
         assert!(err_text.contains("req-77"));
 
-        // 3. store and erase are no-ops returning 0 without touching the socket
         for op in ["store", "erase"] {
             let mut out = Vec::new();
             let mut err = Vec::new();

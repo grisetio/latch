@@ -2,7 +2,6 @@ use super::placeholder::{Located, Misplaced, Placeholder};
 use super::*;
 use latch_policy::matcher::path_glob_matches;
 
-/// A borrowed view of the three route sources. Only a run route supplies its own lease.
 #[derive(Clone, Copy)]
 pub(super) struct Route<'a> {
     pub cap_id: &'a CapId,
@@ -25,7 +24,6 @@ impl<'a> Route<'a> {
         }
     }
 
-    // Forward clients already supply the full upstream path inside CONNECT.
     pub fn from_run_forward(r: &'a RunBoundRoute) -> Self {
         Self {
             cap_id: &r.cap_id,
@@ -128,8 +126,6 @@ pub(super) struct Dispatch<'a> {
 }
 
 impl<'a> Dispatch<'a> {
-    /// Validate every active marker, even ones for a different destination.
-    /// A marker narrows the route set before the policy chooses a method and path.
     pub fn select(
         &self,
         method: &Method,
@@ -188,8 +184,6 @@ impl<'a> Dispatch<'a> {
             };
             candidates.push((route, placeholder));
         }
-        // Never allow an invalid target on a marked route to fall through to an
-        // unmarked one. The final canonical policy check still runs before debit.
         let marked = candidates.iter().any(|(_, slot)| slot.is_some());
         let mut matching = candidates.into_iter().filter(|(route, slot)| {
             slot.is_some() == marked

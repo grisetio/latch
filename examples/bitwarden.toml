@@ -1,7 +1,3 @@
-# Bitwarden / Vaultwarden mirrored vault configuration.
-# Credentials and API secrets are never stored in latch.toml; authenticate with `latch vault sync`.
-# Keeping `allowed_collection_ids` empty avoids unwrapping organization RSA keys.
-
 config_version = 2
 
 [vault]

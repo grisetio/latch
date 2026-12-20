@@ -1,5 +1,3 @@
-//! Native async Bitwarden and Vaultwarden HTTP sync client (v1 and v2 vaults).
-
 pub mod client;
 pub mod error;
 pub mod kind;

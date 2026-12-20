@@ -1,5 +1,3 @@
-//! Validate the identity and selector before prompting. A time-dependent
-//! value is materialized only after the last approval for the request.
 use super::*;
 use latch_vault::{
     FieldSelector, SecretUriRef, ServiceCredentialCheck, UriScheme, VaultProvider,
@@ -93,8 +91,6 @@ impl PreparedField {
     ) -> AccessResult<Self> {
         let reference = SecretUriRef::parse(raw)?;
         let selector = reference.selector()?;
-        // A deadbolt:// URI without a registered vault can refer to a vault
-        // inside Deadbolt, or fall back to the default if Deadbolt is absent.
         let provider = reference
             .vault
             .as_deref()
@@ -173,8 +169,6 @@ impl PreparedField {
                 },
             });
         }
-        // A live provider may return sensitive data for any selector.
-        // Deadbolt has no listing, so bind the exact remote reference.
         let (item_id, listed) = match provider.list_metadata().await {
             Ok(items) => {
                 let item = resolve_item_in_list(&items, &reference.item)?;

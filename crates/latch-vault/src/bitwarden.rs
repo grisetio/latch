@@ -1,9 +1,3 @@
-//! `bitwarden` provider: Bitwarden/Vaultwarden items mirrored into Latch's encrypted store.
-//!
-//! Every Bitwarden-specific concept (organizations, collections, folders, cipher types, URI match
-//! types, custom field types) stays inside this module and [`BitwardenProviderConfig`]. Neutral
-//! items carry them only as opaque `provider_meta` bytes.
-
 use crate::error::VaultError;
 use crate::mirror::{self, SharedVaultStore, lock};
 use crate::model::{
@@ -25,17 +19,12 @@ use std::sync::Mutex;
 const FIELD_TYPE_TEXT: u8 = 0;
 const FIELD_TYPE_HIDDEN: u8 = 1;
 
-/// Bitwarden facts of one item, owned by `latch_bitwarden::mirror` so the sync writer and this
-/// provider's reader share one encoding.
 pub use latch_bitwarden::BitwardenItemMeta;
 
-/// Parses canonical Bitwarden provider metadata, refusing any other encoding.
 pub(crate) fn parse_provider_meta(bytes: &[u8]) -> Result<BitwardenItemMeta, VaultError> {
     BitwardenItemMeta::from_bytes(bytes).map_err(|e| VaultError::InvalidItem(e.to_string()))
 }
 
-/// Converts a decrypted Bitwarden item into a neutral item (with an empty `vault_id`; callers
-/// bind it with [`NeutralItem::with_vault`]). Bitwarden passkeys are synced passkeys.
 pub(crate) fn neutral_from_vault_item(item: VaultItem) -> Result<NeutralItem, VaultError> {
     Ok(NeutralItem::from(item))
 }
@@ -117,8 +106,6 @@ impl From<VaultItem> for NeutralItem {
 impl TryFrom<&NeutralItem> for VaultItem {
     type Error = VaultError;
 
-    /// Rebuilds the Bitwarden item. An item without `provider_meta` becomes a new personal
-    /// cipher of the type its kind maps to.
     fn try_from(item: &NeutralItem) -> Result<Self, VaultError> {
         let meta = if item.provider_meta.is_empty() {
             BitwardenItemMeta {
@@ -235,23 +222,14 @@ impl TryFrom<&NeutralItem> for VaultItem {
     }
 }
 
-/// Bitwarden scope and write targets. Only this provider interprets these fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BitwardenProviderConfig {
-    /// Latch vault ID (registry ID).
     pub id: String,
-    /// `VaultStore` vault the mirror lives in; defaults to `id`. Use `default` so
-    /// `latch_bitwarden::load_cached_item` reads this mirror.
     pub store_vault_id: Option<String>,
-    /// Organization collections whose items are mirrored.
     pub allowed_collection_ids: HashSet<String>,
-    /// Personal folders whose items (of any type) are mirrored.
     pub allowed_folder_ids: HashSet<String>,
-    /// Also mirror personal Login items outside the allowed folders.
     pub include_personal_logins: bool,
-    /// Personal folder new secure notes and secrets are created in.
     pub capture_folder_id: Option<String>,
-    /// Personal folder new logins are created in.
     pub login_folder_id: Option<String>,
 }
 
@@ -268,8 +246,6 @@ impl BitwardenProviderConfig {
         self.store_vault_id.as_deref().unwrap_or(&self.id)
     }
 
-    /// Refuses a scope that mirrors nothing (a sync would prune the whole mirror) and write
-    /// targets the next sync would prune.
     pub fn validate(&self) -> Result<(), VaultError> {
         if self.id.trim().is_empty() || self.store_vault().trim().is_empty() {
             return Err(VaultError::Config(
@@ -307,7 +283,6 @@ impl BitwardenProviderConfig {
     }
 }
 
-/// Bitwarden client plus its `VaultStore` mirror.
 pub struct BitwardenVaultProvider {
     config: BitwardenProviderConfig,
     client: tokio::sync::Mutex<BitwardenClient>,
@@ -352,13 +327,11 @@ impl BitwardenVaultProvider {
         }
     }
 
-    /// Holds the unlocked user key for creates and credential-only syncs.
     pub fn set_user_key(&self, user_key: UserKey) -> Result<(), VaultError> {
         *self.user_key_slot()? = Some(user_key);
         Ok(())
     }
 
-    /// Drops the held user key (zeroized on drop).
     pub fn clear_user_key(&self) -> Result<(), VaultError> {
         *self.user_key_slot()? = None;
         Ok(())
@@ -391,8 +364,6 @@ impl BitwardenVaultProvider {
         Ok(())
     }
 
-    /// Decrypts `sync` within the configured scope and replaces the mirror with it. Every
-    /// in-scope item is decrypted before the first write, so a failed sync never prunes.
     pub fn apply_sync(
         &self,
         sync: &SyncResponse,
@@ -407,14 +378,12 @@ impl BitwardenVaultProvider {
         )?)
     }
 
-    /// Fetches `/api/sync` with the client's current access token and applies it.
     pub async fn sync(&self) -> Result<SyncReport, VaultError> {
         let user_key = self.held_user_key()?;
         let sync = self.client.lock().await.fetch_sync().await?;
         self.apply_sync(&sync, &user_key)
     }
 
-    /// Fetches `/api/sync` with a one-off API-key token and applies it.
     pub async fn sync_with_api_key(
         &self,
         client_id: &str,
@@ -461,8 +430,6 @@ impl BitwardenVaultProvider {
         mirror::extract_field(&item, &selector, mirror::unix_now())
     }
 
-    /// Creates a personal cipher in `login_folder_id` (logins) or `capture_folder_id` (secure
-    /// notes and secrets), then mirrors it.
     pub async fn create_item(&self, req: &CreateItemRequest) -> Result<NeutralItem, VaultError> {
         req.validate()?;
         let cipher_type = cipher_type_for_kind(req.kind);
@@ -513,7 +480,6 @@ impl BitwardenVaultProvider {
     }
 }
 
-/// The personal cipher a create request becomes, before the server assigns its ID.
 pub(crate) fn build_vault_item(req: &CreateItemRequest, folder_id: &str) -> VaultItem {
     let cipher_type = cipher_type_for_kind(req.kind);
     let mut fields: Vec<DecryptedField> = req
@@ -659,7 +625,6 @@ mod tests {
         assert_eq!(meta.field_types, vec![1, 2]);
         assert_eq!(VaultItem::try_from(&neutral)?, original);
 
-        // Without extra Bitwarden detail the metadata is exactly the legacy v1 JSON.
         let mut plain = original.clone();
         if let Some(login) = plain.login.as_mut() {
             for uri in &mut login.uris {
@@ -674,7 +639,6 @@ mod tests {
         );
         assert_eq!(VaultItem::try_from(&neutral)?, plain);
 
-        // Card items keep their cipher type through the SecureNote kind.
         let mut card = original;
         card.cipher_type = 3;
         card.login = None;
@@ -804,7 +768,6 @@ mod tests {
             ],
         };
 
-        // The `default` store vault keeps `load_cached_item` working on the mirror.
         let bw = provider("default")?;
         let report = bw.apply_sync(&sync, &key)?;
         assert_eq!(report.items_synced, 2);
@@ -845,7 +808,6 @@ mod tests {
         assert_eq!(report.items_pruned, 1);
         assert!(bw.get_item("in-2").await?.is_none());
 
-        // A failed decryption leaves the mirror untouched.
         let mut tampered = sync.clone();
         if let Some(cipher) = tampered.ciphers.first_mut() {
             cipher.name = Some(SymmetricKey::generate_v1()?.encrypt(b"x")?);
@@ -853,7 +815,6 @@ mod tests {
         assert!(bw.apply_sync(&tampered, &key).is_err());
         assert!(bw.get_item("in-1").await?.is_some());
 
-        // A dedicated store vault is isolated from the `default` store vault.
         let isolated = provider("bw")?;
         isolated.apply_sync(&sync, &key)?;
         {
@@ -888,9 +849,6 @@ mod tests {
         })
     }
 
-    /// Both sync paths (the registry provider and `apply_sync_response_with_user_key`) replace
-    /// stale mirror rows in place with fresh neutral v2 rows, keep `local` rows sharing the store
-    /// vault, and export everything as v2.
     #[tokio::test]
     async fn syncs_replace_stale_mirror_rows_and_keep_local_rows() -> TestResult {
         let key = SymmetricKey::generate_v1()?;

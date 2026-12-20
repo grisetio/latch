@@ -1,5 +1,3 @@
-//! Tamper-evident SHA-256 hash-chained append-only JSONL audit ledger with external head anchor.
-
 use latch_protocol::DecisionCode;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -44,13 +42,6 @@ pub enum AuditVerifyError {
     UnrecordableDecision(DecisionCode),
 }
 
-/// Value-free audit event. Never carries secret values or HTTP request bodies.
-///
-/// The serialization is frozen as audit format v1: each entry hash covers the compact JSON of
-/// this struct in declaration order, and verification re-serializes the parsed event. Renaming,
-/// reordering, or retyping a field, or adding one that is always emitted, would make every
-/// existing ledger fail verification. `thread_id` therefore keeps its legacy name, and new
-/// optional data must be `skip_serializing_if` absent. The golden-vector tests pin the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct AuditEvent {
@@ -68,8 +59,6 @@ pub struct AuditEvent {
     pub path_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_slot: Option<String>,
-    /// Never `DecisionCode::Unknown`: that fallback would re-serialize as `"unknown"` and break
-    /// the entry hash, so recorded codes must be ones this build knows.
     #[serde(deserialize_with = "deserialize_recorded_decision")]
     pub decision: DecisionCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,7 +130,6 @@ pub struct AuditLedger {
 }
 
 impl AuditLedger {
-    /// Opens an existing ledger (verifying its entire chain + external anchor first) or creates a new one.
     pub fn open(
         log_path: impl Into<PathBuf>,
         anchor_path: impl Into<PathBuf>,
@@ -188,7 +176,6 @@ impl AuditLedger {
         self.last_seq
     }
 
-    /// Appends one value-free event to the JSONL log and updates the external head-hash anchor.
     pub fn append(&mut self, mut event: AuditEvent) -> Result<AuditRecord, AuditVerifyError> {
         if event.decision == DecisionCode::Unknown {
             return Err(AuditVerifyError::UnrecordableDecision(event.decision));
@@ -223,8 +210,6 @@ impl AuditLedger {
         Ok(record)
     }
 
-    /// Verifies the full hash chain from genesis through every JSONL line and checks the
-    /// external head-hash anchor to detect truncation, deletion, insertion, or tampering.
     pub fn verify_chain(
         log_path: &Path,
         anchor_path: &Path,
@@ -306,8 +291,6 @@ impl AuditLedger {
             ));
         }
 
-        // S22 crash recovery: if the daemon crashed after appending one valid chained entry
-        // and before updating the anchor file, recover cleanly when opened by the daemon.
         if allow_single_entry_ahead
             && seq == expected_seq.saturating_add(1)
             && hash_at_expected_seq.as_deref() == Some(expected_hash.as_str())
@@ -330,10 +313,8 @@ impl AuditLedger {
     }
 }
 
-/// Distinguishes concurrent anchor writes within one process.
 static ANCHOR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A temp path next to `anchor_path` that no other write (in this or another process) shares.
 fn anchor_tmp_path(anchor_path: &Path) -> PathBuf {
     let mut tmp = anchor_path.as_os_str().to_os_string();
     tmp.push(format!(
@@ -347,7 +328,6 @@ fn anchor_tmp_path(anchor_path: &Path) -> PathBuf {
 fn write_anchor(anchor_path: &Path, seq: u64, head_hash: &str) -> Result<(), std::io::Error> {
     let tmp_path = anchor_tmp_path(anchor_path);
     let written = (|| {
-        // `create_new` refuses to reuse a path a crashed writer with a recycled PID left behind.
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -406,7 +386,6 @@ mod tests {
         let lines: Vec<&str> = original.lines().collect();
         assert_eq!(lines.len(), 3);
 
-        // 1. Detect truncation (removing the last line) via external head anchor
         let truncated = format!("{}\n{}\n", lines[0], lines[1]);
         std::fs::write(&log_path, truncated)?;
         assert!(matches!(
@@ -414,7 +393,6 @@ mod tests {
             Err(AuditVerifyError::AnchorMismatch { .. })
         ));
 
-        // 2. Detect middle-line deletion
         let deleted_mid = format!("{}\n{}\n", lines[0], lines[2]);
         std::fs::write(&log_path, deleted_mid)?;
         assert!(matches!(
@@ -422,7 +400,6 @@ mod tests {
             Err(AuditVerifyError::SequenceMismatch { .. })
         ));
 
-        // 3. Detect field tampering (changing PathDenied -> Ok)
         let tampered = original.replace("\"path_denied\"", "\"ok\"");
         std::fs::write(&log_path, tampered)?;
         assert!(matches!(
@@ -430,7 +407,6 @@ mod tests {
             Err(AuditVerifyError::EntryHashMismatch { .. })
         ));
 
-        // Restore original and confirm clean re-open
         std::fs::write(&log_path, original)?;
         let reopened = AuditLedger::open(&log_path, &anchor_path)?;
         assert_eq!(reopened.last_seq(), 3);
@@ -447,21 +423,17 @@ mod tests {
         let r1 = ledger.append(sample_event("cf.dns.write", DecisionCode::Ok))?;
         let r2 = ledger.append(sample_event("gh.repo.read", DecisionCode::Ok))?;
 
-        // Simulate crash between JSONL append of r2 and anchor rewrite (anchor still at r1)
         std::fs::write(&anchor_path, format!("1:{}\n", r1.entry_hash))?;
 
-        // Strict verify_chain notices mismatch, while open() recovers cleanly and rewrites anchor!
         assert!(AuditLedger::verify_chain(&log_path, &anchor_path).is_err());
         let recovered = AuditLedger::open(&log_path, &anchor_path)?;
         assert_eq!(recovered.last_seq(), 2);
         assert_eq!(recovered.head_hash(), r2.entry_hash);
 
-        // After recovery, strict verify_chain passes!
         let summary = AuditLedger::verify_chain(&log_path, &anchor_path)?;
         assert_eq!(summary.entries_verified, 2);
         assert_eq!(summary.head_hash, r2.entry_hash);
 
-        // Two entries ahead (not a single-entry crash) must still be rejected!
         let mut ledger2 = AuditLedger::open(&log_path, &anchor_path)?;
         let _r3 = ledger2.append(sample_event("cf.dns.write", DecisionCode::Ok))?;
         std::fs::write(&anchor_path, format!("1:{}\n", r1.entry_hash))?;
@@ -472,9 +444,6 @@ mod tests {
         Ok(())
     }
 
-    /// Golden v1 ledger. The JSON bytes and hashes were computed outside Rust
-    /// (SHA-256 over `latch-audit-v1\0 || prev_hash || \0 || event_json`), so these tests fail
-    /// if any change to `AuditEvent` or `DecisionCode` alters the hashed encoding.
     const GOLDEN_EVENT_1: &str = r#"{"seq":1,"timestamp_unix":1765410000,"thread_id":"thread-1","caller_uid":502,"session_id":"sess-1","cap_id":"cloudflare.dns.write","dest_host":"api.cloudflare.com","method":"POST","path_template":"/client/v4/zones/*/dns_records","header_slot":"Authorization","decision":"ok","lease_id":"lease_000001","approving_key_id":"doBaY6aYDBgHVCShPzJ3LQ"}"#;
     const GOLDEN_HASH_1: &str = "487a2f1c3d39eb7e6e28ca1a21ee83c899556ff0aa5af5c00b4ae1b2fd970cac";
     const GOLDEN_HASH_2: &str = "8b71f208b6cbd52a711abf0658dec974021b34ba6317c6ff6a2790cbab81d3b5";
@@ -519,7 +488,6 @@ mod tests {
         assert_eq!(summary.entries_verified, 2);
         assert_eq!(summary.head_hash, GOLDEN_HASH_2);
 
-        // Appending new-code events to an old ledger keeps the whole chain verifiable.
         let mut ledger = AuditLedger::open(&log_path, &anchor_path)?;
         assert_eq!(ledger.last_seq(), 2);
         let forbidden = ledger.append(sample_event("agent.run", DecisionCode::Forbidden))?;
@@ -544,8 +512,6 @@ mod tests {
         assert_eq!(ledger.last_seq(), 0);
         assert_eq!(std::fs::read_to_string(&log_path)?, "");
 
-        // A record with a decision this build does not know is reported as malformed, not
-        // silently mapped to `unknown` and then reported as tampering.
         let foreign = GOLDEN_LEDGER
             .lines()
             .next()

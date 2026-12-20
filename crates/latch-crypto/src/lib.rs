@@ -1,5 +1,3 @@
-//! Cryptographic primitives, Bitwarden v1/v2 ciphers, TOTP, SSH keys, and encrypted vault store.
-
 pub mod bitwarden;
 pub mod generate;
 pub mod kdf;

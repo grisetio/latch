@@ -1,16 +1,3 @@
-//! `deadbolt` provider: a Live adapter over a local Deadbolt daemon (`daemon.sock`).
-//!
-//! Speaks Deadbolt's control protocol (v48): one JSON line per connection,
-//! `{"v":48,"cmd":"resolve","refs":[...],"purpose":...}` answered by
-//! `{"type":"ok","reply":{"reply":"secrets","secrets":[{vault,item,title,field,value,file}]}}` or
-//! `{"type":"error","code":...,"message":...}`; and `{"v":48,"cmd":"status"}`. Deadbolt resolves
-//! titles and short IDs itself and returns the current code for one-time password fields.
-//!
-//! Nothing Deadbolt returns is written to Latch's store. Before connecting, the socket must be a
-//! real socket owned by this user, and after connecting the peer must run as this user. Lines are
-//! capped at 64 KiB, the whole exchange at 10 seconds, and every buffer that held a reply is
-//! zeroized.
-
 use crate::error::VaultError;
 use crate::model::{
     NeutralItemMeta, ResolvePurpose, ResolvedField, VaultCapabilities, VaultStorageMode,
@@ -32,18 +19,13 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 const READ_CHUNK: usize = 4096;
-/// Event or change lines tolerated before the final reply.
 const MAX_SKIPPED_MESSAGES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadboltProviderConfig {
-    /// Latch vault ID (registry ID).
     pub id: String,
-    /// Deadbolt's `daemon.sock`; `None` uses Deadbolt's default for its default store.
     pub socket_path: Option<PathBuf>,
-    /// Deadbolt vault name or ID used when a reference names none; `None` is Deadbolt's default.
     pub vault: Option<String>,
-    /// Limit for one whole exchange (connect, write, and read).
     pub io_timeout: Duration,
 }
 
@@ -58,7 +40,6 @@ impl DeadboltProviderConfig {
     }
 }
 
-/// What Deadbolt's `status` reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeadboltStatus {
     pub protocol: u32,
@@ -133,7 +114,6 @@ impl DeadboltVaultProvider {
         }
     }
 
-    /// Fails unless the daemon speaks protocol v48 and is set up and unlocked.
     pub async fn check_ready(&self) -> Result<DeadboltStatus, VaultError> {
         let status = self.status().await?;
         if status.protocol != DEADBOLT_PROTOCOL_VERSION {
@@ -168,7 +148,6 @@ impl DeadboltVaultProvider {
             .await
     }
 
-    /// Resolves one value in Deadbolt vault `vault` (or the configured one).
     pub(crate) async fn resolve_ref(
         &self,
         vault: Option<&str>,
@@ -208,7 +187,6 @@ impl DeadboltVaultProvider {
         })
     }
 
-    /// A Live provider never exports whole items.
     pub async fn list_metadata(&self) -> Result<Vec<NeutralItemMeta>, VaultError> {
         Err(VaultError::Unsupported(
             "Deadbolt vaults are resolved by reference and never listed through Latch".to_owned(),
@@ -261,7 +239,6 @@ impl DeadboltVaultProvider {
                         message.message.unwrap_or_default(),
                     ));
                 }
-                // Interactive events and change notices are never answered here.
                 "event" | "change" => {}
                 other => {
                     return Err(VaultError::Protocol(format!(
@@ -276,7 +253,6 @@ impl DeadboltVaultProvider {
     }
 }
 
-/// `deadbolt://[vault/]item/field` for `selector`, in Deadbolt's field names.
 fn deadbolt_reference(
     vault: Option<&str>,
     item: &str,
@@ -323,9 +299,6 @@ fn unexpected_reply(kind: &str) -> VaultError {
     VaultError::Protocol(format!("unexpected Deadbolt reply `{kind}`"))
 }
 
-/// Deadbolt's socket for its default store: `$XDG_RUNTIME_DIR/deadbolt/daemon.sock`, else
-/// `/run/user/<uid>/deadbolt/daemon.sock` when that directory is this user's, else
-/// `$TMPDIR/deadbolt-<uid>/daemon.sock`.
 pub fn default_socket_path() -> Result<PathBuf, VaultError> {
     let uid = current_uid();
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
@@ -344,9 +317,6 @@ pub fn default_socket_path() -> Result<PathBuf, VaultError> {
     )
 }
 
-/// [`default_socket_path`] for an explicit environment. A store Deadbolt keeps outside its
-/// default location (`DEADBOLT_HOME`, or a non-default `XDG_DATA_HOME`) has a socket named after
-/// a hash of the store path, so it must be configured explicitly.
 pub fn default_socket_path_with(
     vars: impl Fn(&str) -> Option<OsString>,
     uid: u32,
@@ -407,8 +377,6 @@ impl<'a> WireRequest<'a> {
     }
 }
 
-// Flat structs rather than tagged enums: serde buffers a tagged enum's whole content (secret
-// values included) in its own unzeroized tree before dispatching on the tag.
 #[derive(Deserialize)]
 struct WireMessage {
     #[serde(rename = "type")]
@@ -450,7 +418,6 @@ struct WireSecret {
     file: bool,
 }
 
-/// Newline-delimited reader whose buffers never reallocate and are zeroized on drop.
 struct LineReader<R> {
     inner: R,
     pending: Zeroizing<Vec<u8>>,
@@ -512,7 +479,6 @@ mod tests {
     type MockDaemon = (PathBuf, JoinHandle<Option<Value>>);
     type ErrorCheck = fn(&VaultError) -> bool;
 
-    /// One-connection mock daemon: records the request line and sends `replies` verbatim.
     fn mock_daemon(
         dir: &Path,
         replies: Vec<String>,
@@ -530,7 +496,6 @@ mod tests {
                 }
             }
             let _ = write.shutdown().await;
-            // Keep the connection open until the client hangs up.
             let _ = lines.next_line().await;
             serde_json::from_str(&request).ok()
         });
@@ -769,7 +734,6 @@ mod tests {
             )?,
             Path::new("/tmp/t/deadbolt-501/daemon.sock")
         );
-        // XDG_DATA_HOME spelling out the default keeps the default socket.
         assert!(
             default_socket_path_with(
                 env(&[
