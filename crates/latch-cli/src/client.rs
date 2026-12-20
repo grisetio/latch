@@ -1,5 +1,3 @@
-//! Synchronous NDJSON client for `agent.sock` and `admin.sock`.
-
 use latch_protocol::{
     AdminEnvelope, AdminRequest, AdminResponse, AgentEnvelope, AgentRequest, AgentResponse,
     MAX_RPC_RESPONSE_BYTES, PROTOCOL_VERSION, ProtocolError, decode_ndjson_line_with_limit,
@@ -80,7 +78,6 @@ pub fn send_admin_request(
         id: "adm-1".to_owned(),
         request,
     };
-    // Secret-bearing admin requests zeroize themselves when `env` drops here.
     let line = encode_ndjson_line(&env).map(Zeroizing::new);
     drop(env);
     verify_socket_safety(socket_path, true)?;
@@ -90,13 +87,6 @@ pub fn send_admin_request(
     LineReader::default().read_reply(&mut stream)
 }
 
-/// One `agent.sock` connection held open for the life of a `latch run`.
-///
-/// `latchd` ties a run grant (`run_open` → `run_begin` → `run_close`) to the connection that
-/// opened it, not to the session string or a PID. Keeping this stream open while the child
-/// runs is what keeps the grant alive; dropping it (normal exit, early return, or a crash of
-/// this process) closes the socket, so `latchd` revokes the grant and releases the run's
-/// process-tree taint even when `run_close` is never sent.
 pub struct AgentControlSession {
     stream: UnixStream,
     reader: LineReader,
@@ -115,7 +105,6 @@ impl AgentControlSession {
         })
     }
 
-    /// Sends one request on the held connection and waits for its reply.
     pub fn request(&mut self, request: AgentRequest) -> Result<AgentResponse, ClientError> {
         let id = format!("cli-run-{}", self.next_id);
         self.next_id = self.next_id.saturating_add(1);
@@ -145,14 +134,11 @@ fn write_line(stream: &mut UnixStream, line: Zeroizing<String>) -> Result<(), Cl
     Ok(())
 }
 
-/// Reads NDJSON replies straight into a zeroizing buffer. Replies can carry released
-/// secrets (`exec_env`, inject values), so no copy is left behind in a `BufReader`.
 struct LineReader {
     pending: Zeroizing<Vec<u8>>,
 }
 
 impl Default for LineReader {
-    /// Typical replies fit without reallocating, so no stale unzeroized copy is left behind.
     fn default() -> Self {
         Self {
             pending: Zeroizing::new(Vec::with_capacity(64 * 1024)),

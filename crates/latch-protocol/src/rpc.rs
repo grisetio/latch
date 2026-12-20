@@ -1,5 +1,3 @@
-//! `agent.sock` and `admin.sock` NDJSON envelopes, decision codes, and actionable error formatting.
-
 use crate::MAX_NDJSON_LINE_BYTES;
 use crate::approval::ApprovalResponse;
 use crate::browser::{BrowserFillState, OriginItemSummary};
@@ -24,12 +22,10 @@ pub enum ProtocolError {
     Json(#[from] serde_json::Error),
 }
 
-/// Encode a single compact NDJSON line, enforcing the 65536-byte wire limit.
 pub fn encode_ndjson_line<T: Serialize>(value: &T) -> Result<String, ProtocolError> {
     encode_ndjson_line_with_limit(value, MAX_NDJSON_LINE_BYTES)
 }
 
-/// Encode a single compact NDJSON line with an explicit byte ceiling.
 pub fn encode_ndjson_line_with_limit<T: Serialize>(
     value: &T,
     max_bytes: usize,
@@ -48,12 +44,10 @@ pub fn encode_ndjson_line_with_limit<T: Serialize>(
     Ok(line)
 }
 
-/// Decode a single NDJSON line, rejecting oversized payloads and embedded newlines.
 pub fn decode_ndjson_line<T: DeserializeOwned>(line: &str) -> Result<T, ProtocolError> {
     decode_ndjson_line_with_limit(line, MAX_NDJSON_LINE_BYTES)
 }
 
-/// Decode a single NDJSON line with an explicit byte ceiling.
 pub fn decode_ndjson_line_with_limit<T: DeserializeOwned>(
     line: &str,
     max_bytes: usize,
@@ -72,7 +66,6 @@ pub fn decode_ndjson_line_with_limit<T: DeserializeOwned>(
     Ok(serde_json::from_str(trimmed)?)
 }
 
-/// Typed broker decision codes shared across `agent.sock`, `admin.sock`, and the audit log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionCode {
@@ -86,10 +79,7 @@ pub enum DecisionCode {
     ReauthRequired,
     LeaseRevoked,
     BrokerDown,
-    /// The caller may not use the broker at all from here (for example a descendant of an
-    /// active `latch run`, or a socket class that does not serve this operation).
     Forbidden,
-    /// A code this build does not know, sent by a newer peer. Never emitted by `latchd`.
     #[serde(other)]
     Unknown,
 }
@@ -138,7 +128,6 @@ impl fmt::Display for DecisionCode {
     }
 }
 
-/// Formats an actionable single-line error with the `latch:` prefix.
 pub fn format_latch_error(
     code: DecisionCode,
     detail: &str,
@@ -192,7 +181,6 @@ pub enum AgentRequest {
     Reauth {
         cap_id: CapId,
     },
-    /// Value-free inspection of vault logins saved for `origin`.
     ListOriginLogins {
         origin: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -200,12 +188,10 @@ pub enum AgentRequest {
         #[serde(default)]
         refresh: bool,
     },
-    /// Value-free listing of blind captures owned by this session.
     CaptureList,
     CaptureDrop {
         capture_id: String,
     },
-    /// Persist a blind capture into the vault as item `name`.
     CaptureSave {
         capture_id: String,
         name: String,
@@ -218,10 +204,6 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_timeout_secs: Option<u64>,
     },
-    /// Generate a login for `origin` inside latchd and save it as vault item `name`. The
-    /// password is never returned; `resume` retries a prior attempt by its `generation_id`.
-    ///
-    /// The calling session is the envelope's `session_id`, so the generate variants carry none.
     GenerateLogin {
         origin: String,
         name: String,
@@ -242,7 +224,6 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease_token: Option<String>,
     },
-    /// Generate a secret into a blind capture owned by this session.
     GenerateSecret {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
@@ -255,7 +236,6 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease_token: Option<String>,
     },
-    /// Mint an email alias through a configured provider.
     GenerateAlias {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
@@ -268,25 +248,14 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lease_token: Option<String>,
     },
-    /// Value-free listing of alias providers and the generation policy floors.
     ListGenerateProviders,
-    /// Value-free listing of vault items, optionally filtered by `query`.
     ListVaultItems {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         #[serde(default)]
         refresh: bool,
     },
-    /// Revoke every lease of the envelope's `session_id`.
-    /// Carries no fields: the envelope owns `session_id`.
     SessionRevoke,
-    /// Open a daemon-owned run grant for `latch run`: HTTP routes, env refs, and the facade
-    /// (base-URL reverse proxy or forward proxy) the child will use.
-    ///
-    /// The released-secret sources ride the same grant: a blind capture (`capture_id`), one
-    /// field of a vault item (`item_id` + `field`), or one `exec` capability on stdin
-    /// (`cap_ids` + `stdin`). They answer with `exec_env` only. Every delivery field is
-    /// omitted from the wire when unset, so older encodings are unchanged.
     RunOpen {
         cap_ids: Vec<CapId>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -299,38 +268,27 @@ pub enum AgentRequest {
         lease_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_timeout_secs: Option<u64>,
-        /// Deliver this blind capture instead of capabilities.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capture_id: Option<String>,
-        /// Deliver one field of this vault item instead of capabilities.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item_id: Option<String>,
-        /// Field spec for `item_id` (`username`, `password`, `totp`, `field:<name>`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         field: Option<String>,
-        /// Variable that receives a capture or item secret.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_var: Option<String>,
-        /// Deliver the single released secret on the child's stdin.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stdin: bool,
-        /// The command the secret is released for (audited and shown in approvals).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         command: Vec<String>,
-        /// Vault that owns `item_id`. Omitted from the wire when unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_id: Option<String>,
     },
-    /// Register the kernel-verified peer PID as the run's taint root before the child spawns.
     RunBegin {
         run_id: String,
     },
-    /// Revoke the run grant and release its process-tree taint.
     RunClose {
         run_id: String,
     },
-    /// Push-mode sign-in: ask a registered browser host to fill a login on `origin`. The agent
-    /// never learns candidate titles, usernames, or values.
     BrowserFill {
         origin: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,12 +298,9 @@ pub enum AgentRequest {
         purpose: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_timeout_secs: Option<u64>,
-        /// Vault that owns `item`, when `item` is an item ID. Omitted from the wire when unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_id: Option<String>,
     },
-    /// Resolve `latch://` / `deadbolt://` references for an atomic template render to
-    /// `output_path` (`"-"` for stdout, otherwise an absolute file path).
     InjectPrepare {
         refs: Vec<String>,
         output_path: InjectTarget,
@@ -354,7 +309,6 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_timeout_secs: Option<u64>,
     },
-    /// Standard credential-helper lookup (`git-credential-latch`, `docker-credential-latch`).
     CredentialHelper {
         protocol: String,
         host: String,
@@ -369,7 +323,6 @@ pub enum AgentRequest {
     },
 }
 
-/// How `latch run` exposes HTTP capabilities to an unmodified child process.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum InjectTargetError {
     #[error("inject output path must not be empty")]
@@ -380,10 +333,6 @@ pub enum InjectTargetError {
     ControlCharacter,
 }
 
-/// Where `inject` writes the rendered template.
-///
-/// The wire form is a string: `"-"` is stdout, anything else is an absolute file path. Decoding
-/// also accepts the exact path `/dev/stdout` as stdout, which always re-encodes as `"-"`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum InjectTarget {
@@ -415,7 +364,6 @@ impl InjectTarget {
         matches!(self, Self::Stdout)
     }
 
-    /// The absolute file path, or `None` for stdout.
     pub fn as_file_path(&self) -> Option<&str> {
         match self {
             Self::Stdout => None,
@@ -423,7 +371,6 @@ impl InjectTarget {
         }
     }
 
-    /// The wire string: `"-"` for stdout, otherwise the path.
     pub fn as_wire_str(&self) -> &str {
         match self {
             Self::Stdout => Self::STDOUT_WIRE,
@@ -431,7 +378,6 @@ impl InjectTarget {
         }
     }
 
-    /// Human-facing label: `stdout`, otherwise the path.
     pub fn display_target(&self) -> &str {
         match self {
             Self::Stdout => "stdout",
@@ -466,12 +412,9 @@ impl fmt::Display for InjectTarget {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HttpRunMode {
-    /// Base-URL reverse proxy when every route has a `base_url_env`, otherwise forward proxy.
     #[default]
     Auto,
-    /// `*_BASE_URL` pointing at the loopback reverse proxy plus a placeholder credential.
     BaseUrl,
-    /// `HTTPS_PROXY` plus a per-run CA bundle for transparent HTTPS interception.
     ForwardProxy,
 }
 
@@ -485,14 +428,11 @@ impl HttpRunMode {
     }
 }
 
-/// An ephemeral per-run HTTP route (`latch run --broker --route ...`). Carries only a secret
-/// reference, never a secret value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdhocRouteSpec {
     pub alias: String,
     pub upstream_url: String,
     pub auth_scheme: AuthScheme,
-    /// `latch://` / `deadbolt://` reference or `cap:<id>` naming the credential.
     pub secret_ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_name: Option<String>,
@@ -518,22 +458,18 @@ pub struct AdhocRouteSpec {
     pub max_body_bytes: Option<usize>,
 }
 
-/// One `--env VAR=latch://...` binding for `latch run`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvRefSpec {
     pub env_var: String,
     pub secret_ref: String,
 }
 
-/// Result of `run_open`. `env` holds only value-free entries (placeholders, base URLs, proxy
-/// variables); secrets for direct injection travel in the zeroized `exec_env`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunOpenedPayload {
     pub run_id: String,
     pub mode: HttpRunMode,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Loopback proxy URL; may embed per-run proxy credentials, so it is zeroized and redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,7 +513,6 @@ impl fmt::Debug for RunOpenedPayload {
     }
 }
 
-/// Values resolved for `inject_prepare`, keyed by the reference that named them.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedInjectValues {
     pub values: BTreeMap<String, String>,
@@ -616,7 +551,6 @@ impl fmt::Debug for RedactedInjectValues {
     }
 }
 
-/// A credential for a standard credential helper.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RedactedCredential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,7 +571,6 @@ impl fmt::Debug for RedactedCredential {
 pub struct RedactedExecEnv {
     pub env: BTreeMap<String, String>,
     pub scrub_values: Vec<String>,
-    /// Secret to write to the child's stdin; absent when every secret travels in `env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin_secret: Option<String>,
 }
@@ -675,7 +608,6 @@ impl fmt::Debug for RedactedExecEnv {
     }
 }
 
-/// Value-free metadata about a blind capture held by the broker (NEVER contains the value).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSummary {
     pub capture_id: String,
@@ -718,7 +650,6 @@ pub enum AgentResponsePayload {
         ssh_agent_socket: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ca_cert_pem: Option<String>,
-        /// Unix time of the last successful vault sync, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_sync_unix: Option<i64>,
     },
@@ -756,7 +687,6 @@ pub enum AgentResponsePayload {
         backend: String,
         dropped: bool,
     },
-    /// A generated login was saved; the password itself is never included.
     LoginGenerated {
         item: VaultItemSummary,
         origin: String,
@@ -774,7 +704,6 @@ pub enum AgentResponsePayload {
         #[serde(default)]
         resumed: bool,
     },
-    /// A generated secret is held as a blind capture; only its metadata is returned.
     SecretGenerated {
         capture: CaptureSummary,
         mode: String,
@@ -793,7 +722,6 @@ pub enum AgentResponsePayload {
         min_secret_bytes: u16,
         presets: Vec<String>,
     },
-    /// Value-free vault item listing for `ListVaultItems`.
     VaultItems {
         items: Vec<VaultItemListEntry>,
     },
@@ -808,7 +736,6 @@ pub enum AgentResponsePayload {
     RunClosed {
         run_id: String,
     },
-    /// Value-free state of a push-mode `browser_fill` ceremony.
     BrowserFillStatus {
         request_id: String,
         state: BrowserFillState,
@@ -906,7 +833,6 @@ impl VaultItemKind {
     }
 }
 
-/// Value-free summary of a stored vault item (NEVER contains any secret value).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultItemSummary {
     pub id: String,
@@ -919,13 +845,11 @@ pub struct VaultItemSummary {
     pub browser_fillable: bool,
 }
 
-/// Value-free vault item entry for agent-side discovery (NEVER contains any secret value).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultItemListEntry {
     pub item_id: String,
     pub name: String,
     pub kind: VaultItemKind,
-    /// Field specs the item can deliver: `username`, `password`, `totp`, `field:<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -933,7 +857,6 @@ pub struct VaultItemListEntry {
     pub approval_tier: ApprovalTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_date: Option<String>,
-    /// Vault that owns `item_id`. Omitted from the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_id: Option<String>,
 }
@@ -948,13 +871,11 @@ pub enum VaultDeleteOutcome {
     Reconciled,
 }
 
-/// Value-free preview returned by `AdminRequest::VaultDelete` with `dry_run: true`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultDeletePlan {
     pub item_id: String,
     pub vault_id: String,
     pub name: String,
-    // AdminResponsePayload uses `kind` as its tag in the same JSON object.
     #[serde(rename = "item_kind")]
     pub kind: VaultItemKind,
     pub cipher_type: u8,
@@ -976,13 +897,11 @@ pub struct VaultDeletePlan {
     pub warnings: Vec<String>,
 }
 
-/// Value-free result returned by `AdminRequest::VaultDelete` on completion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultDeleteResult {
     pub item_id: String,
     pub vault_id: String,
     pub name: String,
-    // AdminResponsePayload uses `kind` as its tag in the same JSON object.
     #[serde(rename = "item_kind")]
     pub kind: VaultItemKind,
     pub folder_id: String,
@@ -1001,7 +920,6 @@ pub struct VaultDeleteResult {
     pub warnings: Vec<String>,
 }
 
-/// Destructive or high-impact administrative actions gated by Tier 3 hardware-signed approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestructiveAction {
@@ -1036,14 +954,10 @@ impl DestructiveAction {
         }
     }
 
-    /// Returns true when the daemon itself must compute the signed approval target from
-    /// authoritative state rather than accepting a caller-supplied target in
-    /// `AdminRequest::RequestAdminApproval`.
     pub const fn requires_daemon_target(self) -> bool {
         matches!(self, Self::TrashVaultItem | Self::PurgeVaultItem)
     }
 
-    /// Approval `methods` list for this destructive action (empty for legacy actions).
     pub fn approval_methods(self) -> Vec<String> {
         match self {
             Self::TrashVaultItem => vec!["trash".to_owned()],
@@ -1063,7 +977,6 @@ pub struct HandoverBackupTargetSummary {
     pub destination: String,
 }
 
-/// Value-free handover inventory for a profile (zero secrets).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverManifest {
     pub profile: String,
@@ -1075,7 +988,6 @@ pub struct HandoverManifest {
     pub backup_targets: Vec<HandoverBackupTargetSummary>,
 }
 
-/// Value-free mapping from a collection item to its personal-folder copy (zero secret values).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigratedCipherSummary {
     pub old_id: String,
@@ -1084,8 +996,6 @@ pub struct MigratedCipherSummary {
     pub created: bool,
 }
 
-/// Inputs for onboarding an email-alias provider. Tokens and one-time codes stay inside
-/// `latchd`; `otp` and every `inputs` value are zeroized on drop and redacted from `Debug`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AliasProviderOnboardRequest {
     pub provider_kind: String,
@@ -1163,7 +1073,6 @@ pub enum AdminRequest {
     RevokeLease {
         lease_id: String,
     },
-    /// Revoke every lease of `session_id`.
     SessionRevoke {
         session_id: String,
     },
@@ -1178,16 +1087,11 @@ pub enum AdminRequest {
         payload_b64url: String,
         response: ApprovalResponse,
     },
-    /// Fetch the canonical signed-approval payload of a pending capability approval, so an
-    /// approver (`latch approve <REQUEST_ID>`) can sign exactly what `latchd` will verify.
     #[serde(rename = "get_pending_approval")]
     GetPendingApproval {
         request_id: String,
     },
-    /// Onboard an email-alias provider inside `latchd`.
     AliasProviderOnboard(AliasProviderOnboardRequest),
-    /// Run a provider-specific action (for example a vault provider maintenance task) without
-    /// adding a vendor-named top-level RPC.
     ProviderAction {
         provider: String,
         action: String,
@@ -1459,8 +1363,6 @@ pub enum AdminResponsePayload {
         request_id: String,
         expires_at: i64,
     },
-    /// Answer to `AdminRequest::GetPendingApproval`. Value-free: `payload_b64url` is the
-    /// base64url canonical approval request approvers already receive, never a vault secret.
     PendingApprovalPayload {
         request_id: String,
         payload_b64url: String,
@@ -1609,7 +1511,6 @@ mod tests {
         assert_eq!(DecisionCode::Forbidden.as_str(), "forbidden");
         assert!(!DecisionCode::Forbidden.default_guidance().is_empty());
 
-        // A code from a newer peer decodes as Unknown instead of failing the whole response.
         let future = r#"{"v":1,"id":"a-1","code":"quota_exceeded","message":"later"}"#;
         let response: AgentResponse = decode_ndjson_line(future)?;
         assert_eq!(response.code, DecisionCode::Unknown);
@@ -1637,7 +1538,6 @@ mod tests {
         assert_eq!(parsed, canonical);
         assert_eq!(wire(&canonical)?, json(canonical_line)?);
 
-        // The retired `revoke_thread` op and `thread_id` session key no longer decode.
         for legacy in [
             r#"{"v":1,"id":"r-1","op":"revoke_thread","thread_id":"thread-9"}"#,
             r#"{"v":1,"id":"r-1","session_id":"thread-9","op":"revoke_thread"}"#,
@@ -1802,7 +1702,6 @@ mod tests {
         assert_eq!(wire(&parsed)?["stdin"], true);
         assert!(wire(&parsed)?.get("vault_id").is_none());
 
-        // A vault-qualified item delivery round-trips its `vault_id`.
         let qualified = r#"{"v":1,"id":"a-1","session_id":"sess-1","op":"run_open","cap_ids":[],"item_id":"it-1","field":"password","command":["sh"],"vault_id":"work"}"#;
         let parsed: AgentEnvelope = decode_ndjson_line(qualified)?;
         let AgentRequest::RunOpen { vault_id, .. } = &parsed.request else {
@@ -2030,10 +1929,8 @@ mod tests {
         assert_eq!(wire(&parsed)?, json(canonical_line)?);
 
         for legacy in [
-            // Retired op name.
             r#"{"v":1,"id":"ddg","op":"onboard_duckduckgo","provider_kind":"duckduckgo","username":"test_user"}"#,
             r#"{"v":1,"id":"ddg","op":"onboard_duckduckgo","username":"test_user","otp":"code"}"#,
-            // `provider_kind` no longer defaults to DuckDuckGo.
             r#"{"v":1,"id":"ddg","op":"alias_provider_onboard","username":"test_user"}"#,
         ] {
             assert!(
@@ -2059,7 +1956,6 @@ mod tests {
         let legacy_payload = r#"{"v":1,"id":"a-1","code":"ok","payload":{"kind":"exec_env","env":{"T":"v"},"scrub_values":["v"]}}"#;
         assert!(decode_ndjson_line::<AgentResponse>(legacy_payload).is_err());
 
-        // The canonical replacements still roundtrip.
         let open = r#"{"v":1,"id":"a-1","session_id":"s","op":"run_open","cap_ids":[],"mode":"auto","capture_id":"cap-1","stdin":true,"command":["gh"]}"#;
         let parsed: AgentEnvelope = decode_ndjson_line(open)?;
         assert!(matches!(parsed.request, AgentRequest::RunOpen { .. }));
@@ -2219,7 +2115,6 @@ mod tests {
         assert!(!file.is_stdout());
         assert_eq!(file.as_file_path(), Some("/tmp/config.json"));
         assert_eq!(file.display_target(), "/tmp/config.json");
-        // Only the exact `/dev/stdout` spelling is an alias for stdout.
         assert_eq!(
             InjectTarget::new("/dev/stdout/")?,
             InjectTarget::File("/dev/stdout/".to_owned())

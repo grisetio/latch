@@ -1,6 +1,3 @@
-//! Vault master key unsealers: `age-plugin-se` (macOS Secure Enclave Touch ID),
-//! passphrase-sealed file (headless Linux), and in-memory (tests).
-
 use crate::PlatformError;
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
@@ -23,8 +20,6 @@ pub trait KeyUnsealer: Send + Sync {
     fn unseal(&self) -> Result<VaultMasterKey, PlatformError>;
 }
 
-/// Unseals the vault master key using `age -d -i <se_identity> <sealed_key_file>`
-/// so `age-plugin-se` invokes Touch ID / Secure Enclave on macOS.
 #[derive(Clone, Debug)]
 pub struct AgeSeUnsealer {
     pub age_bin: PathBuf,
@@ -129,7 +124,6 @@ fn parse_master_key_bytes(raw: &[u8]) -> Result<VaultMasterKey, PlatformError> {
     ))
 }
 
-/// Seals a `VaultMasterKey` with an Argon2id-derived passphrase key + XAES-256-GCM.
 pub fn seal_master_key_with_passphrase(
     master_key: &VaultMasterKey,
     passphrase: &SecretString,
@@ -163,7 +157,6 @@ pub fn seal_master_key_with_passphrase(
     Ok(out)
 }
 
-/// Passphrase unsealer for headless Linux servers (reads sealed master key file or derives directly).
 #[derive(Clone)]
 pub struct PassphraseUnsealer {
     sealed_key_path: PathBuf,
@@ -255,7 +248,6 @@ impl KeyUnsealer for PassphraseUnsealer {
     }
 }
 
-/// In-memory unsealer for tests and ephemeral instances.
 #[derive(Clone, Debug)]
 pub struct MemoryUnsealer {
     key: VaultMasterKey,
@@ -319,11 +311,9 @@ mod tests {
     fn passphrase_memory_and_age_se_unsealers_work() -> Result<(), Box<dyn std::error::Error>> {
         let mk = VaultMasterKey::generate()?;
 
-        // MemoryUnsealer
         let mem = MemoryUnsealer::new(mk.clone());
         assert_eq!(mem.unseal()?.as_bytes(), mk.as_bytes());
 
-        // PassphraseUnsealer
         let dir = tempfile::tempdir()?;
         let sealed_path = dir.path().join("master.sealed");
         let pass = SecretString::from("headless-server-passphrase");
@@ -336,7 +326,6 @@ mod tests {
             PassphraseUnsealer::new(&sealed_path, SecretString::from("wrong-pass"));
         assert!(wrong_unsealer.unseal().is_err());
 
-        // AgeSeUnsealer using a mock `age` binary script
         let fake_age = dir.path().join("fake-age");
         let hex_key = hex::encode(mk.as_bytes());
         std::fs::write(

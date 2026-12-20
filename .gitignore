@@ -2,6 +2,7 @@
 /result
 /result-*
 .direnv/
+.run/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

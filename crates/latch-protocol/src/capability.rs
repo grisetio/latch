@@ -1,5 +1,3 @@
-//! Value-free capability identifiers, verbs, catalog metadata, and lease summaries.
-
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
@@ -14,7 +12,6 @@ pub enum CapIdError {
     InvalidFormat(String),
 }
 
-/// Hierarchical capability identifier, e.g. `cloudflare.dns.write`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct CapId(String);
@@ -67,10 +64,6 @@ impl fmt::Display for CapId {
     }
 }
 
-/// Protocol-neutral, non-implying capability verbs. Holding one verb never grants another.
-///
-/// Vendor and protocol-specific HTTP mechanisms live in [`AuthScheme`], not here. Only the
-/// canonical snake_case names are accepted on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapVerb {
@@ -136,11 +129,6 @@ pub enum AuthSchemeError {
     ReservedName(String),
 }
 
-/// How an `http` capability authenticates outbound requests.
-///
-/// Built-in schemes have fixed canonical names. Any other well-formed name parses as
-/// [`AuthScheme::Custom`], so adding a signer or OAuth flow never changes [`CapVerb`] or breaks
-/// wire compatibility.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum AuthScheme {
@@ -177,7 +165,6 @@ impl AuthScheme {
         Self::Mtls,
     ];
 
-    /// Parses a canonical built-in name; other well-formed names become `Custom`.
     pub fn parse(raw: &str) -> Result<Self, AuthSchemeError> {
         if let Some(builtin) = Self::builtin_from_name(raw) {
             return Ok(builtin);
@@ -208,8 +195,6 @@ impl AuthScheme {
         matches!(self, Self::Custom(_))
     }
 
-    /// Checks that a directly constructed value is canonical: a `Custom` name must be well formed
-    /// and must not shadow a built-in scheme.
     pub fn validate(&self) -> Result<(), AuthSchemeError> {
         match self {
             Self::Custom(name) => {
@@ -329,7 +314,6 @@ pub enum PendingState {
     PendingOnboarding,
 }
 
-/// Value-free capability catalog entry exposed to agents via `agent.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CatalogEntry {
@@ -342,12 +326,10 @@ pub struct CatalogEntry {
     pub state: PendingState,
     pub default_ttl_secs: u64,
     pub default_max_uses: Option<u32>,
-    /// How an `http` capability authenticates upstream; absent for other verbs and older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_scheme: Option<AuthScheme>,
 }
 
-/// Value-free active lease status summary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct LeaseSummary {
@@ -435,7 +417,6 @@ mod tests {
 
     #[test]
     fn former_auth_scheme_aliases_are_not_builtins() -> TestResult {
-        // Retired signer aliases are ordinary well-formed custom names, never built-ins.
         for former in [
             "inject_header",
             "oci",

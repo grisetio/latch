@@ -1,4 +1,3 @@
-//! Read-only probes. The CLI applies one deadline to the entire selected probe.
 pub mod agent;
 pub mod approver;
 pub mod browser;
@@ -47,14 +46,9 @@ pub struct Helper<'a> {
     pub args: &'a [String],
 }
 
-// Keep each request paired with its decoder and the limit applied by
-// the production caller. Vault helpers return a single JSON document.
-// Approvers return a terminated NDJSON line.
 trait Exchange: Serialize {
     type Reply;
     const MAX_OUTPUT: usize;
-    /// Interactive NDJSON channels (such as `approval-v1`) treat stdin EOF as cancellation, so
-    /// keep stdin open until a single newline-terminated reply line has been read.
     const KEEP_STDIN_OPEN: bool;
     fn parse(bytes: &[u8]) -> Result<Self::Reply>;
 }
@@ -138,7 +132,6 @@ async fn exchange_io<T: Exchange>(
     mut stdin: impl AsyncWrite + Unpin,
     stdout: impl AsyncRead + Unpin,
 ) -> Result<T::Reply> {
-    // A helper can answer without reading the request.
     let line = encode_ndjson_line(request)?;
     match stdin.write_all(line.as_bytes()).await {
         Ok(()) => {}
@@ -178,7 +171,6 @@ mod tests {
 
     #[tokio::test]
     async fn early_stdin_close_still_requires_a_valid_reply() -> Result {
-        // Drop the reader before the write so the test cannot race the helper.
         let closed_stdin = || tokio::io::duplex(1).0;
         let request = VaultExecRequest::list();
         let reply = exchange_io(&request, closed_stdin(), br#"{"items":[]}"#.as_slice()).await?;
@@ -212,7 +204,6 @@ mod tests {
                     break;
                 }
             }
-            // Stdin must remain open while the approver prepares its reply (EOF means cancel).
             let mut probe = [0u8; 1];
             tokio::select! {
                 read = stdin_rx.read(&mut probe) => {

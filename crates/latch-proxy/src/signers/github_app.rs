@@ -1,5 +1,3 @@
-//! GitHub App RS256 JWT signer and 1-hour installation access token minter with caching.
-
 use crate::ProxyError;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -86,7 +84,6 @@ impl GitHubAppMinter {
         })
     }
 
-    /// Signs a short-lived RS256 GitHub App JWT (`iat = now - 60`, `exp = now + 600`, `iss = app_id`).
     pub fn sign_app_jwt(&self, now_unix: i64) -> Result<String, ProxyError> {
         let header = serde_json::json!({
             "alg": "RS256",
@@ -112,7 +109,6 @@ impl GitHubAppMinter {
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 
-    /// Returns a cached installation access token or mints a fresh 1-hour token from GitHub.
     pub async fn get_installation_token(&self) -> Result<SecretString, ProxyError> {
         let mut guard = self.cache.lock().await;
         let now = Utc::now().timestamp();

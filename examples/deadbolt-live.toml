@@ -1,13 +1,3 @@
-# Live Deadbolt vault provider configuration.
-# Deadbolt is queried on demand over its Unix daemon socket; live vault values are never
-# persisted into Latch's local SQLite store.
-#
-# Live vaults are resolved on demand through URI references rather than static local DB bindings:
-#   latch run --env API_TOKEN=deadbolt://Example/password --wait -- ./tool
-#   latch run --broker \
-#     --route 'example=https://api.example.com/v1,bearer=deadbolt://Example/field:api_key,env=EXAMPLE_API_KEY,base-env=EXAMPLE_BASE_URL,method=GET,method=POST' \
-#     --wait -- ./tool
-
 config_version = 2
 
 [vault]

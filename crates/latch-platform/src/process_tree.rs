@@ -1,5 +1,3 @@
-//! Identify callers by process lifetime and reject descendants of active runs.
-
 use crate::{PeerIdentity, PlatformError};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
@@ -7,7 +5,6 @@ use std::sync::{Arc, RwLock};
 
 pub const MAX_ANCESTRY_HOPS: usize = 64;
 
-/// Start times are local to the OS and boot. Only compare identities from the same host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProcessIdentity {
     pub pid: u32,
@@ -31,7 +28,6 @@ pub enum TaintDecision {
     Indeterminate(String),
 }
 
-// Concurrent runs can share a root. Ending one must not clear the others.
 type Roots = HashMap<ProcessIdentity, BTreeSet<String>>;
 
 #[derive(Default)]
@@ -79,7 +75,6 @@ impl TaintTable {
         self.check_caller(peer.uid, peer.pid, &process_info)
     }
 
-    /// Take one snapshot for the caller's UID. Never hold the table lock during OS lookups.
     pub fn check_caller(
         &self,
         uid: u32,
@@ -108,8 +103,6 @@ impl TaintTable {
                     let Some(child) = previous.filter(|_| process_gone(&err)) else {
                         return TaintDecision::Indeterminate(format!("PID {pid}: {err}"));
                     };
-                    // A subreaper may have adopted the child. Spend one lookup to
-                    // verify its lifetime and follow the new parent, even on repeated exits.
                     if budget.next().is_none() {
                         break;
                     }
@@ -146,7 +139,6 @@ impl TaintTable {
         TaintDecision::Indeterminate("process ancestry exceeds lookup limit".into())
     }
 
-    /// Remove exited or recycled roots. Permission and transient errors retain the taint.
     pub fn prune_dead(&self) -> usize {
         self.prune_dead_with(&process_info)
     }
@@ -243,7 +235,6 @@ pub fn process_info(pid: u32) -> Result<ProcessInfo, PlatformError> {
 
 #[cfg(target_os = "linux")]
 pub fn process_info(pid: u32) -> Result<ProcessInfo, PlatformError> {
-    // comm can contain arbitrary bytes. Only the numeric fields have to be ASCII.
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
     parse_proc_stat(
         pid,
@@ -269,7 +260,6 @@ fn parse_proc_stat(
         .and_then(|s| s.strip_prefix(") "))
         .ok_or_else(invalid)?;
     let mut fields = fields.split_ascii_whitespace();
-    // Field 3 is the state, field 4 the parent PID, and field 22 the start tick.
     fields.next().filter(|s| s.len() == 1).ok_or_else(invalid)?;
     let ppid = fields
         .next()
@@ -294,7 +284,6 @@ pub fn process_info(_pid: u32) -> Result<ProcessInfo, PlatformError> {
     Err(io::Error::from(io::ErrorKind::Unsupported).into())
 }
 
-/// Adopt orphaned descendants on Linux. The caller is responsible for reaping them.
 pub fn enable_child_subreaper() -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
     {
@@ -363,7 +352,6 @@ mod tests {
         };
         assert_eq!(table.check_peer(&peer), expected);
 
-        // A pipe keeps the child alive until wait closes its stdin.
         let mut child = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -516,9 +504,6 @@ mod tests {
             let table = TaintTable::new();
             table.register(uid, "run".into(), root);
 
-            // The shell exits after reporting its child's PID. Save stdin on fd 3
-            // because a shell may redirect a background job's stdin to /dev/null.
-            // Only the test holds the writer, keeping cat alive across adoption.
             let (reader, writer) = io::pipe()?;
             let parent = Command::new("sh")
                 .args(["-c", "exec 3<&0; cat <&3 >/dev/null & echo $!"])

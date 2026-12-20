@@ -1,5 +1,3 @@
-//! OCI REST API RSA-SHA256 HTTP Signatures (v1) signer and verifier.
-
 use crate::ProxyError;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,7 +17,6 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct OciSignerConfig {
-    /// OCI key identifier in the format `<tenancy_ocid>/<user_ocid>/<fingerprint>`.
     pub key_id: String,
     pub private_key: Arc<RsaPrivateKey>,
 }
@@ -49,8 +46,6 @@ impl OciSignerConfig {
     }
 }
 
-/// Strips dummy `authorization`, `date`, and `x-content-sha256` headers, computes the canonical
-/// OCI signing string, and injects a genuine RSA-SHA256 `Authorization: Signature ...` header.
 pub fn sign_oci_request(
     cfg: &OciSignerConfig,
     method: &Method,
@@ -134,7 +129,6 @@ pub fn sign_oci_request(
     Ok(())
 }
 
-/// Cryptographically verifies an OCI RSA-SHA256 `Authorization: Signature ...` header.
 pub fn verify_oci_signature(
     public_key: &RsaPublicKey,
     expected_key_id: &str,
@@ -250,7 +244,6 @@ mod tests {
             br#"{"displayName":"box"}"#,
         )?;
 
-        // Tampered body must fail verification
         assert!(
             verify_oci_signature(
                 &cfg.public_key(),

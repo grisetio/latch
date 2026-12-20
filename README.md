@@ -218,7 +218,7 @@ Every Rust crate enforces `#![forbid(unsafe_code)]` except minimal audited OS FF
 - **`crates/latch-helpers`:** Standalone ecosystem binaries: `git-credential-latch`, `docker-credential-latch`, `latch-browser-host`, and `latch-approve-fido2`.
 - **`crates/latch-conformance`:** Standard conformance suite (`latch-conformance`) validating offline golden vectors, JSON Schemas, and live broker, browser, approver, and `exec` vault targets.
 - **`crates/latch-daemon` (`latchd`):** Core broker daemon hosting `agent.sock`, `admin.sock`, optional `browser.sock` and `ssh-agent.sock`, optional HTTP proxies, blind secret capture and generation, parallel `[[approvers]]` fan-out, and live `latch.toml` reload.
-- **`crates/latch-cli` (`latch`):** Synchronous CLI for agents and administrators (`init`, `catalog`, `status`, `items`, `logins`, `request`, `wait`, `run`, `inject`, `browser fill`, `approve`, `capture`, `generate`, `reauth`, `doctor`, `audit verify`, `vault`, `lease`, `profile`, `secret`, `backup`).
+- **`crates/latch-cli` (`latch`):** Synchronous CLI for agents and administrators (`init`, `catalog`, `status`, `items`, `logins`, `request`, `wait`, `run`, `inject`, `browser fill`, `approve`, `alias onboard`, `capture`, `generate`, `reauth`, `doctor`, `audit verify`, `vault`, `lease`, `profile`, `secret`, `backup`).
 - **`native/latch-se-approver`:** Standalone macOS Swift helper storing a zero-entitlement CryptoKit Secure Enclave P-256 signing key in a `0600` file and prompting Touch ID over `latch-approval-v1`.
 
 ## Build and Verify

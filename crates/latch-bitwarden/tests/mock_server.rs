@@ -39,23 +39,18 @@ struct MockState {
     sync_response: SyncResponse,
     ciphers_by_id: HashMap<String, SyncCipher>,
     observed_auth_headers: Vec<(Option<String>, Option<String>, Option<String>)>,
-    /// When set, `/api/sync` returns this JSON verbatim instead of `sync_response`.
     raw_sync: Option<serde_json::Value>,
     deletion: DeletionMock,
 }
 
-/// How the mock answers a delete for a cipher it does not hold.
 #[derive(Clone, Copy, Debug)]
 enum MissingCipherReply {
-    /// Bitwarden server: `404 Not Found`.
     Bitwarden404,
-    /// Vaultwarden: `400` with `{"message":"Cipher doesn't exist","object":"error"}`.
     Vaultwarden400,
 }
 
 struct DeletionMock {
     missing_reply: MissingCipherReply,
-    /// Ciphers the caller may read but not delete; answered with a permissions `400`.
     forbidden_ids: HashSet<String>,
     success_status: StatusCode,
     success_body: String,
@@ -82,9 +77,9 @@ async fn handle_prelogin(
     Json(_req): Json<PreloginRequest>,
 ) -> Json<PreloginResponse> {
     Json(PreloginResponse {
-        kdf: 1, // Argon2id
+        kdf: 1,
         kdf_iterations: 2,
-        kdf_memory: Some(4), // 4 MiB in fast test policy
+        kdf_memory: Some(4),
         kdf_parallelism: Some(1),
     })
 }
@@ -174,8 +169,6 @@ async fn handle_sync(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Shared gate for both delete routes: bearer check, request count, permission and missing
-/// cipher replies. Returns the index of the cipher in the sync response when deletion may proceed.
 fn delete_gate(
     guard: &mut MockState,
     headers: &HeaderMap,
@@ -207,7 +200,6 @@ fn delete_gate(
     Ok(index)
 }
 
-/// `PUT /api/ciphers/{id}/delete`: moves the cipher to the trash, keeping its folder.
 async fn handle_soft_delete_cipher(
     State(state): State<Arc<Mutex<MockState>>>,
     headers: HeaderMap,
@@ -228,7 +220,6 @@ async fn handle_soft_delete_cipher(
     )
 }
 
-/// `DELETE /api/ciphers/{id}`: removes the cipher and its attachments for good.
 async fn handle_delete_cipher(
     State(state): State<Arc<Mutex<MockState>>>,
     headers: HeaderMap,
@@ -285,8 +276,6 @@ async fn handle_create_cipher(
     Ok(Json(created))
 }
 
-/// Personal v1 create: echoes the encrypted fields back as a stored cipher and adds it to the
-/// next `/api/sync` response, like Vaultwarden does for `organizationId: null`.
 async fn handle_create_personal_cipher(
     State(state): State<Arc<Mutex<MockState>>>,
     headers: HeaderMap,
@@ -405,7 +394,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     let password_hash = derive_master_password_hash(&master_key, password.as_bytes())?;
     let stretched = stretch_master_key(&master_key)?;
 
-    // User v1 symmetric key (64 bytes) wrapped with stretched master key (Type 2)
     let user_key = SymmetricKey::generate_v1()?;
     let protected_user_key = encrypt_type2(
         stretched.enc_key(),
@@ -413,14 +401,12 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         user_key.to_secret_bytes().as_slice(),
     )?;
 
-    // User RSA-2048 keypair; private key PKCS#8 DER encrypted with user_key
     let mut rng = OsRng;
     let rsa_priv = RsaPrivateKey::new(&mut rng, 2048)?;
     let rsa_pub = RsaPublicKey::from(&rsa_priv);
     let rsa_priv_der = rsa_priv.to_pkcs8_der()?;
     let protected_priv_key = user_key.encrypt(rsa_priv_der.as_bytes())?;
 
-    // Organization symmetric key (v1 64-byte) wrapped with RSA OAEP-SHA256 (Type 6)
     let org_v1_key = SymmetricKey::generate_v1()?;
     let wrapped_org_v1_key = wrap_rsa_key(
         &rsa_pub,
@@ -428,7 +414,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         org_v1_key.to_secret_bytes().as_slice(),
     )?;
 
-    // Second organization symmetric key (v2 32-byte) wrapped with RSA OAEP-SHA1 (Type 4)
     let org_v2_key = SymmetricKey::generate_v2()?;
     let wrapped_org_v2_key = wrap_rsa_key(
         &rsa_pub,
@@ -436,7 +421,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         org_v2_key.to_secret_bytes().as_slice(),
     )?;
 
-    // Cipher 1: v1 login inside allowed collection `col-agents` with `browser_fillable`
     let cipher_v1 = SyncCipher {
         id: "cipher-v1-in-scope".to_owned(),
         cipher_type: 1,
@@ -468,7 +452,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         attachments: Vec::new(),
     };
 
-    // Cipher 2: v2 Type 7 COSE `data` envelope inside allowed collection `col-agents`
     let v2_payload = serde_json::json!({
         "name": "Prod API Token (v2)",
         "notes": "rotated monthly",
@@ -504,7 +487,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         attachments: Vec::new(),
     };
 
-    // Cipher 3: OUT OF SCOPE personal/private collection — must NEVER be synced to agent store!
     let cipher_private = SyncCipher {
         id: "cipher-personal-secret".to_owned(),
         cipher_type: 1,
@@ -604,13 +586,11 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     cfg.kdf_policy = test_kdf_policy;
     let mut client = BitwardenClient::new(cfg)?;
 
-    // 1. Test personal API key login
     let api_tok = client
         .login_api_key("user.client-123", &SecretString::from("api-secret-xyz"))
         .await?;
     assert_eq!(api_tok.token_type, "Bearer");
 
-    // 2. Test password grant login (verifies prelogin + auth-email + Bitwarden headers)
     let (_pw_tok, derived_mk) = client.login_password(email, &password).await?;
     assert_eq!(derived_mk, master_key);
     {
@@ -625,7 +605,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         assert!(second.2.is_some());
     }
 
-    // 3. Sync v1 & v2 items into encrypted SQLite VaultStore, strictly scoped to `col-agents`
     let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let options = SyncOptions {
         allowed_collection_ids: HashSet::from(["col-agents".to_owned()]),
@@ -647,7 +626,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     assert_eq!(report.items_synced, 2);
     assert_eq!(report.items_skipped_out_of_scope, 1);
 
-    // 3b. Sync into a fresh store using ONLY client_credentials + derived UserKey (no master password!)
     let user_key_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let uk_client_cfg = ClientConfig::new(format!("http://{addr}"), "device-test-002");
     let uk_client = BitwardenClient::new(uk_client_cfg)?;
@@ -665,7 +643,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     assert!(load_cached_item(&user_key_store, "cipher-v2-in-scope")?.is_some());
     assert!(load_cached_item(&user_key_store, "cipher-personal-secret")?.is_none());
 
-    // 4. Test cipher creation + revisionDate conflict detection
     let new_item = VaultItem {
         id: "cipher-created-1".to_owned(),
         cipher_type: 1,
@@ -694,7 +671,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         .await?;
     assert_eq!(created.revision_date, "2026-12-11T01:00:00Z");
 
-    // Stale revisionDate must return RevisionConflict
     let conflict = client
         .update_cipher_v2(
             &org_v2_key,
@@ -708,7 +684,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         Err(BitwardenError::RevisionConflict { .. })
     ));
 
-    // Matching revisionDate succeeds
     let updated = client
         .update_cipher_v2(
             &org_v2_key,
@@ -719,7 +694,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
         .await?;
     assert_eq!(updated.revision_date, "2026-12-11T02:00:00Z");
 
-    // 5. Tamper rejection test: corrupt v2 ciphertext in mock server and verify sync rejects it
     let original_v2_data = {
         let mut guard = state.lock().await;
         let orig = guard
@@ -741,11 +715,9 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     );
     assert!(matches!(tampered_sync, Err(BitwardenError::Crypto(_))));
 
-    // Failed/tampered sync MUST NOT prune previously synced valid items
     assert!(load_cached_item(&store, "cipher-v1-in-scope")?.is_some());
     assert!(load_cached_item(&store, "cipher-v2-in-scope")?.is_some());
 
-    // 5b. S13 regression: restore v2, mark v1 deleted and move v2 out of scope -> pruned on sync!
     {
         let mut guard = state.lock().await;
         if let Some(c) = guard.sync_response.ciphers.get_mut(1) {
@@ -763,7 +735,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     assert_eq!(clean_sync.items_synced, 2);
     assert_eq!(clean_sync.items_pruned, 0);
 
-    // Now test pruning in a separate store clone so offline checks below still see v1+v2
     let prune_store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
     let initial_prune_resp = client.fetch_sync().await?;
     BitwardenClient::apply_sync_response_returning_user_key(
@@ -797,7 +768,6 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
     assert!(load_cached_item(&prune_store, "cipher-v1-in-scope")?.is_none());
     assert!(load_cached_item(&prune_store, "cipher-v2-in-scope")?.is_none());
 
-    // 6. Shut down the server completely and prove offline cache reads work!
     let _ = shutdown_tx.send(());
     let _ = server.await;
 
@@ -811,14 +781,12 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
 
     let cached_v2 = load_cached_item(&store, "cipher-v2-in-scope")?.ok_or("missing v2 item")?;
     assert_eq!(cached_v2.name, "Prod API Token (v2)");
-    // Login items (cipher_type == 1) are browser_fillable by default unless explicitly opted out.
     assert!(cached_v2.browser_fillable);
     assert_eq!(
         cached_v2.login.as_ref().and_then(|l| l.password.as_deref()),
         Some("v2-cose-secret-value")
     );
 
-    // Out-of-scope personal item MUST NOT exist in the agent cache!
     assert!(load_cached_item(&store, "cipher-personal-secret")?.is_none());
     Ok(())
 }
@@ -827,9 +795,7 @@ async fn end_to_end_v1_v2_sync_scoping_tamper_offline_and_crud() -> TestResult {
 fn browser_fillable_defaults_for_login_and_non_login_items() {
     use latch_bitwarden::is_browser_fillable;
 
-    // Login (type 1) is fillable by default
     assert!(is_browser_fillable(1, &[]));
-    // Explicit opt-out (case-insensitive, trimmed) disables Login fillability
     assert!(!is_browser_fillable(
         1,
         &[DecryptedField {
@@ -838,7 +804,6 @@ fn browser_fillable_defaults_for_login_and_non_login_items() {
             field_type: 0,
         }]
     ));
-    // Explicit true keeps Login fillable
     assert!(is_browser_fillable(
         1,
         &[DecryptedField {
@@ -847,9 +812,7 @@ fn browser_fillable_defaults_for_login_and_non_login_items() {
             field_type: 0,
         }]
     ));
-    // Secure Note (type 2) is NOT fillable by default
     assert!(!is_browser_fillable(2, &[]));
-    // Explicit true enables Secure Note fillability
     assert!(is_browser_fillable(
         2,
         &[DecryptedField {
@@ -1225,7 +1188,6 @@ async fn personal_v1_login_create_round_trips_and_v2_user_key_is_refused() -> Te
         ],
     };
 
-    // A v2 user key is refused before any request reaches the server.
     let v2_user_key = SymmetricKey::generate_v2()?;
     let refused = client
         .create_personal_cipher_v1(&v2_user_key, folder_id, &item)
@@ -1332,7 +1294,6 @@ fn validate_cipher_id_accepts_server_ids_and_rejects_path_injection() {
         );
     }
     assert!(validate_cipher_id(&"a".repeat(128)).is_ok());
-    // The echoed id is escaped so control characters cannot reach logs raw.
     let shown = validate_cipher_id("a\nb").map_err(|e| e.to_string());
     assert_eq!(shown, Err("invalid Bitwarden cipher id `a\\nb`".to_owned()));
 }
@@ -1500,7 +1461,6 @@ async fn soft_and_permanent_delete_update_sync_and_prune_the_mirror() -> TestRes
     assert_eq!(report.items_synced, 4);
     assert!(load_cached_item(&store, "del-soft")?.is_some());
 
-    // Soft delete: 200 with an empty body, cipher stays in sync with deletedDate and its folder.
     h.client.soft_delete_cipher("del-soft").await?;
     let after_soft = h.client.sync_strict().await?;
     let trashed = sync_cipher(&after_soft, "del-soft").ok_or("soft-deleted cipher vanished")?;
@@ -1524,7 +1484,6 @@ async fn soft_and_permanent_delete_update_sync_and_prune_the_mirror() -> TestRes
     assert!(load_cached_item(&store, "del-soft")?.is_none());
     assert!(load_cached_item(&store, "keep")?.is_some());
 
-    // Permanent delete: the cipher and its attachments disappear from sync.
     h.client.delete_cipher_permanent("del-hard").await?;
     let after_hard = h.client.sync_strict().await?;
     assert!(sync_cipher(&after_hard, "del-hard").is_none());
@@ -1538,11 +1497,9 @@ async fn soft_and_permanent_delete_update_sync_and_prune_the_mirror() -> TestRes
     assert!(load_cached_item(&store, "del-hard")?.is_none());
     assert!(load_cached_item(&store, "keep")?.is_some());
 
-    // A soft-deleted cipher can still be purged for good.
     h.client.delete_cipher_permanent("del-soft").await?;
     assert!(sync_cipher(&h.client.sync_strict().await?, "del-soft").is_none());
 
-    // 204 No Content is also success.
     h.state.lock().await.deletion.success_status = StatusCode::NO_CONTENT;
     h.client.soft_delete_cipher("keep").await?;
     let trashed = h.client.sync_strict().await?;
@@ -1573,7 +1530,6 @@ async fn delete_errors_map_missing_ciphers_and_keep_other_failures_distinct() ->
             "{reply:?}: {hard:?}"
         );
 
-        // A permissions 400 never reads as "not found", whatever the server flavor.
         for result in [
             h.client.soft_delete_cipher("locked").await,
             h.client.delete_cipher_permanent("locked").await,
@@ -1591,7 +1547,6 @@ async fn delete_errors_map_missing_ciphers_and_keep_other_failures_distinct() ->
     let locked = h.client.sync_strict().await?;
     assert!(sync_cipher(&locked, "locked").is_some_and(|c| c.deleted_date.is_none()));
 
-    // A 2xx reply with an unexpected body is not treated as a clean success.
     h.state.lock().await.deletion.success_body = "{}".to_owned();
     let odd = h.client.soft_delete_cipher("keep").await;
     assert!(
@@ -1601,7 +1556,6 @@ async fn delete_errors_map_missing_ciphers_and_keep_other_failures_distinct() ->
     h.state.lock().await.deletion.success_body = " \n".to_owned();
     h.client.delete_cipher_permanent("keep").await?;
 
-    // Invalid ids are refused before any request leaves the client.
     let sent_before = h.state.lock().await.deletion.requests;
     for bad in ["../x", "a/b", "a?b", "a#b", "%2f", "a b", "a\u{1}b", ""] {
         assert!(
@@ -1621,7 +1575,6 @@ async fn delete_errors_map_missing_ciphers_and_keep_other_failures_distinct() ->
     }
     assert_eq!(h.state.lock().await.deletion.requests, sent_before);
 
-    // Deleting without a bearer token fails locally as Unauthenticated.
     let anonymous = BitwardenClient::new(ClientConfig::new("http://127.0.0.1:9", "dev-anon"))?;
     assert!(matches!(
         anonymous.soft_delete_cipher("keep").await,
@@ -1651,13 +1604,11 @@ async fn sync_strict_refuses_missing_or_null_ciphers_that_fetch_sync_tolerates()
             "{raw}: {strict:?}"
         );
     }
-    // The lenient path still reads `"ciphers": null` as an empty vault.
     h.state.lock().await.raw_sync = Some(serde_json::json!({
         "profile": profile.clone(), "ciphers": null
     }));
     assert!(h.client.fetch_sync().await?.ciphers.is_empty());
 
-    // An explicitly empty array is a valid, empty vault for the strict path too.
     h.state.lock().await.raw_sync = Some(serde_json::json!({
         "profile": profile, "ciphers": []
     }));

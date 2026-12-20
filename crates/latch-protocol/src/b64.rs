@@ -1,5 +1,3 @@
-//! Strict base64url without padding (RFC 4648 §5).
-
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 

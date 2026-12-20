@@ -750,7 +750,6 @@ async fn commit_refuses_disappeared_or_changed_items_policy_and_unlock_generatio
         );
         f.api.remote.lock().await.sync_response.ciphers[0] = original.clone();
     }
-    // A changed deletedDate has the same display text but a different snapshot.
     f.api.remote.lock().await.sync_response.ciphers[0].deleted_date = Some("first".into());
     let token = f.token(true).await?;
     f.api.remote.lock().await.sync_response.ciphers[0].deleted_date = Some("second".into());
@@ -1127,7 +1126,6 @@ async fn deleting_during_totp_rollover_prevents_delayed_delivery() -> TestResult
         .map_err(|_| "config")?
         .daemon
         .default_browser_fill_tier = ApprovalTier::Auto;
-    // Put the next boundary three seconds away, independent of the wall clock phase.
     let period = chrono::Utc::now().timestamp() + 3;
     {
         let db = f.store()?;

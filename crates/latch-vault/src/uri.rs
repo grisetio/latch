@@ -1,11 +1,3 @@
-//! Canonical secret references: `latch://[<vault>/]<item>/<field>` and the Deadbolt-compatible
-//! `deadbolt://[<vault>/]<item>/<field>`.
-//!
-//! Each segment is percent-decoded the way Deadbolt does it (`%2F` is `/`, `%25` is `%`), must be
-//! non-empty, and must be free of control characters. Fields are `username`, `password`, `totp`,
-//! or `field:<name>`; `deadbolt://` also accepts a bare custom field name (and `otp` for the
-//! one-time code). Reserved `latch.*` metadata fields are never addressable.
-
 use crate::error::VaultError;
 use crate::model::{ItemCandidate, is_latch_metadata_field};
 use std::fmt;
@@ -13,7 +5,6 @@ use std::fmt;
 pub const LATCH_SCHEME: &str = "latch://";
 pub const DEADBOLT_SCHEME: &str = "deadbolt://";
 
-/// Longest reference accepted, well beyond any real vault/item/field triple.
 const MAX_REFERENCE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -31,25 +22,19 @@ impl UriScheme {
     }
 }
 
-/// Which value of an item a reference names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FieldSelector {
     Username,
     Password,
-    /// The current TOTP code (never the seed).
     Totp,
-    /// A custom field, by exact name.
     Custom(String),
 }
 
 impl FieldSelector {
-    /// Parses the canonical grammar: `username`, `password`, `totp`, or `field:<name>`.
     pub fn parse(spec: &str) -> Result<Self, VaultError> {
         Self::parse_for(UriScheme::Latch, spec)
     }
 
-    /// `deadbolt://` names fields the way Deadbolt does: a bare custom field name, with `otp`
-    /// for the one-time code.
     pub fn parse_for(scheme: UriScheme, spec: &str) -> Result<Self, VaultError> {
         let selector = match spec {
             "username" => Self::Username,
@@ -74,7 +59,6 @@ impl FieldSelector {
         Ok(selector)
     }
 
-    /// The canonical spec: `username`, `password`, `totp`, or `field:<name>`.
     pub fn spec(&self) -> String {
         match self {
             Self::Username => "username".to_owned(),
@@ -110,7 +94,6 @@ fn check_custom_field_name(name: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// A parsed secret reference. `field` is the canonical field spec.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SecretUriRef {
     pub scheme: UriScheme,
@@ -191,7 +174,6 @@ impl fmt::Display for SecretUriRef {
     }
 }
 
-/// Encodes a segment the way Deadbolt does: only `%` and `/` are escaped.
 pub fn percent_encode(segment: &str) -> String {
     segment.replace('%', "%25").replace('/', "%2F")
 }
@@ -229,13 +211,6 @@ fn percent_decode(segment: &str) -> Result<String, VaultError> {
     Ok(decoded)
 }
 
-/// Finds the one item `query` names.
-///
-/// An exact item ID wins outright. Otherwise every item whose ID starts with `query` (when
-/// `query` has at least 8 characters, or at least 4 hex digits as Deadbolt short IDs do) and
-/// every item whose name equals `query` case-insensitively are candidates together. Exactly one
-/// candidate resolves; two or more fail closed with `AmbiguousItem`, so a short ID can never
-/// silently shadow a title or the other way round.
 pub fn resolve_item_in_list<'a, T: ItemCandidate>(
     items: &'a [T],
     query: &str,
@@ -423,7 +398,6 @@ mod tests {
                 "{bad:?}: {err:?}"
             );
         }
-        // Only the exact `latch.` prefix is reserved.
         assert!(SecretUriRef::parse("latch://GitHub/field:latchkey").is_ok());
     }
 
@@ -470,23 +444,19 @@ mod tests {
 
     #[test]
     fn ambiguity_and_absence_fail_closed() {
-        // A shared prefix names two items.
         assert!(matches!(
             resolve("3f2a9c0"),
             Err(VaultError::AmbiguousItem { ref candidates }) if candidates.len() == 2
         ));
-        // Two titles differing only in case.
         assert!(matches!(
             resolve("TWIN"),
             Err(VaultError::AmbiguousItem { ref candidates })
                 if candidates == &["dup-1".to_owned(), "dup-2".to_owned()]
         ));
-        // A hex short ID of one item and the title of another never pick one silently.
         assert!(matches!(
             resolve("beef"),
             Err(VaultError::AmbiguousItem { ref candidates }) if candidates.len() == 2
         ));
-        // Non-hex prefixes shorter than 8 characters are not prefixes.
         assert!(matches!(resolve("local-0"), Err(VaultError::NotFound(_))));
         assert!(matches!(resolve("3f2"), Err(VaultError::NotFound(_))));
         assert!(matches!(resolve("Nope"), Err(VaultError::NotFound(_))));

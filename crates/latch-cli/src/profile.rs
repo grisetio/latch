@@ -1,7 +1,3 @@
-//! First-class profile directory resolution and lifecycle operations
-//! (`latch profile create|list|handover|destroy`) with hardware-signed approvals.
-//! `latch profile start|stop` live in `service.rs` and share its service identity helpers.
-
 use crate::client::{send_admin_request, send_agent_request};
 use crate::service::uninstall_profile_service;
 use latch_daemon::{
@@ -45,9 +41,6 @@ pub(crate) fn config_dir_of(paths: &ProfilePaths) -> PathBuf {
         .unwrap_or_else(default_config_dir)
 }
 
-/// Resolves the active `latch.toml` for `profile`: `--config`, then `LATCH_CONFIG` (for
-/// `personal`), then the profile's standard path (`~/.config/latch/latch.toml` or
-/// `~/.config/latch/profiles/<name>/latch.toml`, honoring `XDG_CONFIG_HOME`).
 pub fn resolve_config_path(explicit: Option<&Path>, profile: &str) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
@@ -100,8 +93,6 @@ pub fn discover_profile_names() -> Vec<String> {
     names
 }
 
-/// Requests, waits for, and atomically consumes a Tier 3 hardware-signed approval via `admin.sock`.
-/// Never bypasses hardware approval; fails closed if denied, expired, or unreachable.
 pub fn request_and_consume_hardware_approval(
     admin_sockets: &[PathBuf],
     action: DestructiveAction,
@@ -186,7 +177,6 @@ pub fn request_and_consume_hardware_approval(
     ))
 }
 
-/// Requests and waits for a Tier 3 `HandoverExport` approval token (consumed inside `HandoverExport`).
 pub fn request_handover_export_token(
     admin_sock: &Path,
     approval_target: &str,
@@ -244,10 +234,7 @@ pub struct ProfileCreateArgs {
     pub ssh_targets: Vec<String>,
     pub rclone_targets: Vec<String>,
     pub local_targets: Vec<String>,
-    /// Enrolled approval key directories (`keys_dirs`); empty inherits from `personal`.
     pub keys_dirs: Vec<PathBuf>,
-    /// Relay approver socket (for example an external `elevation.sock`); `None` inherits the
-    /// `personal` profile's approvers.
     pub approver_socket: Option<PathBuf>,
 }
 
@@ -341,8 +328,6 @@ pub fn profile_create(args: ProfileCreateArgs, json_mode: bool) -> Result<(), St
 
     let (rev_port, fwd_port) = allocate_profile_ports(&args.name);
 
-    // Inherit key directories and approvers from the personal config when not supplied, so a
-    // new profile is approved by the same enrolled hardware keys.
     let personal_cfg = resolve_config_path(None, DEFAULT_PROFILE)
         .ok()
         .and_then(|p| DaemonConfig::load_from_path(&p).ok());
@@ -362,7 +347,6 @@ pub fn profile_create(args: ProfileCreateArgs, json_mode: bool) -> Result<(), St
         }]
     });
 
-    // Parse backup targets
     let mut targets = Vec::new();
     for spec in &args.ssh_targets {
         targets.push(parse_ssh_target(spec)?);
@@ -374,8 +358,6 @@ pub fn profile_create(args: ProfileCreateArgs, json_mode: bool) -> Result<(), St
         targets.push(parse_local_target(spec)?);
     }
 
-    // Prepare crypto-shred key in memory only; persist it only after `DaemonConfig::starter`
-    // validates the full profile config.
     let mut pending_crypto_shred_key: Option<(PathBuf, Zeroizing<String>)> = None;
     let backup_cfg = match args.backup_mode {
         Some(BackupKeyMode::CryptoShred) => {
@@ -448,7 +430,6 @@ pub fn profile_create(args: ProfileCreateArgs, json_mode: bool) -> Result<(), St
     let toml_text =
         toml::to_string_pretty(&cfg).map_err(|e| format!("failed serializing latch.toml: {e}"))?;
 
-    // Validation succeeded: now create 0700 directories and persist K_profile + latch.toml.
     create_dir_0700(&config_dir)?;
     create_dir_0700(&paths.data_dir)?;
     create_dir_0700(&paths.runtime_dir)?;
@@ -770,8 +751,6 @@ pub fn profile_destroy(
     let remote_targets: Vec<BackupTargetConfig> =
         backup_cfg.map(|b| b.targets.clone()).unwrap_or_default();
     let is_crypto_shred = backup_cfg.is_some_and(|b| b.key_mode == BackupKeyMode::CryptoShred);
-    // Without the backup engine, remote backups could not be purged: refuse before asking
-    // for an approval rather than leave a profile's backups behind.
     if !dry_run && !remote_targets.is_empty() && !cfg!(feature = "backup") {
         return Err(format!(
             "profile `{name}` has backup targets, but this latch was built without the `backup` feature; rebuild with it to destroy the profile and its backups"
@@ -817,11 +796,6 @@ pub fn profile_destroy(
         return Ok(());
     }
 
-    // Build ordered list of candidate admin sockets for Tier 3 hardware-signed approval:
-    // 1. Explicit CLI `--admin-socket` if provided
-    // 2. The profile's own `admin.sock`
-    // 3. Fallback to the `personal` daemon's `admin.sock` (`LATCH_ADMIN_SOCKET` env or default) if the profile daemon is stopped.
-    // NEVER bypasses hardware approval!
     let mut candidate_socks = Vec::new();
     if let Some(s) = admin_arg.cli_only() {
         candidate_socks.push(s.to_path_buf());
@@ -874,17 +848,14 @@ pub fn profile_destroy(
         120,
     )?;
 
-    // 1. Stop profile daemon gracefully if running, then unload and remove its service definition
     if profile_admin_sock.exists() {
         let _ = send_admin_request(&profile_admin_sock, AdminRequest::Shutdown);
         std::thread::sleep(Duration::from_millis(150));
     }
     uninstall_profile_service(name)?;
 
-    // 2. Purge every configured remote backup target for this profile
     let purged_remote_files = purge_remote_backups(name, &remote_targets)?;
 
-    // 3. Overwrite and unlink local K_profile if present
     let mut key_shredded = false;
     if let Some(key_path) = &local_key_path
         && key_path.exists()
@@ -893,7 +864,6 @@ pub fn profile_destroy(
         key_shredded = true;
     }
 
-    // 4. Remove local data/runtime/config directories
     let mut removed_paths = Vec::new();
     for dir in [
         paths.data_dir.clone(),
@@ -934,8 +904,6 @@ pub fn profile_destroy(
     Ok(())
 }
 
-/// Value-free backup inventory for `profile handover`: one JSON entry and one text line per
-/// target. Empty when nothing is configured or the backup engine is not built in.
 #[cfg(feature = "backup")]
 fn backup_inventory(cfg: Option<&DaemonConfig>, name: &str) -> Vec<(serde_json::Value, String)> {
     let Some(b) = cfg
@@ -1140,8 +1108,6 @@ pub(crate) fn write_file_0600_new(path: &Path, bytes: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
-/// Atomically installs a new `0600` file via a sibling temp file and `hard_link`, refusing
-/// to overwrite an existing file or follow symlinks.
 pub(crate) fn write_file_0600_atomic_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let file_name = path
         .file_name()

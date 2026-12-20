@@ -1,5 +1,3 @@
-//! `latchd` binary entrypoint.
-
 use clap::Parser;
 use latch_daemon::{DaemonConfig, LatchDaemon};
 use latch_platform::{AgeSeUnsealer, HardeningOptions, KeyUnsealer, harden_process};
@@ -10,8 +8,12 @@ use std::sync::Arc;
 #[derive(Parser, Debug)]
 #[command(name = "latchd", version, about = "latch agentic secret broker daemon")]
 struct Args {
-    /// Path to declarative `latch.toml` configuration file.
-    #[arg(short, long, env = "LATCH_CONFIG")]
+    #[arg(
+        short,
+        long,
+        env = "LATCH_CONFIG",
+        help = "Path to declarative `latch.toml` configuration file"
+    )]
     config: PathBuf,
 }
 
@@ -25,7 +27,6 @@ fn main() -> ExitCode {
         }
     };
 
-    // Harden process BEFORE initializing the multi-threaded Tokio runtime.
     if let Err(e) = harden_process(&HardeningOptions {
         allow_debugger_attach: cfg.daemon.allow_debugger_attach,
         skip_env_scrub: false,

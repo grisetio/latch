@@ -1,5 +1,3 @@
-//! `git-credential-latch` — standard Git credential helper speaking `agent.sock`.
-
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

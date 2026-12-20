@@ -24,8 +24,6 @@ enum Format {
         "target_approver", "target_vault_exec",
     ])),
     group(ArgGroup::new("exec").args(["target_approver", "target_vault_exec"])),
-    // Require groups because clap waives a direct requirement if the
-    // requested flag conflicts with an already-selected mode.
     group(ArgGroup::new("offline").arg("vectors")),
     group(ArgGroup::new("generate").arg("generate_schemas")),
     group(ArgGroup::new("agent").arg("target_agent")),
@@ -47,8 +45,12 @@ struct Cli {
     target_agent: Option<PathBuf>,
     #[arg(long, requires = "agent", default_value = "conformance")]
     session_id: String,
-    /// Require this capability in the catalog without requesting a lease.
-    #[arg(long, requires = "agent", value_parser = parse_cap)]
+    #[arg(
+        long,
+        requires = "agent",
+        value_parser = parse_cap,
+        help = "Require this capability in the catalog without requesting a lease"
+    )]
     test_cap: Option<CapId>,
     #[arg(long, value_name = "SOCK")]
     target_browser: Option<PathBuf>,
@@ -60,8 +62,11 @@ struct Cli {
     now: Option<i64>,
     #[arg(long, value_name = "CMD")]
     target_vault_exec: Option<PathBuf>,
-    /// Resolve only this explicitly selected test item.
-    #[arg(long, requires = "vault")]
+    #[arg(
+        long,
+        requires = "vault",
+        help = "Resolve only this explicitly selected test item"
+    )]
     item: Option<String>,
     #[arg(long, requires = "vault", default_value = "password")]
     field: String,

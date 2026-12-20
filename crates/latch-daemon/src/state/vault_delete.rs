@@ -1,5 +1,3 @@
-//! Deletion is a signed transition from one live Bitwarden snapshot. Only the
-//! local half of an interrupted transition can be retried without a new signature.
 use super::*;
 use bitwarden::WriteSession;
 use latch_bitwarden::{CIPHER_TYPE_LOGIN, CIPHER_TYPE_SECURE_NOTE, SyncCipher, is_mirror_row};
@@ -8,8 +6,6 @@ use latch_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-// The store reads sealed metadata by key. All updates to this table are
-// serialized by vault_writes, including recovery during sync.
 const INTENTS: &str = "vault_delete_intent:v1";
 type StoreOwner = Weak<Mutex<VaultStore>>;
 
@@ -46,7 +42,6 @@ struct Intent {
     account: String,
     caller_uid: u32,
     created_unix: i64,
-    // Preserve the value-free receipt even when neither side has a row left.
     receipt: VaultDeleteResult,
 }
 
@@ -169,7 +164,6 @@ fn approval_target(plan: &VaultDeletePlan) -> CaptureResult<String> {
     } else {
         "note"
     };
-    // Touch ID reserves the last three characters for its truncation marker.
     let fixed = format!("{mode} {} \"\" {kind}", plan.item_id);
     let room = 93usize
         .checked_sub(fixed.len())
@@ -280,8 +274,6 @@ impl DeleteRequest {
         })
     }
 
-    // Re-read the policy after network I/O. Keep the same config and vault
-    // guards through the decision, token consumption and intent write.
     fn with_plan<T>(
         &self,
         state: &DaemonState,
@@ -307,8 +299,6 @@ impl DeleteRequest {
                 return decide(store, None);
             };
             let plan = self.plan(&cfg, bw, &live.session, cipher, store, denied)?;
-            // The target may be abbreviated. Bind unabridged metadata and
-            // the encrypted cipher as well, including the exact deletedDate.
             let bytes = serde_json::to_vec(&(
                 &live.account,
                 cipher,
@@ -336,8 +326,6 @@ impl DeleteRequest {
         store: &VaultStore,
         denied_bindings: Vec<String>,
     ) -> CaptureResult<VaultDeletePlan> {
-        // Deliberately narrower than sync: never delete an organization item,
-        // an unfoldered login, or a login admitted only by include_personal_logins.
         if cipher.organization_id.is_some() || !cipher.collection_ids.is_empty() {
             return Err(capture_denied(
                 "only personal items outside collections can be deleted",
@@ -464,8 +452,6 @@ impl WriteSession {
         if folders.next().is_some() {
             return Err(capture_denied("ambiguous Bitwarden folder"));
         }
-        // decrypt_sync is the public v1/v2 decoder. Give it only this authorized
-        // personal item. Its normal mirror filter skips items already in Trash.
         let mut copy = cipher.clone();
         copy.deleted_date = None;
         let one = SyncResponse {
@@ -536,7 +522,6 @@ impl DaemonState {
             let Some((plan, snapshot)) =
                 plan.filter(|(plan, _)| request.permanent || !plan.already_trashed)
             else {
-                // A stale preflight must not evict an item restored by a concurrent sync.
                 let _write = self.vault_writes.lock().await;
                 let fresh = request.inspect(self).await?;
                 if !fresh.owner.ptr_eq(&inspection.owner) || fresh.account != inspection.account {
@@ -564,8 +549,6 @@ impl DaemonState {
                 .0
         };
 
-        // Dropping the RPC future on client EOF detaches this task. The writer
-        // still owns confirmation, eviction, and the final durable audit event.
         let state = Arc::clone(self);
         tokio::spawn(async move {
             let _write = state.vault_writes.lock().await;
@@ -616,8 +599,6 @@ impl DaemonState {
         } else {
             session.client.soft_delete_cipher(&request.item_id).await
         };
-        // A proxy 404 can mask an active item, and a lost reply can mask a
-        // successful mutation. Never infer absence from the HTTP status.
         let verified = match session.client.sync_strict().await {
             Ok(sync) if sync.profile.id == session.sync.profile.id => {
                 confirmed(&sync, &intent.receipt).unwrap_or(false)
@@ -662,7 +643,6 @@ impl DaemonState {
         if let Some(intent) = existing {
             return self.finish_intent(&owner, intent, VaultDeleteOutcome::Reconciled);
         }
-        // A typo is never a successful deletion or authority to purge an overlay.
         self.evict_deleted(&owner, &request.item_id, false, false)?;
         Err(not_found())
     }
@@ -699,8 +679,6 @@ impl DaemonState {
                     .map_err(storage_error)?;
             Ok((mirror, overlay))
         });
-        // Even a failed overlay write must not leave the deleted mirror's
-        // dynamic grants in service. Keep the intent until both steps succeed.
         if invalidate {
             self.rebuild_runtime_bindings().map_err(storage_error)?;
         }
@@ -726,7 +704,6 @@ impl DaemonState {
         };
         self.try_append_audit(intent.event("vault_delete_complete", decision))?;
         let (mirror, overlay) = eviction?;
-        // A crash before this point leaves a receipt for the next strict sync.
         if intent.receipt.approving_key_id.is_some() {
             self.with_delete_store(owner, |store| intent.record(store, false))?;
         }
@@ -740,7 +717,6 @@ impl DaemonState {
         Ok(intent.receipt)
     }
 
-    // Both sync paths call this under vault_writes, after applying a strict snapshot.
     pub(super) fn reconcile_deletions(
         &self,
         sync: &SyncResponse,

@@ -6,14 +6,52 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate release
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-validate-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify tag and changelog section
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}" python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          manifest = tomllib.loads(Path("Cargo.toml").read_text())
+          expected = manifest["workspace"]["package"]["version"]
+          if version != expected:
+              raise SystemExit(f"Tag v{version} does not match Cargo.toml version {expected}")
+
+          changelog = Path("CHANGELOG.md").read_text()
+          sections = re.split(r"^##[ \t]+", changelog, flags=re.MULTILINE)[1:]
+          heading_re = re.compile(rf"\[{re.escape(version)}\](?:[ \t]+-[ \t]+\d{{4}}-\d{{2}}-\d{{2}})?")
+          notes = []
+          for section in sections:
+              heading, _, body = section.partition("\n")
+              if heading_re.fullmatch(heading.strip()):
+                  notes.append(body.strip("\n"))
+          if len(notes) != 1 or not notes[0].strip():
+              raise SystemExit(f"CHANGELOG.md must have one non-empty ## [{version}] section")
+          PY
+
   build:
     name: Build (${{ matrix.target }})
+    needs: validate
+    concurrency:
+      group: ${{ github.workflow }}-build-${{ github.ref }}-${{ matrix.target }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
@@ -26,13 +64,11 @@ jobs:
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
       - name: Build Rust release binaries
         env:
           TARGET: ${{ matrix.target }}
@@ -91,7 +127,7 @@ jobs:
               shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
             fi
           )
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
@@ -101,8 +137,44 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: ${{ github.workflow }}-publish-${{ github.ref }}
+      cancel-in-progress: false
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Extract changelog release notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}" python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          manifest = tomllib.loads(Path("Cargo.toml").read_text())
+          expected = manifest["workspace"]["package"]["version"]
+          if version != expected:
+              raise SystemExit(f"Tag v{version} does not match Cargo.toml version {expected}")
+
+          changelog = Path("CHANGELOG.md").read_text()
+          sections = re.split(r"^##[ \t]+", changelog, flags=re.MULTILINE)[1:]
+          heading_re = re.compile(rf"\[{re.escape(version)}\](?:[ \t]+-[ \t]+\d{{4}}-\d{{2}}-\d{{2}})?")
+          notes = []
+          for section in sections:
+              heading, _, body = section.partition("\n")
+              if heading_re.fullmatch(heading.strip()):
+                  notes.append(body.strip("\n"))
+          if len(notes) != 1 or not notes[0].strip():
+              raise SystemExit(f"CHANGELOG.md must have one non-empty ## [{version}] section")
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "release-notes.md"
+          output.write_text(notes[0] + "\n")
+          PY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: dist-*
           path: dist
@@ -111,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          LC_ALL=C sort -k2,2 *.tar.gz.sha256 > SHA256SUMS
+          LC_ALL=C sort -k2,2 -- *.tar.gz.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Render Homebrew formula
         env:
@@ -166,4 +238,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes dist/*
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --notes-file "$RUNNER_TEMP/release-notes.md" dist/*

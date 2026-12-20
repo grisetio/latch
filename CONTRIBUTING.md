@@ -1,18 +1,18 @@
 # Contributing to Latch
 
-Thank you for contributing to Latch. This guide describes the development environment, verification commands, coding invariants, and review expectations for the workspace.
+This guide describes the development environment, verification commands, invariants, and pull request expectations for the workspace.
 
 ## Development Environment
 
 ### Using Nix (Recommended)
 
-Enter the pinned development shell from the repository root:
+Enter the pinned development shell from the repository root (`.envrc` also supports `direnv allow`):
 
 ```sh
 nix develop
 ```
 
-The Nix shell provides Rust, Cargo, Clippy, `rustfmt`, `pkg-config`, `sqlite`, `openssl`, and `age`. `nix build` and `nix flake check` also wrap binaries with `libfido2`.
+The Nix shell provides `rustc`, `cargo`, `clippy`, `rustfmt`, `pkg-config`, `sqlite`, `libfido2`, `age`, `just`, `alejandra`, `actionlint`, `shellcheck`, `check-comments`, and `check-actions-pinned`. `nix build` and `nix flake check` also wrap binaries with `libfido2`.
 
 ### Without Nix
 
@@ -20,22 +20,25 @@ Install the following tools:
 
 - Rust `1.89` or newer (edition `2024`), with `rustfmt` and `clippy`.
 - `pkg-config` and a C toolchain (`rusqlite` compiles bundled SQLite in standard Cargo builds).
-- `libfido2` command-line tools (`fido2-assert` and `fido2-token`) if you work on `latch-approve-fido2` or local FIDO2 approvals.
+- `libfido2` command-line tools (`fido2-assert`, `fido2-cred`, and `fido2-token`) if you work on `latch-approve-fido2` or local FIDO2 approvals.
 - Xcode Command Line Tools (`swiftc`) on macOS if you build `native/latch-se-approver`.
+- `just` to run the `Justfile` entrypoints directly.
 
 ## Verification Commands
 
-Run these checks before opening or updating a pull request:
+Drive checks through `Justfile` before opening or updating a pull request:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo test -p latch-cli --no-default-features
+just check
+just fmt-check
+just check-comments
+just lint
+just test
+just test --verbose
 nix flake check
 ```
 
-If you edit `native/latch-se-approver/main.swift` on macOS, also verify compilation:
+`just check` runs the full local check suite. If you edit `native/latch-se-approver/main.swift` on macOS, also verify compilation:
 
 ```sh
 swiftc -O native/latch-se-approver/main.swift -o /tmp/latch-se-approver
@@ -43,10 +46,6 @@ swiftc -O native/latch-se-approver/main.swift -o /tmp/latch-se-approver
 
 ## Workspace Invariants
 
-Workspace lints are configured in the root `Cargo.toml` and enforced in CI:
-
-- **No unsafe code outside platform FFI:** The workspace sets `unsafe_code = "forbid"`. Only minimal, audited OS FFI inside `crates/latch-platform` may override this rule.
-- **No panicking shortcuts in library or binary code:** Clippy denies `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro`, `string_slice`, `wildcard_enum_match_arm`, `allow_attributes`, and `allow_attributes_without_reason`. Propagate errors explicitly, match enum variants exhaustively, and use safe indexing or slicing.
 - **Zeroize secret material:** Keep passwords, tokens, private keys, and decrypted payloads inside zeroized types (`SecretBytes`, `SecretString`, `ZeroizeOnDrop`) with redacted `Debug` implementations. Never log secret values or HTTP request bodies.
 - **Fail closed on security checks:** Configuration loading, peer credential verification, process-tree taint checks, signature verification, and vault provider checks must fail closed on ambiguity or error.
 

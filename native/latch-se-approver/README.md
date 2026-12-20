@@ -22,7 +22,10 @@ Generates a Secure Enclave P-256 signing key protected by `[.privateKeyUsage, .b
 latch-se-approver keygen \
   --key-file ~/.local/share/latch/se-approver.key \
   --label "MacBook Touch ID" \
-  > /etc/latch/keys/$USER/<keyId>.json
+  > /tmp/<keyId>.json
+
+sudo install -d -o root -m 0755 "/etc/latch/keys/$USER"
+sudo install -o root -m 0644 /tmp/<keyId>.json "/etc/latch/keys/$USER/<keyId>.json"
 ```
 
 ### `info`

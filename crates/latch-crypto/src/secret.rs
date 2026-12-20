@@ -1,10 +1,7 @@
-//! Zeroized secret byte and string containers with redacted `Debug` and constant-time equality.
-
 use std::fmt;
 use subtle::ConstantTimeEq as _;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Sensitive byte buffer zeroized on drop, with constant-time equality and redacted `Debug`.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretBytes(Vec<u8>);
 
@@ -60,7 +57,6 @@ impl fmt::Debug for SecretBytes {
     }
 }
 
-/// Sensitive UTF-8 string zeroized on drop, with constant-time equality and redacted `Debug`.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretString(String);
 

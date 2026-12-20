@@ -79,7 +79,6 @@ async fn rpc_agent_as(
     Ok(decode_ndjson_line(&reply)?)
 }
 
-/// `run_open` that releases one blind capture or one vault item field to a child process.
 fn release_request(
     capture_id: Option<&str>,
     item_id: Option<&str>,
@@ -107,7 +106,6 @@ fn release_request(
     }
 }
 
-/// The secret a `run_open` released to the child process.
 fn released_exec_env(reply: AgentResponse) -> TestResult<RedactedExecEnv> {
     match reply.payload {
         Some(AgentResponsePayload::RunOpened(mut opened)) => opened
@@ -240,9 +238,6 @@ fn base_daemon_section(tmp: &Path, keys_dir: &Path, profile: Option<&str>) -> Da
     }
 }
 
-/// Spawns a mock `elevation.sock` relay that verifies canonical payload structure, records
-/// every received `CapabilityApprovalPayload`, signs with `LATCH_CAPABILITY_CONTEXT`, and reads
-/// back `ElevationSocketResult`.
 async fn spawn_mock_relay(
     sock_path: &Path,
     signing_key: SigningKey,
@@ -334,7 +329,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
     let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
 
-    // 1. Login item with saved URI `https://samsonite.com` (default SignedApproval, browser_fillable=true)
     daemon.state().store_vault_item(&VaultItem {
         id: "uuid-samsonite-001".to_owned(),
         cipher_type: 1,
@@ -355,7 +349,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         fields: Vec::new(),
     })?;
 
-    // 2. Login item with `latch.approval_tier = auto` opt-in
     daemon.state().store_vault_item(&VaultItem {
         id: "uuid-auto-002".to_owned(),
         cipher_type: 1,
@@ -380,7 +373,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         }],
     })?;
 
-    // 3. Public-suffix shared hosting item (`a.github.io`) must NEVER match `b.github.io`
     daemon.state().store_vault_item(&VaultItem {
         id: "uuid-ghpages-003".to_owned(),
         cipher_type: 1,
@@ -401,7 +393,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         fields: Vec::new(),
     })?;
 
-    // ListForOrigin on `https://my.samsonite.com` matches `https://samsonite.com` via PSL and returns canonical `page_origin`!
     let list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -421,7 +412,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
     assert_eq!(list.items[0].origin, "https://my.samsonite.com");
     assert!(list.items[0].requires_approval);
 
-    // `b.github.io` MUST NOT match `a.github.io`!
     let gh_list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -437,7 +427,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
     .await?;
     assert!(gh_list.items.is_empty());
 
-    // ResolveFill with mismatched form_action_origin MUST fail OriginMismatch even on same base domain!
     let bad_form: ResolveFillResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ResolveFill(ResolveFillRequest {
@@ -462,7 +451,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch
     ));
 
-    // First ResolveFill for Samsonite triggers Tier 2 SignedApproval via mock relay!
     let nonce = b64::encode(&[0x44u8; 32]);
     let fill_req = ResolveFillRequest {
         vault_id: None,
@@ -492,7 +480,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         ResolveFillResponse::Ok(_) => return Err("expected NeedsApproval on first call".into()),
     };
 
-    // Wait for mock relay to sign and deliver the hardware approval
     let _ = daemon
         .state()
         .wait_for_approval(
@@ -503,7 +490,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         )
         .await;
 
-    // Verify approval payload: host.name has `[work]` profile label and target has `via samsonite.com`!
     {
         let obs = observed_payloads.lock().await;
         assert_eq!(obs.len(), 1);
@@ -519,7 +505,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         assert_eq!(obs[0].capability.max_uses, 100);
     }
 
-    // Retry with same `(origin, item_id, nonce)` immediately succeeds and returns canonical `page_origin`!
     let second: ResolveFillResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ResolveFill(fill_req.clone()),
@@ -534,7 +519,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         ResolveFillResponse::Err(e) => return Err(format!("expected ok retry, got {e:?}").into()),
     }
 
-    // Third attempt with the SAME nonce reuses the 5-use lease without another approval!
     let third: ResolveFillResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ResolveFill(fill_req),
@@ -543,7 +527,6 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
     assert!(matches!(third, ResolveFillResponse::Ok(_)));
     assert_eq!(observed_payloads.lock().await.len(), 1);
 
-    // Item with `latch.approval_tier = auto` works immediately without approval!
     let auto_list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -1061,7 +1044,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
 
     let local_id = standard::restore_local_backup(&daemon).await?;
 
-    // 1. Initial sync with API key + master password (`save_credentials = true`)
     let sync_resp = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::Sync {
@@ -1077,7 +1059,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
     assert_eq!(sync_resp.code, DecisionCode::Ok);
     assert!(last_sync(daemon.agent_socket_path()).await?.is_some());
 
-    // The empty Bitwarden snapshot prunes missing mirror rows, never restored local rows.
     {
         let shared = standard::shared_store(&daemon)?;
         let db = shared.lock().map_err(|_| "poison")?;
@@ -1089,7 +1070,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
         );
     }
 
-    // Master password must NEVER appear anywhere in SQLite on disk OR in sealed metadata!
     let db_bytes = std::fs::read(&db_path)?;
     assert!(
         !db_bytes
@@ -1110,7 +1090,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
         assert!(sealed_text.contains("user_key_b64"));
     }
 
-    // 2. Mutate mock Bitwarden server to add a new Samsonite Login item (`https://samsonite.com`)
     {
         let mut g = bw_state.lock().await;
         g.sync_response.ciphers.push(SyncCipher {
@@ -1141,9 +1120,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
         });
     }
 
-    // 3. Query `browser_list_for_origin("https://my.samsonite.com")`: misses local cache ->
-    //    triggers on-demand sync via `client_credentials` + cached `UserKey` (zero master password!)
-    //    and immediately returns the newly added item with canonical `page_origin`!
     let list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -1169,7 +1145,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
         assert_eq!(g.client_cred_grants, 2);
     }
 
-    // Start with a stale cached item and no in-process freshness or throttle history.
     daemon.shutdown().await;
     let daemon = LatchDaemon::start(cfg, None, Some(unsealer), Vec::new()).await?;
     let agent = daemon.agent_socket_path();
@@ -1197,7 +1172,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
     assert_eq!(bw_state.lock().await.client_cred_grants, 2);
 
     {
-        // Hold the mock server until both requests have read the stale item.
         let mut server = bw_state.lock().await;
         let item = &mut server.sync_response.ciphers[0];
         item.revision_date = "2026-12-11T06:00:00Z".to_owned();
@@ -1252,7 +1226,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
     assert_eq!(event["session_id"], "agent-inspection");
     assert_eq!(bw_state.lock().await.client_cred_grants, 3);
 
-    // 4. Local secret mutations MUST be refused on Bitwarden backend!
     let refused = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::SecretSet {
@@ -1271,7 +1244,6 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
     .await?;
     assert_eq!(refused.code, DecisionCode::Denied);
 
-    // 5. ForgetSyncCredentials removes cached creds so credential-less Sync fails cleanly
     let forgot = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::ForgetSyncCredentials,
@@ -1300,7 +1272,6 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
     let keys_dir = tmp.path().join("keys");
     let (_sk, kid) = setup_enrolled_key(&keys_dir)?;
 
-    // Verify `host.name` rendering & strict canonical byte roundtrip for personal vs named profile
     let personal_cfg = DaemonConfig {
         config_version: 2,
         vaults: vec![],
@@ -1365,7 +1336,6 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
         n_payload
     );
 
-    // Start local-backend daemon and exercise SecretSet / SecretList / HandoverManifest / SecretDelete
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
     let daemon = LatchDaemon::start(named_cfg, None, Some(unsealer), Vec::new()).await?;
 
@@ -1396,7 +1366,6 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
         other => return Err(format!("unexpected SecretSaved payload: {other:?}").into()),
     };
 
-    // SecretList is strictly value-free
     let list_resp = rpc_admin(daemon.admin_socket_path(), AdminRequest::SecretList).await?;
     let list_json = serde_json::to_string(&list_resp)?;
     assert!(!list_json.contains(super_secret));
@@ -1410,7 +1379,6 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
         other => return Err(format!("unexpected SecretList payload: {other:?}").into()),
     }
 
-    // HandoverManifest is strictly value-free
     let manifest_resp =
         rpc_admin(daemon.admin_socket_path(), AdminRequest::HandoverManifest).await?;
     let manifest_json = serde_json::to_string(&manifest_resp)?;
@@ -1426,7 +1394,6 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
         other => return Err(format!("unexpected HandoverManifest payload: {other:?}").into()),
     }
 
-    // SecretDelete removes the item
     let del_resp = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::SecretDelete {
@@ -1559,7 +1526,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
     )
     .await?;
 
-    // Static SignedApproval Reddit item
     daemon.state().store_vault_item(&VaultItem {
         id: "item-reddit-signed".to_owned(),
         cipher_type: 1,
@@ -1591,7 +1557,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         fields: Vec::new(),
     })?;
 
-    // Static Auto Reddit item
     daemon.state().store_vault_item(&VaultItem {
         id: "item-reddit-auto".to_owned(),
         cipher_type: 1,
@@ -1612,8 +1577,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         fields: Vec::new(),
     })?;
 
-    // S4 items on samsonite.com with different Bitwarden URI match types:
-    // 0/None (Domain), 1 (Host), 3 (Exact), 5 (Never)
     for (id, name, match_type) in [
         ("item-sam-domain", "Sam Domain", Some(0)),
         ("item-sam-host", "Sam Host", Some(1)),
@@ -1641,7 +1604,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         })?;
     }
 
-    // S12: Item with control chars, newlines, bidi overrides, and >100 chars in name
     let evil_name = format!(
         "Bad\nName\r\x1b[31m\u{202E}\u{2066}\u{200E}\u{061C}{}",
         "A".repeat(90)
@@ -1666,7 +1628,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         fields: Vec::new(),
     })?;
 
-    // S2: `https://old.reddit.com` MUST NOT list or fill either static Reddit capability!
     let old_list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -1708,7 +1669,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         );
     }
 
-    // S2: `browser_sign_passkey` on `https://old.reddit.com` MUST also fail OriginMismatch!
     let old_pk: SignPasskeyResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::SignPasskey(SignPasskeyRequest {
@@ -1734,7 +1694,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         SignPasskeyResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch
     ));
 
-    // S2: `https://www.reddit.com` matches both static caps, and Auto fills immediately!
     let www_list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -1771,7 +1730,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
     .await?;
     assert!(matches!(www_auto, ResolveFillResponse::Ok(_)));
 
-    // S4: `https://my.samsonite.com` matches ONLY `match=0` (Domain), NOT Host(1), Exact(3), or Never(5)!
     let sub_list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -1814,7 +1772,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         ));
     }
 
-    // S4: Exact `https://samsonite.com` matches Domain(0), Host(1), Exact(3) — NEVER Never(5)!
     let exact_list: ListForOriginResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ListForOrigin(ListForOriginRequest {
@@ -1863,7 +1820,6 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         ResolveFillResponse::Err(ref e) if e.code == FillFailureCode::OriginMismatch
     ));
 
-    // S12: Trigger SignedApproval for item with evil name and verify target sanitization!
     let evil_fill: ResolveFillResponse = rpc_browser(
         daemon.browser_socket_path().ok_or("listener disabled")?,
         &BrowserRequest::ResolveFill(ResolveFillRequest {
@@ -1933,7 +1889,6 @@ async fn s3_s11_handover_export_large_payload_lock_order_path_binding_and_pq_def
     let observed = Arc::new(Mutex::new(Vec::new()));
     let relay_shutdown = spawn_mock_relay(&relay_sock, sk, kid, Arc::clone(&observed)).await?;
 
-    // Write an `age` shim supporting `-e -r <recipient> -o <outpath>`
     let age_shim = tmp.path().join("fake-age");
     std::fs::write(
         &age_shim,
@@ -1999,7 +1954,6 @@ exit 1
     }
     standard::neutral_secret(&shared, "work", "team secret").await?;
     drop(shared);
-    // S3: Store >300 KiB payload in vault to verify zero pipe deadlock on `handover_export`!
     let big_payload = "X".repeat(320 * 1024);
     daemon.state().store_vault_item(&VaultItem {
         id: "big-item-1".to_owned(),
@@ -2053,8 +2007,6 @@ exit 1
         }
     };
 
-    // S11a: Classical recipient MUST be rejected by default (`allow_classical_recipient: false`),
-    // and flag-like recipient (`-i`) MUST be rejected even with `allow_classical_recipient: true`.
     let classical_target = format_handover_export_target(classical_recipient, &canonical_a);
     let tok_classical = mint_token(classical_target).await?;
     let classical_denied = rpc_admin(
@@ -2081,7 +2033,6 @@ exit 1
     .await?;
     assert_eq!(flag_denied.code, DecisionCode::Denied);
 
-    // S11b: Explicit `allow_classical_recipient: true` succeeds with the still-unconsumed token!
     let classical_ok = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::HandoverExport {
@@ -2096,7 +2047,6 @@ exit 1
     assert!(out_a.exists());
     std::fs::remove_file(&out_a)?;
 
-    // S11c: Path binding mismatch (token approved for `out_a`, caller requests `out_b`) MUST fail!
     let pq_target_a = format_handover_export_target(pq_recipient, &canonical_a);
     let tok_pq = mint_token(pq_target_a).await?;
     let wrong_path = rpc_admin(
@@ -2112,7 +2062,6 @@ exit 1
     assert_eq!(wrong_path.code, DecisionCode::Denied);
     assert!(!out_b.exists());
 
-    // S11d: Locked vault check happens BEFORE consuming the single-use `approval_token`!
     let _ = daemon.state().lock_vault();
     let locked_resp = rpc_admin(
         daemon.admin_socket_path(),
@@ -2127,7 +2076,6 @@ exit 1
     assert_eq!(locked_resp.code, DecisionCode::BrokerDown);
     assert!(!out_a.exists());
 
-    // Unlock and retry with the EXACT SAME token — MUST succeed and export >320 KiB without hanging!
     daemon.state().unlock_with_master_key(mk)?;
     let pq_ok = tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -2154,7 +2102,6 @@ exit 1
         }
         other => return Err(format!("unexpected payload: {other:?}").into()),
     }
-    // The test age shim leaves the JSON after its synthetic header.
     let output = std::fs::read_to_string(&out_a)?;
     let (_, json) = output
         .split_once("--- FAKEMACVALUE\n")
@@ -2360,7 +2307,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
     let db_path = daemon_sec.vault_db_path.clone();
     let mk = VaultMasterKey::generate()?;
 
-    // S5 Case A: Seed legacy `bitwarden_sync_creds_v1` with API key + master password in SQLite BEFORE unlock.
     {
         let pre_store = latch_crypto::store::VaultStore::open_file(&db_path, mk.clone())?;
         let legacy_v1 = BitwardenSyncCredentials {
@@ -2401,7 +2347,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
     )
     .await?;
 
-    // Credential-less sync migrates v1 -> v2, deletes v1 (no master password left sealed!), and syncs item-from-a!
     let mig_resp = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::Sync {
@@ -2425,8 +2370,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
         assert!(load_cached_item(store, "item-from-a")?.is_some());
     }
 
-    // S19: Pointing bitwarden.base_url at server B MUST refuse auto-sync with the UserKey sealed
-    // for server A, both on the timer path and on a credential-less `latch vault sync`.
     {
         let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
         if let Some(bw) = cfg_w.bitwarden.as_mut() {
@@ -2455,8 +2398,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
     assert_eq!(st_a.lock().await.hits, 1);
     assert_eq!(st_b.lock().await.hits, 0);
 
-    // S8 & S9 & S19: The same server spelled with a trailing slash and uppercase scheme is still
-    // server A, and auto-sync MUST use the current config's collections (col-b, not cached col-a).
     {
         let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
         if let Some(bw) = cfg_w.bitwarden.as_mut() {
@@ -2482,7 +2423,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
         assert!(load_cached_item(store, "item-from-a")?.is_none());
     }
 
-    // S8: Monotonic cooldown skips immediate re-call within `min_interval`!
     let skipped = daemon
         .state()
         .try_auto_sync_if_configured(std::time::Duration::from_secs(60))
@@ -2490,7 +2430,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
     assert!(!skipped);
     assert_eq!(st_a.lock().await.hits, 2);
 
-    // S7: Bounded inline on-demand sync timeout prevents slow Bitwarden server from stalling browser!
     let tmp_slow = tempfile::tempdir()?;
     let keys_slow = tmp_slow.path().join("keys");
     let _ = setup_enrolled_key(&keys_slow)?;
@@ -2525,7 +2464,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
         Vec::new(),
     )
     .await?;
-    // Seed v2 creds (bound to server A) in slow_daemon and make server A stall for 5 seconds
     {
         let v2_bytes = {
             let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
@@ -2574,7 +2512,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
     st_a.lock().await.delay_ms = 0;
     slow_daemon.shutdown().await;
 
-    // S9: When `vault.backend == Local`, auto-sync MUST refuse and NOT hit the server!
     let hits_before_local = st_a.lock().await.hits;
     {
         let mut cfg_w = daemon.state().config.write().map_err(|_| "poison")?;
@@ -2590,7 +2527,6 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
     assert!(!local_ran);
     assert_eq!(st_a.lock().await.hits, hits_before_local);
 
-    // S5 Case B: Password-only `bitwarden_sync_creds_v1` (no API key) is deleted immediately on unlock!
     {
         let guard = daemon.state().vault_store.lock().map_err(|_| "poison")?;
         let guard = guard
@@ -2648,7 +2584,6 @@ async fn s15_secret_set_merges_omitted_fields_and_supports_replace() -> TestResu
     )
     .await?;
 
-    // 1. Create initial Login item with username, password, totp, uri, and custom field
     let create = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::SecretSet {
@@ -2671,7 +2606,6 @@ async fn s15_secret_set_merges_omitted_fields_and_supports_replace() -> TestResu
         other => return Err(format!("unexpected: {other:?}").into()),
     };
 
-    // 2. Partial update adding only a new custom field (`replace: false`) MUST preserve all omitted fields!
     let merged = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::SecretSet {
@@ -2723,7 +2657,6 @@ async fn s15_secret_set_merges_omitted_fields_and_supports_replace() -> TestResu
         );
     }
 
-    // 3. Full replace (`replace: true`) clears omitted fields!
     let replaced = rpc_admin(
         daemon.admin_socket_path(),
         AdminRequest::SecretSet {
@@ -2811,7 +2744,6 @@ async fn s17_s18_secret_set_by_id_keeps_name_and_corrupt_v1_does_not_block_unloc
         other => return Err(format!("unexpected: {other:?}").into()),
     };
 
-    // S17: Updating by item ID MUST keep the display name, with and without `replace`.
     for (value, replace) in [("sk_live_two", false), ("sk_live_three", true)] {
         let updated = rpc_admin(
             daemon.admin_socket_path(),
@@ -2837,7 +2769,6 @@ async fn s17_s18_secret_set_by_id_keeps_name_and_corrupt_v1_does_not_block_unloc
         assert_eq!(store.list_neutral_metadata(None)?.len(), 1);
     }
 
-    // Updating by name still works and keeps the same ID.
     let by_name = rpc_admin(
         daemon.admin_socket_path(),
         secret_set("stripe-live", "sk_live_four", false),
@@ -2851,8 +2782,6 @@ async fn s17_s18_secret_set_by_id_keeps_name_and_corrupt_v1_does_not_block_unloc
         other => return Err(format!("unexpected: {other:?}").into()),
     }
 
-    // S18: A corrupted legacy `bitwarden_sync_creds_v1` row (undecryptable, or sealed under
-    // another key) MUST NOT fail unlock; it is deleted instead.
     let foreign_mk = VaultMasterKey::generate()?;
     let foreign_db = tmp.path().join("foreign.sqlite");
     let foreign_row = {
@@ -2986,7 +2915,6 @@ fn fill_test_item(
     }
 }
 
-// Drive a request to its first wait before changing the mock server or vault.
 fn assert_pending(future: std::pin::Pin<&mut impl Future>) {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(future.poll(&mut cx).is_pending());
@@ -3148,7 +3076,7 @@ async fn cloudflare_discovery_totp_candidates_and_inline_fill() -> TestResult {
         &[("pin", "1234"), ("latch.private", "hidden")],
         false,
     );
-    parent.fields[0].field_type = 1; // Hidden PIN, unlike a public Text field.
+    parent.fields[0].field_type = 1;
     parent
         .login
         .as_mut()
@@ -3234,8 +3162,6 @@ async fn cloudflare_discovery_totp_candidates_and_inline_fill() -> TestResult {
     assert_eq!(err.candidates.len(), 1);
     assert_eq!(err.candidates[0].item_id, "parent");
     assert_eq!(err.candidates[0].name, "parent");
-    // S3: when exact is empty, parent matches suppress sibling subdomains for both
-    // unfiltered and filtered discovery.
     let billing = "https://billing.cloudflare.com";
     assert_eq!(
         summary_ids(&browser_summaries(sock, billing, &[]).await?),
@@ -3245,7 +3171,6 @@ async fn cloudflare_discovery_totp_candidates_and_inline_fill() -> TestResult {
         summary_ids(&browser_summaries(sock, billing, &["password"]).await?),
         ["parent"]
     );
-    // S1: requesting ["username", "totp"] on a TOTP-only item still authorizes and returns TOTP.
     let totp_only = fill_test_item(
         "totp-only",
         "https://totp-only.example",
@@ -3429,7 +3354,6 @@ async fn static_policy_precedes_origin_fallback_and_listing_is_bounded() -> Test
             .is_empty()
     );
 
-    // A broker setup error must never look like an actionable approval request.
     state.config.write().map_err(|_| "poison")?.daemon.keys_dirs =
         vec![tmp.path().join("not-enrolled")];
     let req = browser_fill(page, "new", &["username"]);
@@ -3471,7 +3395,6 @@ async fn static_policy_precedes_origin_fallback_and_listing_is_bounded() -> Test
 async fn pending_browser_requests_deduplicate_wait_and_report_cooldown() -> TestResult {
     let tmp = tempfile::tempdir()?;
     let (sk, kid) = setup_enrolled_key(&tmp.path().join("keys"))?;
-    // Keep the mock relay connected but unanswered until this test resolves each card.
     let _relay = UnixListener::bind(tmp.path().join("elevation.sock"))?;
     let daemon = browser_daemon(tmp.path(), Vec::new()).await?;
     let state = daemon.state();
@@ -3535,7 +3458,6 @@ async fn pending_browser_requests_deduplicate_wait_and_report_cooldown() -> Test
         )?;
         Ok(())
     };
-    // A changed item must be re-read after approval without consuming a use on a miss.
     {
         let mut wait = std::pin::pin!(state.browser_resolve_fill(42, &fill));
         assert_pending(wait.as_mut());
@@ -3580,7 +3502,6 @@ async fn pending_browser_requests_deduplicate_wait_and_report_cooldown() -> Test
     assert_eq!(state.active_leases().len(), 1);
     assert_eq!(state.active_leases()[0].verb, CapVerb::BrowserFill);
 
-    // The passkey was spent. Revoke the remaining login lease.
     state
         .cap_table
         .lock()
@@ -4687,7 +4608,6 @@ fn mock_write_api(bw_state: Arc<Mutex<WriteApiState>>) -> Router {
                         return Err(StatusCode::INTERNAL_SERVER_ERROR);
                     }
                     let mut stored = body.clone();
-                    // Vaultwarden can normalize the default URI match to Domain.
                     if stored["login"]["uris"][0].is_object()
                         && stored["login"]["uris"][0]["match"].is_null()
                     {
@@ -5391,7 +5311,6 @@ async fn capture_check_limits_redaction_and_session_lifecycle() -> TestResult {
     );
     assert!(listed_captures(&daemon).await?.is_empty());
 
-    // Fill the global quota from distinct sessions without relying on process UID changes.
     for i in 0..64 {
         let mut req = capture_request(&format!("session-{}", i / 8), TEST_CAPTURE);
         assert!(matches!(
@@ -6115,7 +6034,6 @@ async fn capture_bitwarden_create_only_fresh_folder_snapshot_and_lost_reply_retr
     .await?;
     assert_eq!(sync.code, DecisionCode::Ok, "{:?}", sync.message);
 
-    // Introduce a conflicting Login after sync. A cached duplicate check would miss it.
     let mut login = personal_sync_cipher(&key, "conflict", 1, None, None)?;
     login.folder_id = Some(folder_id.to_owned());
     login.name = Some(key.encrypt(b" New NOTE ")?);
@@ -6322,7 +6240,6 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
     };
     assert_eq!(pending.code, FillFailureCode::NeedsApproval);
     let rid = pending.request_id.ok_or("missing request")?;
-    // A login fill while the passkey is pending must leave the approval intact.
     assert!(matches!(
         state.browser_resolve_fill(42, &login).await,
         ResolveFillResponse::Ok(_)
@@ -6344,7 +6261,6 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
         SignPasskeyResponse::Ok(_)
     ));
     assert!(state.active_leases().is_empty());
-    // The passkey lease was spent. Exercise a retained Auto rule.
     state.store_vault_item(&fill_test_item(
         "login-only",
         origin,

@@ -1,5 +1,3 @@
-//! ES256 passkey assertions. The broker owns RP, frame, and approval policy.
-
 use crate::CryptoError;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -10,7 +8,12 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
-/// Borrow key material from the unlocked vault. This type must never be serialized or logged.
+const AUTH_DATA_FLAG_USER_PRESENT: u8 = 0x01;
+const AUTH_DATA_FLAG_USER_VERIFIED: u8 = 0x04;
+const AUTH_DATA_FLAG_BACKUP_ELIGIBLE: u8 = 0x08;
+const AUTH_DATA_FLAG_BACKUP_STATE: u8 = 0x10;
+const MAX_CHALLENGE_BYTES: usize = 1024;
+
 pub struct PasskeyAssertionInput<'a> {
     pub origin: &'a str,
     pub rp_id: &'a str,
@@ -34,7 +37,6 @@ pub struct PasskeyAssertionOutput {
     pub sign_count: u32,
 }
 
-/// UUIDs use network byte order. A Bitwarden b64. prefix always identifies encoded bytes.
 pub fn normalize_credential_id_bytes(raw: &str) -> Result<Vec<u8>, CryptoError> {
     if raw.len() == 36
         && raw.bytes().enumerate().all(|(i, b)| match i {
@@ -70,7 +72,6 @@ pub fn decode_pkcs8_p256_signing_key(encoded: &str) -> Result<SigningKey, Crypto
     } else {
         encoded
     };
-    // Decode directly into a scrubbed buffer, including on partial or failed decodes.
     let mut der = Zeroizing::new(vec![0; base64::decoded_len_estimate(data.len())]);
     let len = URL_SAFE_NO_PAD
         .decode_slice(data, &mut der)
@@ -87,8 +88,7 @@ pub fn build_client_data_json(
     origin: &str,
     challenge_b64url: &str,
 ) -> Result<Vec<u8>, CryptoError> {
-    // Limit allocation before decoding. The decoder also rejects padding and nonzero tail bits.
-    let mut challenge = [0; 1024];
+    let mut challenge = [0; MAX_CHALLENGE_BYTES];
     if challenge_b64url.is_empty()
         || URL_SAFE_NO_PAD
             .decode_slice(challenge_b64url, &mut challenge)
@@ -105,7 +105,6 @@ pub fn build_client_data_json(
         ));
     }
 
-    // Struct field order fixes the exact byte string covered by the assertion.
     #[derive(Serialize)]
     struct ClientData<'a> {
         r#type: &'static str,
@@ -123,7 +122,6 @@ pub fn build_client_data_json(
     .map_err(|_| CryptoError::WebAuthn("cannot encode client data"))
 }
 
-/// Call only after the broker has checked the RP against the origin and authorized this credential.
 pub fn sign_webauthn_assertion(
     input: &PasskeyAssertionInput<'_>,
 ) -> Result<PasskeyAssertionOutput, CryptoError> {
@@ -137,12 +135,12 @@ pub fn sign_webauthn_assertion(
         Some(raw) => URL_SAFE_NO_PAD.encode(normalize_credential_id_bytes(raw)?),
     };
 
-    let mut flags = 0x01; // UP
+    let mut flags = AUTH_DATA_FLAG_USER_PRESENT;
     if input.user_verified {
-        flags |= 0x04; // UV
+        flags |= AUTH_DATA_FLAG_USER_VERIFIED;
     }
     if input.synced {
-        flags |= 0x08 | 0x10; // BE and BS
+        flags |= AUTH_DATA_FLAG_BACKUP_ELIGIBLE | AUTH_DATA_FLAG_BACKUP_STATE;
     }
     let mut signed_data = Vec::with_capacity(37 + 32);
     signed_data.extend_from_slice(&Sha256::digest(input.rp_id.as_bytes()));
@@ -207,7 +205,6 @@ mod tests {
                 &VerifyingKey::from(key.public_key())
             );
         }
-        // RFC 8410 Ed25519 PrivateKeyInfo containing a 32-byte seed.
         let mut ed25519 = hex::decode("302e020100300506032b657004220420")?;
         ed25519.extend([7; 32]);
         assert!(decode_pkcs8_p256_signing_key(&STANDARD.encode(ed25519)).is_err());
@@ -218,9 +215,16 @@ mod tests {
     }
 
     #[test]
-    fn client_data_is_exact_and_rejects_invalid_origins_and_challenges() -> TestResult {
-        assert_eq!(build_client_data_json("https://example.com", "AQID")?,
-            br#"{"type":"webauthn.get","challenge":"AQID","origin":"https://example.com","crossOrigin":false}"#);
+    fn client_data_json_bytes_keep_type_challenge_origin_cross_origin_order() -> TestResult {
+        assert_eq!(
+            String::from_utf8(build_client_data_json("https://example.com", "AQID")?)?,
+            r#"{"type":"webauthn.get","challenge":"AQID","origin":"https://example.com","crossOrigin":false}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn client_data_rejects_invalid_origins_and_challenges() -> TestResult {
         for origin in [
             "http://localhost",
             "http://localhost:3000",

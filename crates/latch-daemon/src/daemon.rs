@@ -1,6 +1,3 @@
-//! `LatchDaemon` lifecycle manager coordinating all three Unix sockets, reverse HTTP proxy,
-//! forward HTTPS MITM proxy, and SSH agent socket.
-
 use crate::DaemonError;
 use crate::config::DaemonConfig;
 use crate::sockets::{RunningSocket, SocketKind, start_socket};
@@ -206,7 +203,6 @@ impl LatchDaemon {
             let st = Arc::clone(&state);
             let join = tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-                // Skip the immediate tick so startup stays fast and non-blocking.
                 ticker.tick().await;
                 loop {
                     tokio::select! {

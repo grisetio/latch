@@ -1,5 +1,3 @@
-//! Schema definitions double as exhaustive Rust witnesses. Each declaration
-//! checks the field types and supplies the Serde codec used by conformance tests.
 use crate::Result;
 use latch_policy::{AuditEvent, AuditRecord};
 use latch_protocol::*;
@@ -64,8 +62,6 @@ pub(crate) fn families() -> BTreeMap<&'static str, (Family, &'static [&'static s
         families.insert(name, (family, roots));
     };
     add("agent", agent(), &["AgentEnvelope", "AgentResponse"]);
-    // Some op names occur in both directions. A caller that knows the
-    // direction should select the corresponding $def.
     add(
         "browser",
         browser(),
@@ -147,7 +143,6 @@ numbers!(u8, u16, u32, u64, i64);
 
 impl Field for usize {
     fn schema() -> Value {
-        // The wire range is independent of the generator's pointer width.
         u64::schema()
     }
 }
@@ -183,8 +178,6 @@ impl Object {
     }
 }
 
-// `default` means a non-Option field may be omitted. An explicit wire
-// name follows => and a narrower protocol constraint follows =.
 macro_rules! fields {
     ($strict:expr;) => {Object::default().finish($strict)};
     ($strict:expr; $($f:ident : $t:ty $(=> $name:literal)? $( [$default:ident] )? $(= $rule:expr)?),* $(,)?) => {{
@@ -240,7 +233,6 @@ macro_rules! tagged_enum {
             $($ty::$variant { $($f),* } => { $(let _: &$t = $f;)* },)*
             $($ty::$newtype(inner) => {let _: &$inner = inner;},)*
         };
-        // Inline newtype properties so a closed object sees its own tag.
         let variants = vec![
             $(tagged(fields!($strict; $($f: $t $(=> $name)? $( [$default] )? $(= $rule)?),*), $tag, $wire),)*
             $(tagged($d.defs[stringify!($inner)].clone(), $tag, $key),)*
@@ -1204,7 +1196,6 @@ fn vault_exec() -> Family {
         message: String [default],
     });
     flattened!(d, VaultExecRequest, op: VaultExecOp, {v: u32 = json!({"const":1})});
-    // The Rust response is a field bag. On the wire exactly one result must be present.
     d.defs.insert(
         "VaultExecAnswer",
         json!({

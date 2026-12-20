@@ -1,4 +1,3 @@
-//! Only a challenge-bound, single-use lease can reach the assertion signer.
 use super::*;
 use latch_crypto::webauthn::{
     PasskeyAssertionInput, build_client_data_json, normalize_credential_id_bytes,
@@ -97,8 +96,6 @@ impl DaemonState {
         }
     }
 
-    // Re-read policy, enrolled RPs, item and challenge after any asynchronous wait.
-    // No private key or decrypted item survives across an approval prompt.
     fn passkey_step(
         &self,
         uid: u32,
@@ -243,8 +240,6 @@ impl DaemonState {
         {
             capability.id
         } else {
-            // Derive a distinct one-use rule for legacy fill policies or a UV
-            // escalation. Never mutate the configured policy for other callers.
             let prefix = if tier == ApprovalTier::SignedApproval {
                 "latch.browser_fill.passkey.signed."
             } else {

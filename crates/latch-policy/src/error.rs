@@ -1,5 +1,3 @@
-//! Error types for policy evaluation, capability leases, and matchers.
-
 use latch_protocol::{CapId, CapVerb, DecisionCode};
 use thiserror::Error;
 

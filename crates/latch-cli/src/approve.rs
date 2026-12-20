@@ -1,17 +1,3 @@
-//! `latch approve`: a human approves a pending capability request from a terminal with a
-//! hardware-backed signature, delivered over `admin.sock` (`deliver_approval`).
-//!
-//! Two kinds of signer, both producing exactly what `latchd` verifies for any other approver:
-//! - an enrolled `webauthn-es256` security key through `fido2-assert` (libfido2), with
-//!   user verification and the canonical `latch-capability-v1` challenge;
-//! - a line-protocol approver on stdin/stdout: the local Secure Enclave helper
-//!   (`latch-se-approver approve --key-file ...`) or a configured `exec` approver.
-//!
-//! With no flags, the pending payload comes from `latchd` (`get_pending_approval`) and the
-//! signer from the profile's `latch.toml` approvers and enrolled keys.
-//!
-//! There is no unsigned yes/no path: without a valid signature nothing is delivered.
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use latch_daemon::{ApproverConfig, DaemonConfig, ElevationSocketMessage, ElevationSocketRequest};
@@ -26,7 +12,6 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// Parsed `latch approve` arguments.
 pub struct ApproveArgs {
     pub request_id: String,
     pub payload_b64url: Option<String>,
@@ -37,7 +22,6 @@ pub struct ApproveArgs {
     pub approver_bin: Option<PathBuf>,
 }
 
-/// `clientDataJSON` for a WebAuthn `get` ceremony. Field order is the serialization order.
 #[derive(Serialize)]
 pub struct ClientData<'a> {
     #[serde(rename = "type")]
@@ -48,7 +32,6 @@ pub struct ClientData<'a> {
     pub cross_origin: bool,
 }
 
-/// The exact `clientDataJSON` bytes `latch approve` asks the authenticator to sign.
 pub fn client_data_json(payload: &[u8], origin: &str) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&ClientData {
         kind: "webauthn.get",
@@ -59,7 +42,6 @@ pub fn client_data_json(payload: &[u8], origin: &str) -> Result<Vec<u8>, String>
     .map_err(|e| e.to_string())
 }
 
-/// The payload passed with `--payload-b64url` (`-` reads one line from stdin).
 pub fn read_payload(arg: &str) -> Result<String, String> {
     let raw = if arg == "-" {
         let mut line = String::new();
@@ -89,7 +71,6 @@ fn load_key(path: &Path) -> Result<EnrolledKey, String> {
     })
 }
 
-/// Human summary of what is being approved, shown before any signature is requested.
 fn describe(payload: &CapabilityApprovalPayload) -> String {
     let cap = &payload.capability;
     let methods = if cap.methods.is_empty() {
@@ -112,14 +93,11 @@ fn describe(payload: &CapabilityApprovalPayload) -> String {
     )
 }
 
-/// How the approval is signed.
 enum Signer {
-    /// An enrolled `webauthn-es256` key through `fido2-assert`.
     Fido2 {
         key: Box<EnrolledKey>,
         device: Option<String>,
     },
-    /// A line-protocol approver: one request line on stdin, one reply line on stdout.
     Line(Command),
 }
 
@@ -129,8 +107,6 @@ fn se_command(binary: &Path, key_file: &Path) -> Command {
     command
 }
 
-/// The enrolled `webauthn-es256` key for one of `key_ids`, from the keys directories.
-/// Unreadable directories are skipped; the caller reports that no key was found.
 fn enrolled_webauthn_key(keys_dirs: &[PathBuf], key_ids: &[String]) -> Option<EnrolledKey> {
     keys_dirs
         .iter()
@@ -139,10 +115,6 @@ fn enrolled_webauthn_key(keys_dirs: &[PathBuf], key_ids: &[String]) -> Option<En
         .find(|key| key.file.webauthn.is_some() && key_ids.contains(&key.key_id))
 }
 
-/// Picks the signer: an explicit `--key-file` as given, otherwise the profile's configured
-/// approvers. On macOS, a `local_secure_enclave` approver wins unless FIDO2 flags were passed;
-/// on Linux/other platforms, FIDO2 is preferred over macOS Secure Enclave and non-WebAuthn ES256
-/// keys require an explicit `--approver-bin` instead of blindly invoking `latch-se-approver`.
 fn select_signer(
     args: &ApproveArgs,
     key_ids: &[String],
@@ -272,9 +244,6 @@ fn select_signer_for_platform(
     ))
 }
 
-/// Signs the pending approval `payload_b64url` for `args.request_id` and returns the
-/// `deliver_approval` request. `config` loads the profile's `latch.toml`; it is only read
-/// when no `--key-file` was given.
 pub fn build_delivery(
     args: &ApproveArgs,
     payload_b64url: String,
@@ -312,8 +281,6 @@ fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Decodes a CBOR byte string (`fido2-assert` prints CBOR-wrapped authenticator data);
-/// raw authenticator data passes through.
 fn unwrap_cbor_bytes(data: &[u8]) -> &[u8] {
     let Some((&head, rest)) = data.split_first() else {
         return data;
@@ -419,7 +386,6 @@ fn fido2_sign(
     })
 }
 
-/// Runs a line-protocol approver: writes one request line, reads one reply line.
 fn line_sign(mut command: Command, payload_b64url: &str) -> Result<ApprovalResponse, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
@@ -459,9 +425,6 @@ fn line_sign(mut command: Command, payload_b64url: &str) -> Result<ApprovalRespo
     }
 }
 
-/// Sends the request line and reads the reply. The approver reads stdin EOF as
-/// cancellation (`latch-se-approver` dismisses Touch ID on it), so stdin stays open until
-/// the reply is in and only closes afterwards.
 fn exchange_line(child: &mut Child, payload_b64url: &str) -> Result<String, String> {
     let line = encode_ndjson_line(&ElevationSocketRequest::new(payload_b64url.to_owned()))
         .map_err(|e| e.to_string())?;
@@ -541,7 +504,6 @@ keys_dirs = ["{}"]
         Ok((PathBuf::from("/t/latch.toml"), cfg))
     }
 
-    /// Enrolls a `webauthn-es256` key file in `dir` and returns its key ID.
     fn enroll_webauthn(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
         use p256::pkcs8::EncodePublicKey as _;
         let key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
@@ -602,7 +564,6 @@ name = "yubikey"
 device = "/dev/hidraw7"
 "#;
 
-    /// Enrolls a non-WebAuthn `es256-der` key file in `dir` and returns its path.
     fn enroll_es256(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
         use p256::pkcs8::EncodePublicKey as _;
         let key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
@@ -632,7 +593,6 @@ device = "/dev/hidraw7"
         let keys = tmp.path();
         let no_config = || Err::<(PathBuf, DaemonConfig), _>("config must not be read".to_owned());
 
-        // On macOS, an explicit SE key file is honored as given without reading the config.
         let (program, argv) = line_command(select_signer_for_platform(
             &args(Some("/k/se.key")),
             &[],
@@ -642,7 +602,6 @@ device = "/dev/hidraw7"
         assert_eq!(program, "latch-se-approver");
         assert_eq!(argv, ["approve", "--key-file", "/k/se.key"]);
 
-        // On macOS, a configured Secure Enclave approver wins over exec and FIDO2.
         let all = format!("{EXEC}{FIDO2}{SE}");
         let (program, argv) = line_command(select_signer_for_platform(
             &args(None),
@@ -662,13 +621,11 @@ device = "/dev/hidraw7"
         )?)?;
         assert_eq!(program, "/bin/custom-se");
 
-        // An exec approver runs as configured.
         let (program, argv) =
             line_command(select_signer(&args(None), &[], || config(keys, EXEC))?)?;
         assert_eq!(program, "/opt/approve-on-phone");
         assert_eq!(argv, ["--quiet"]);
 
-        // `local_fido2` picks the enrolled security key the request names, on its device.
         let id = enroll_webauthn(keys)?;
         let both = format!("{EXEC}{FIDO2}");
         match select_signer(&args(None), std::slice::from_ref(&id), || {
@@ -680,12 +637,10 @@ device = "/dev/hidraw7"
             }
             Signer::Line(_) => return Err("expected FIDO2".into()),
         }
-        // With no local approver, an enrolled security key for the request is used.
         assert!(matches!(
             select_signer(&args(None), std::slice::from_ref(&id), || config(keys, ""))?,
             Signer::Fido2 { .. }
         ));
-        // On macOS, FIDO2 flags skip the Secure Enclave approver.
         let mut flagged = args(None);
         flagged.fido2_device = Some("/dev/hidraw9".to_owned());
         match select_signer_for_platform(
@@ -698,7 +653,6 @@ device = "/dev/hidraw7"
             Signer::Line(_) => return Err("expected FIDO2".into()),
         }
 
-        // On Linux (non-macOS), FIDO2 wins over macOS Secure Enclave.
         match select_signer_for_platform(
             &args(None),
             std::slice::from_ref(&id),
@@ -711,7 +665,6 @@ device = "/dev/hidraw7"
             }
             Signer::Line(_) => return Err("expected FIDO2 on Linux".into()),
         }
-        // On Linux with only `local_secure_enclave` and no FIDO2 key, emit a clear error.
         let linux_se_only = select_signer_for_platform(
             &args(None),
             &["other".to_owned()],
@@ -725,8 +678,6 @@ device = "/dev/hidraw7"
             "unexpected result: {:?}",
             linux_se_only.err()
         );
-        // On Linux, a non-WebAuthn ES256 key file emits a clear platform-aware message instead of
-        // blindly trying macOS `latch-se-approver`.
         let es256_path = enroll_es256(keys)?;
         let es256_arg = es256_path.display().to_string();
         let linux_es256 =
@@ -747,7 +698,6 @@ device = "/dev/hidraw7"
             "unexpected result: {:?}",
             linux_raw_se.err()
         );
-        // Explicit `--approver-bin` still works on Linux.
         let mut linux_explicit_bin = args(Some("/k/se.key"));
         linux_explicit_bin.approver_bin = Some(PathBuf::from("/bin/custom-approver"));
         let (program, argv) = line_command(select_signer_for_platform(
@@ -759,7 +709,6 @@ device = "/dev/hidraw7"
         assert_eq!(program, "/bin/custom-approver");
         assert_eq!(argv, ["approve", "--key-file", "/k/se.key"]);
 
-        // Nothing usable: say what to configure.
         let none = select_signer(&args(None), &["other".to_owned()], || config(keys, ""));
         assert!(none.is_err_and(|e| e.contains("/t/latch.toml")));
         assert!(select_signer(&args(None), &["other".to_owned()], || config(keys, FIDO2)).is_err());
@@ -767,9 +716,6 @@ device = "/dev/hidraw7"
         Ok(())
     }
 
-    /// `latch-se-approver` treats stdin EOF as cancellation and dismisses Touch ID, so the
-    /// request pipe must stay open until the reply is read. This approver only approves if
-    /// its stdin is still open after it read the request.
     #[test]
     fn line_approver_stdin_stays_open_until_reply_is_read() -> TestResult {
         let tmp = tempfile::tempdir()?;
@@ -790,7 +736,6 @@ fi
         let response = line_sign(command, "cGF5bG9hZA")?;
         assert_eq!(response.key_id, "k1");
         assert_eq!(response.signature, "c2ln");
-        // Once the reply is in, stdin closes and the approver sees EOF.
         for _ in 0..100 {
             if eof.exists() {
                 return Ok(());

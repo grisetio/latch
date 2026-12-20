@@ -130,7 +130,6 @@ async fn primary_vault_has_one_identity_for_references_items_and_discovery() -> 
     });
     let daemon = start(cfg).await?;
     daemon.state().store_vault_item(&login("X", "primary"))?;
-    // A literal row from a previous configuration must not shadow the alias.
     let db = shared_store(&daemon)?;
     latch_vault::write_local_row(
         &*db.lock().map_err(|_| "poison")?,
@@ -934,7 +933,7 @@ async fn local_backup_rows_survive_bitwarden_pruning_and_mirror_rows_stay_mirror
     v2_mirror_item.login.as_mut().ok_or("login")?.uris[0].match_type = Some(5);
     let seal_raw = |snapshot: &[u8], nonce: [u8; 24]| -> TestResult<Vec<u8>> {
         let mut header = b"LATCHBK1".to_vec();
-        header.push(1); // raw key mode
+        header.push(1);
         header.extend_from_slice(&nonce);
         let ct = latch_crypto::xaes::encrypt(&[0x42; 32], &nonce, &header, snapshot)?;
         header.extend_from_slice(&ct);
@@ -1017,7 +1016,6 @@ async fn local_backup_rows_survive_bitwarden_pruning_and_mirror_rows_stay_mirror
                 Some("legacy-value")
             );
         }
-        // The remote no longer holds the mirror rows, so the sync prunes them.
         for id in ["local-ccdd", "local-v2cc"] {
             assert!(db.get_neutral_item(LEGACY_STORE_VAULT, id)?.is_none());
         }

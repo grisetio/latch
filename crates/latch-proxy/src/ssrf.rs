@@ -1,23 +1,15 @@
-//! Dial-time SSRF IP guard blocking loopback, link-local, RFC1918, cloud IMDS, and IPv4-mapped IPv6.
-
 use crate::ProxyError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::net::{TcpStream, lookup_host};
 
 #[derive(Clone, Debug, Default)]
 pub struct SsrfPolicy {
-    /// Only enable in local integration tests targeting loopback mock servers.
     pub allow_loopback: bool,
-    /// Only enable when explicitly configured for private LAN/tailnet services.
     pub allow_private_ips: bool,
-    /// Explicit IP allowlist overriding RFC1918/loopback/metadata blocks.
     pub allowed_ips: Vec<IpAddr>,
 }
 
 impl SsrfPolicy {
-    /// Effective dial policy for one configured capability route: a route opted into
-    /// `allow_private_ip` may reach RFC1918/CGNAT/ULA addresses, while loopback, the explicit
-    /// allowlist, and the unconditional metadata/link-local/reserved blocks stay unchanged.
     #[must_use]
     pub fn for_route(&self, route_allow_private_ip: bool) -> Self {
         Self {
@@ -32,8 +24,6 @@ const IMDS_AWS_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const IMDS_ALIBABA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const IMDS_AWS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
-/// Checks whether dialing `ip` is permitted under `policy`.
-/// Unmaps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) before evaluation.
 pub fn check_ip_allowed(ip: IpAddr, policy: &SsrfPolicy) -> Result<(), ProxyError> {
     let normalized = match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
@@ -76,7 +66,6 @@ fn check_ipv4_allowed(v4: Ipv4Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
         });
     }
     let octets = v4.octets();
-    // "This network" 0.0.0.0/8 (RFC 1122 §3.2.1.3)
     if octets[0] == 0 {
         return Err(ProxyError::SsrfBlocked {
             ip: v4.to_string(),
@@ -89,7 +78,6 @@ fn check_ipv4_allowed(v4: Ipv4Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
             reason: "reserved/non-unicast address",
         });
     }
-    // CGNAT 100.64.0.0/10 (includes Tailscale / Alibaba metadata range)
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
     if v4.is_private() || is_cgnat {
         if policy.allow_private_ips {
@@ -126,7 +114,6 @@ fn check_ipv6_allowed(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
         });
     }
     let segs = v6.segments();
-    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) embeds an IPv4 in the last 32 bits
     if segs[0] == 0x0064
         && segs[1] == 0xff9b
         && segs[2] == 0
@@ -147,14 +134,12 @@ fn check_ipv6_allowed(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
             });
         }
     }
-    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
         return Err(ProxyError::SsrfBlocked {
             ip: v6.to_string(),
             reason: "NAT64 local-use (64:ff9b:1::/48) address",
         });
     }
-    // 6to4 prefix 2002::/16 (RFC 3056) embeds an IPv4 in bits 16..48 (`segs[1]`, `segs[2]`)
     if segs[0] == 0x2002 {
         let embedded = Ipv4Addr::new(
             (segs[1] >> 8) as u8,
@@ -169,7 +154,6 @@ fn check_ipv6_allowed(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
             });
         }
     }
-    // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
     if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
     {
         let embedded = Ipv4Addr::new(
@@ -185,14 +169,12 @@ fn check_ipv6_allowed(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
             });
         }
     }
-    // Link-local fe80::/10
     if (segs[0] & 0xffc0) == 0xfe80 {
         return Err(ProxyError::SsrfBlocked {
             ip: v6.to_string(),
             reason: "IPv6 link-local address",
         });
     }
-    // Unique local fc00::/7
     if (segs[0] & 0xfe00) == 0xfc00 {
         if policy.allow_private_ips {
             return Ok(());
@@ -205,8 +187,6 @@ fn check_ipv6_allowed(v6: Ipv6Addr, policy: &SsrfPolicy) -> Result<(), ProxyErro
     Ok(())
 }
 
-/// Resolves `host:port`, verifies EVERY resolved IP against `policy`, and connects directly
-/// to the first validated `SocketAddr` (preventing DNS-rebinding TOCTOU).
 pub async fn resolve_and_connect(
     host: &str,
     port: u16,
@@ -291,10 +271,8 @@ mod tests {
             );
         }
 
-        // Public IP is allowed
         assert!(check_ip_allowed(IpAddr::from_str("1.1.1.1")?, &strict).is_ok());
 
-        // Loopback opt-in works only for loopback, NOT IMDS
         let test_policy = SsrfPolicy {
             allow_loopback: true,
             allow_private_ips: false,
