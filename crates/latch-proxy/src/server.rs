@@ -255,6 +255,8 @@ pub struct ProxySharedState {
     pub oauth_capture_cb: Option<OAuthCaptureCallback>,
     pub listener_scope: Option<String>,
     pub allowed_caps: Option<Arc<RwLock<BTreeSet<CapId>>>>,
+    pub scope_revocation: Option<Arc<tokio::sync::watch::Sender<u64>>>,
+    pub connection_drain: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 impl ProxySharedState {
@@ -263,9 +265,11 @@ impl ProxySharedState {
     }
 
     pub fn cap_in_scope(&self, cap_id: &CapId) -> bool {
-        self.allowed_caps
-            .as_ref()
-            .is_none_or(|caps| caps.read().is_ok_and(|allowed| allowed.contains(cap_id)))
+        match (&self.listener_scope, &self.allowed_caps) {
+            (None, None) => true,
+            (_, Some(caps)) => caps.read().is_ok_and(|allowed| allowed.contains(cap_id)),
+            (Some(_), None) => false,
+        }
     }
 }
 
@@ -315,17 +319,24 @@ impl ReverseProxyServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let join = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
                     accept_res = listener.accept() => {
                         let Ok((stream, _peer)) = accept_res else {
                             continue;
                         };
-                        tokio::spawn(serve_reverse_connection(Arc::clone(&state), stream));
+                        if state.listener_scope.is_some() {
+                            connections.spawn(serve_reverse_connection(Arc::clone(&state), stream));
+                        } else {
+                            tokio::spawn(serve_reverse_connection(Arc::clone(&state), stream));
+                        }
                     }
                 }
             }
+            connections.shutdown().await;
         });
 
         Ok(RunningProxy {
@@ -348,31 +359,24 @@ impl ForwardProxyServer {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let join = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
                     accept_res = listener.accept() => {
                         let Ok((stream, _peer)) = accept_res else {
                             continue;
                         };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let st = Arc::clone(&st);
-                                async move {
-                                    Ok::<_, Infallible>(handle_forward_request(st, req).await)
-                                }
-                            });
-                            let _ = server_http1::Builder::new()
-                                .preserve_header_case(false)
-                                .serve_connection(io, svc)
-                                .with_upgrades()
-                                .await;
-                        });
+                        if state.listener_scope.is_some() {
+                            connections.spawn(serve_forward_connection(Arc::clone(&state), stream));
+                        } else {
+                            tokio::spawn(serve_forward_connection(Arc::clone(&state), stream));
+                        }
                     }
                 }
             }
+            connections.shutdown().await;
         });
 
         Ok(RunningProxy {
@@ -383,19 +387,64 @@ impl ForwardProxyServer {
     }
 }
 
+async fn wait_revocation(
+    run_lifetime: Option<tokio::sync::watch::Receiver<()>>,
+    scope_rev: Option<tokio::sync::watch::Receiver<u64>>,
+) {
+    match (run_lifetime, scope_rev) {
+        (Some(mut run), Some(mut scope)) => {
+            tokio::select! {
+                _ = run.changed() => {}
+                _ = scope.changed() => {}
+            }
+        }
+        (Some(mut run), None) => {
+            let _ = run.changed().await;
+        }
+        (None, Some(mut scope)) => {
+            let _ = scope.changed().await;
+        }
+        (None, None) => std::future::pending::<()>().await,
+    }
+}
+
+pub async fn serve_forward_connection<IO>(state: Arc<ProxySharedState>, stream: IO)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let scope_rev = state.scope_revocation.as_ref().map(|tx| tx.subscribe());
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(handle_forward_request(st, req).await) }
+    });
+    let conn = server_http1::Builder::new()
+        .preserve_header_case(false)
+        .serve_connection(io, svc)
+        .with_upgrades();
+    tokio::select! {
+        _ = wait_revocation(None, scope_rev) => {}
+        _ = conn => {}
+    }
+}
+
 pub async fn serve_reverse_connection<IO>(state: Arc<ProxySharedState>, stream: IO)
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let scope_rev = state.scope_revocation.as_ref().map(|tx| tx.subscribe());
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&state);
         async move { Ok::<_, Infallible>(handle_reverse_request(st, req).await) }
     });
-    let _ = server_http1::Builder::new()
+    let conn = server_http1::Builder::new()
         .preserve_header_case(false)
-        .serve_connection(io, svc)
-        .await;
+        .serve_connection(io, svc);
+    tokio::select! {
+        _ = wait_revocation(None, scope_rev) => {}
+        _ = conn => {}
+    }
 }
 
 async fn handle_reverse_request(
@@ -622,7 +671,7 @@ async fn dispatch_forward(
     let mut routes: Vec<_> = run
         .iter()
         .flat_map(|g| &g.forward_routes)
-        .filter(|r| matches(&r.policy))
+        .filter(|r| state.cap_in_scope(&r.cap_id) && matches(&r.policy))
         .map(Route::from_run_forward)
         .collect();
     let (global, strict_mode, tunnel_allowed, global_oauth_guard) = {
@@ -635,7 +684,12 @@ async fn dispatch_forward(
         let global: Vec<_> = guard
             .forward_routes
             .iter()
-            .filter(|r| routes.is_empty() && matches(&r.policy))
+            .filter(|r| {
+                routes.is_empty()
+                    && state.cap_in_scope(&r.cap_id)
+                    && (state.listener_scope.is_none() || run.is_none())
+                    && matches(&r.policy)
+            })
             .cloned()
             .collect();
         (
@@ -660,6 +714,12 @@ async fn dispatch_forward(
             },
         )
         .await;
+    }
+    if state.listener_scope.is_some() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("latch: forbidden: target `{host}:{port}` outside this listener's scope"),
+        );
     }
     let Some(scheme) = scheme.filter(|_| run.is_none()) else {
         return error_response(StatusCode::FORBIDDEN, "latch: no matching forward route");
@@ -729,6 +789,8 @@ async fn handle_connect_tunnel(
     let connect_host = authority.host().to_ascii_lowercase();
     let connect_port = authority.port_u16().unwrap_or(443);
 
+    let scope_rev = state.scope_revocation.as_ref().map(|tx| tx.subscribe());
+
     let (is_mitm, is_allowlisted, strict_mode) = {
         let Ok(guard) = state.routing.read() else {
             return error_response(
@@ -736,8 +798,15 @@ async fn handle_connect_tunnel(
                 "latch: routing lock poisoned",
             );
         };
+        let is_mitm = if state.listener_scope.is_some() || state.allowed_caps.is_some() {
+            guard.forward_routes.iter().any(|r| {
+                state.cap_in_scope(&r.cap_id) && covers(&r.policy, &connect_host, connect_port)
+            })
+        } else {
+            guard.has_forward_mitm_host(&connect_host, connect_port)
+        };
         (
-            guard.has_forward_mitm_host(&connect_host, connect_port),
+            is_mitm,
             guard.is_tunnel_allowlisted(&connect_host),
             guard.strict_mode,
         )
@@ -753,28 +822,65 @@ async fn handle_connect_tunnel(
         return forbidden_run();
     }
     let run_host = run.as_ref().is_some_and(|g| {
-        g.forward_routes
-            .iter()
-            .any(|r| covers(&r.policy, &connect_host, connect_port))
+        g.forward_routes.iter().any(|r| {
+            state.cap_in_scope(&r.cap_id) && covers(&r.policy, &connect_host, connect_port)
+        })
     });
-    if run_host || is_mitm {
-        let auth = match &run {
-            Some(grant) => TunnelAuth::Run(Arc::downgrade(grant)),
-            None => TunnelAuth::Lease(extract_lease_token(req.headers(), ProxyKind::Forward)),
+    let mitm_allowed = if state.listener_scope.is_some() {
+        if run.is_some() { run_host } else { is_mitm }
+    } else {
+        run_host || is_mitm
+    };
+    if mitm_allowed {
+        let (auth, run_lifetime) = match &run {
+            Some(grant) => {
+                let lifetime = if state.listener_scope.is_some() {
+                    let Some(lifetime) = state.run_registry.tunnel_lifetime(grant) else {
+                        return forbidden_run();
+                    };
+                    Some(lifetime)
+                } else {
+                    None
+                };
+                (TunnelAuth::Run(Arc::downgrade(grant)), lifetime)
+            }
+            None => (
+                TunnelAuth::Lease(extract_lease_token(req.headers(), ProxyKind::Forward)),
+                None,
+            ),
         };
         let st = Arc::clone(&state);
         let host_clone = connect_host.clone();
         tokio::spawn(async move {
-            let Ok(upgraded) = hyper::upgrade::on(req).await else {
-                return;
-            };
-            let _ =
-                serve_mitm_connection(st, TokioIo::new(upgraded), host_clone, connect_port, auth)
+            tokio::select! {
+                _ = wait_revocation(run_lifetime, scope_rev) => {}
+                _ = async move {
+                    let Ok(upgraded) = hyper::upgrade::on(req).await else {
+                        return;
+                    };
+                    let _ = serve_mitm_connection(
+                        st,
+                        TokioIo::new(upgraded),
+                        host_clone,
+                        connect_port,
+                        auth,
+                    )
                     .await;
+                } => {}
+            }
         });
         let mut resp = Response::new(full_body(Bytes::new()));
         *resp.status_mut() = StatusCode::OK;
         return resp;
+    }
+
+    if state.listener_scope.is_some() {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!(
+                "latch: forbidden: CONNECT to `{connect_host}:{connect_port}` outside this listener's scope"
+            ),
+        );
     }
 
     if (strict_mode || run.is_some()) && !is_allowlisted {
@@ -2232,6 +2338,8 @@ mod tests {
             oauth_capture_cb: None,
             listener_scope: None,
             allowed_caps: None,
+            scope_revocation: None,
+            connection_drain: None,
         }))
     }
 

@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 
 pub const MAX_SCOPED_SESSION_ID_BYTES: usize = 256;
 
@@ -35,6 +36,8 @@ pub struct ListenerScope {
     pub allowed_caps: Arc<RwLock<BTreeSet<CapId>>>,
     settings: RwLock<ScopeSettings>,
     advertised_reverse_addr: RwLock<Option<SocketAddr>>,
+    advertised_forward_addr: RwLock<Option<SocketAddr>>,
+    pub revocation: Arc<watch::Sender<u64>>,
     pub ssh_agent_socket: Option<PathBuf>,
 }
 
@@ -53,11 +56,13 @@ impl ListenerScope {
             allowed_caps: Arc::new(RwLock::new(cfg.capabilities.iter().cloned().collect())),
             settings: RwLock::new(ScopeSettings::from_config(cfg)),
             advertised_reverse_addr: RwLock::new(cfg.advertised_reverse_proxy_addr),
+            advertised_forward_addr: RwLock::new(cfg.advertised_forward_proxy_addr),
+            revocation: Arc::new(watch::Sender::new(0)),
             ssh_agent_socket: cfg.ssh_agent_socket.clone(),
         }
     }
 
-    pub(crate) fn apply(&self, cfg: &ScopedListenerConfig) -> BTreeSet<CapId> {
+    pub(crate) fn apply(&self, cfg: &ScopedListenerConfig) -> (BTreeSet<CapId>, bool) {
         let next: BTreeSet<CapId> = cfg.capabilities.iter().cloned().collect();
         let mut caps = self
             .allowed_caps
@@ -65,11 +70,22 @@ impl ListenerScope {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let removed = caps.difference(&next).cloned().collect();
         *caps = next;
-        *self
+        let next_settings = ScopeSettings::from_config(cfg);
+        let mut settings = self
             .settings
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ScopeSettings::from_config(cfg);
-        removed
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let uids_changed = settings.allowed_uids != next_settings.allowed_uids;
+        *settings = next_settings;
+        (removed, uids_changed)
+    }
+
+    pub(crate) fn notify_revocation(&self) {
+        self.revocation.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe_revocation(&self) -> watch::Receiver<u64> {
+        self.revocation.subscribe()
     }
 
     fn settings(&self) -> Option<ScopeSettings> {
@@ -111,6 +127,18 @@ impl ListenerScope {
 
     pub(crate) fn advertise_reverse_addr(&self, addr: SocketAddr) {
         if let Ok(mut g) = self.advertised_reverse_addr.write()
+            && g.is_none()
+        {
+            *g = Some(addr);
+        }
+    }
+
+    pub fn advertised_forward_addr(&self) -> Option<SocketAddr> {
+        self.advertised_forward_addr.read().ok().and_then(|g| *g)
+    }
+
+    pub(crate) fn advertise_forward_addr(&self, addr: SocketAddr) {
+        if let Ok(mut g) = self.advertised_forward_addr.write()
             && g.is_none()
         {
             *g = Some(addr);

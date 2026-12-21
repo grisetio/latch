@@ -3286,18 +3286,66 @@ impl DaemonState {
                     "daemon.unseal_mode cannot be changed across policy reload".to_owned(),
                 ));
             }
+            let tightened_tier_caps: std::collections::BTreeSet<CapId> = cfg
+                .capabilities
+                .iter()
+                .filter_map(|old| {
+                    let tightened = match next.capabilities.iter().find(|c| c.id == old.id) {
+                        None => true,
+                        Some(cur) => tier_rank(cur.approval_tier) > tier_rank(old.approval_tier),
+                    };
+                    tightened
+                        .then(|| CapId::new(old.id.as_str()).ok())
+                        .flatten()
+                })
+                .collect();
+            let mitm_disabled_caps: std::collections::BTreeSet<CapId> = cfg
+                .capabilities
+                .iter()
+                .filter_map(|old| {
+                    let disabled = next
+                        .capabilities
+                        .iter()
+                        .find(|c| c.id == old.id)
+                        .is_some_and(|cur| old.forward_mitm && !cur.forward_mitm);
+                    disabled.then(|| CapId::new(old.id.as_str()).ok()).flatten()
+                })
+                .collect();
             let rules = self.effective_catalog_rules(next)?;
             let count = rules.len();
             self.rebuild_bindings(next, Some(rules))?;
+            let mut notify_scopes = Vec::new();
+            let agent_uids_changed =
+                cfg.daemon.agent_allowed_uids != next.daemon.agent_allowed_uids;
             for scoped in &next.scoped_listeners {
                 if let Some(scope) = self.listener_scopes.get(&scoped.name) {
-                    let removed = scope.apply(scoped);
-                    self.revoke_scope_caps(&scope.name, &removed);
-                    self.revoke_scope_disallowed_uids(scope, next);
+                    let (mut to_revoke, uids_changed) = scope.apply(scoped);
+                    for id in &tightened_tier_caps {
+                        if scope.allows_cap(id) {
+                            to_revoke.insert(id.clone());
+                        }
+                    }
+                    let mitm_disabled_in_scope =
+                        mitm_disabled_caps.iter().any(|id| scope.allows_cap(id));
+                    let revoked_any = !to_revoke.is_empty();
+                    self.revoke_scope_caps(&scope.name, &to_revoke);
+                    let uid_revoked = self.revoke_scope_disallowed_uids(scope, next);
+                    if revoked_any
+                        || mitm_disabled_in_scope
+                        || uids_changed
+                        || uid_revoked > 0
+                        || agent_uids_changed
+                    {
+                        notify_scopes.push(Arc::clone(scope));
+                    }
                 }
             }
             if let Some(fresh) = fresh {
                 *cfg = fresh;
+            }
+            drop(cfg);
+            for scope in notify_scopes {
+                scope.notify_revocation();
             }
             count
         };
