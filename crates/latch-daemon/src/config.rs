@@ -413,13 +413,28 @@ pub struct ScopedListenerConfig {
     #[serde(default)]
     pub advertised_reverse_proxy_addr: Option<SocketAddr>,
     #[serde(default)]
+    pub forward_proxy_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub forward_proxy_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub advertised_forward_proxy_addr: Option<SocketAddr>,
+    #[serde(default)]
     pub ssh_agent_socket: Option<PathBuf>,
 }
 
 impl ScopedListenerConfig {
+    pub fn has_reverse_proxy(&self) -> bool {
+        self.reverse_proxy_addr.is_some() || self.reverse_proxy_socket.is_some()
+    }
+
+    pub fn has_forward_proxy(&self) -> bool {
+        self.forward_proxy_addr.is_some() || self.forward_proxy_socket.is_some()
+    }
+
     pub fn socket_paths(&self) -> impl Iterator<Item = &PathBuf> {
         std::iter::once(&self.agent_socket)
             .chain(&self.reverse_proxy_socket)
+            .chain(&self.forward_proxy_socket)
             .chain(&self.ssh_agent_socket)
     }
 
@@ -431,6 +446,9 @@ impl ScopedListenerConfig {
             && self.reverse_proxy_addr == other.reverse_proxy_addr
             && self.reverse_proxy_socket == other.reverse_proxy_socket
             && self.advertised_reverse_proxy_addr == other.advertised_reverse_proxy_addr
+            && self.forward_proxy_addr == other.forward_proxy_addr
+            && self.forward_proxy_socket == other.forward_proxy_socket
+            && self.advertised_forward_proxy_addr == other.advertised_forward_proxy_addr
             && self.ssh_agent_socket == other.ssh_agent_socket
     }
 
@@ -468,9 +486,9 @@ impl ScopedListenerConfig {
         }
         match cap.verb {
             CapVerb::Http => {
-                if self.reverse_proxy_addr.is_none() && self.reverse_proxy_socket.is_none() {
+                if !self.has_reverse_proxy() && !self.has_forward_proxy() {
                     return fail(
-                        "http capabilities require `reverse_proxy_addr` or `reverse_proxy_socket`"
+                        "http capabilities require `reverse_proxy_addr`, `reverse_proxy_socket`, `forward_proxy_addr`, or `forward_proxy_socket`"
                             .into(),
                     );
                 }
@@ -538,6 +556,39 @@ impl ScopedListenerConfig {
         }
         if self.reverse_proxy_socket.is_some() && self.advertised_reverse_proxy_addr.is_none() {
             return fail("`reverse_proxy_socket` requires `advertised_reverse_proxy_addr`");
+        }
+        if self.forward_proxy_addr.is_some() && self.forward_proxy_socket.is_some() {
+            return fail("`forward_proxy_addr` and `forward_proxy_socket` are mutually exclusive");
+        }
+        if self
+            .forward_proxy_addr
+            .is_some_and(|addr| !addr.ip().is_loopback())
+        {
+            return fail("`forward_proxy_addr` must be a loopback address");
+        }
+        if let Some(addr) = self.advertised_forward_proxy_addr {
+            if !addr.ip().is_loopback() || addr.port() == 0 {
+                return fail(
+                    "`advertised_forward_proxy_addr` must be a loopback address with a nonzero port",
+                );
+            }
+            if !self.has_forward_proxy() {
+                return fail("`advertised_forward_proxy_addr` requires a forward proxy listener");
+            }
+        }
+        if self.forward_proxy_socket.is_some() && self.advertised_forward_proxy_addr.is_none() {
+            return fail("`forward_proxy_socket` requires `advertised_forward_proxy_addr`");
+        }
+        let effective_rev = self
+            .advertised_reverse_proxy_addr
+            .or_else(|| self.reverse_proxy_addr.filter(|addr| addr.port() != 0));
+        let effective_fwd = self
+            .advertised_forward_proxy_addr
+            .or_else(|| self.forward_proxy_addr.filter(|addr| addr.port() != 0));
+        if let (Some(rev), Some(fwd)) = (effective_rev, effective_fwd)
+            && rev == fwd
+        {
+            return fail("effective reverse and forward proxy addresses must be distinct");
         }
         Ok(())
     }
@@ -1467,6 +1518,14 @@ impl DaemonConfig {
                     scope.name
                 )));
             }
+            if let Some(addr) = scope.forward_proxy_addr.filter(|addr| addr.port() != 0)
+                && !addrs.insert(addr)
+            {
+                return Err(DaemonError::Config(format!(
+                    "scoped listener `{}` forward_proxy_addr {addr} collides with another proxy",
+                    scope.name
+                )));
+            }
         }
         Ok(())
     }
@@ -2145,6 +2204,67 @@ reverse_proxy_addr = "127.0.0.1:0"
         let mut moved = a.clone();
         moved.agent_socket = PathBuf::from("/tmp/latch-vm/other.sock");
         assert!(!a.same_bindings(&moved));
+
+        let forward_only = format!(
+            "name = \"vm-fwd\"\nagent_socket = \"/tmp/latch-vm-fwd/agent.sock\"\nforward_proxy_socket = \"/tmp/latch-vm-fwd/forward.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:18081\"\n{caps}\n"
+        );
+        let fwd_cfg = scoped(&[forward_only])?;
+        let fwd = fwd_cfg.scoped_listener("vm-fwd").ok_or("vm-fwd")?;
+        assert!(fwd.has_forward_proxy() && !fwd.has_reverse_proxy());
+
+        for bad_fwd in [
+            "forward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nforward_proxy_addr = \"127.0.0.1:0\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8081\"",
+            "forward_proxy_addr = \"10.0.0.1:8081\"",
+            "forward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"",
+            "forward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:0\"",
+            "forward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nadvertised_forward_proxy_addr = \"192.168.1.1:8081\"",
+            "advertised_forward_proxy_addr = \"127.0.0.1:8081\"\nreverse_proxy_addr = \"127.0.0.1:0\"",
+            "forward_proxy_socket = \"/tmp/latch-test/fwd.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8081\"",
+            "forward_proxy_socket = \"/tmp/latch-vm/agent.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8081\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm2/same.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"\nforward_proxy_socket = \"/tmp/latch-vm2/same.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8081\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm2/rev.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"\nforward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8080\"",
+            "reverse_proxy_addr = \"127.0.0.1:8080\"\nforward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8080\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm2/rev.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"\nforward_proxy_addr = \"127.0.0.1:8080\"",
+        ] {
+            assert!(scoped(&[vm(caps), second(bad_fwd)]).is_err(), "{bad_fwd}");
+        }
+        scoped(&[
+            vm(caps),
+            second(
+                "reverse_proxy_socket = \"/tmp/latch-vm2/rev.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"\nforward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8081\"",
+            ),
+        ])?;
+        let collides_primary_fwd = DAEMON_TOML.replace(
+            "forward_proxy_addr = \"127.0.0.1:0\"",
+            "forward_proxy_addr = \"127.0.0.1:9003\"",
+        );
+        assert!(
+            DaemonConfig::load_from_str(&format!(
+                "{collides_primary_fwd}\n[[scoped_listeners]]\nname = \"vm-1\"\nagent_socket = \"/tmp/latch-vm/agent.sock\"\nforward_proxy_addr = \"127.0.0.1:9003\"\n{caps}\n"
+            ))
+            .is_err()
+        );
+        let fwd_base = scoped(&[second(
+            "forward_proxy_socket = \"/tmp/latch-vm2/fwd.sock\"\nadvertised_forward_proxy_addr = \"127.0.0.1:8081\"",
+        )])?;
+        let fwd_listener = fwd_base.scoped_listener("vm-2").ok_or("fwd_listener")?;
+        for mutate in [
+            |c: &mut ScopedListenerConfig| {
+                c.forward_proxy_addr =
+                    Some("127.0.0.1:9111".parse().unwrap_or_else(|_| unreachable!()))
+            },
+            |c: &mut ScopedListenerConfig| {
+                c.forward_proxy_socket = Some(PathBuf::from("/tmp/latch-vm2/fwd2.sock"))
+            },
+            |c: &mut ScopedListenerConfig| {
+                c.advertised_forward_proxy_addr =
+                    Some("127.0.0.1:8082".parse().unwrap_or_else(|_| unreachable!()))
+            },
+        ] {
+            let mut changed = fwd_listener.clone();
+            mutate(&mut changed);
+            assert!(!fwd_listener.same_bindings(&changed));
+        }
         Ok(())
     }
 

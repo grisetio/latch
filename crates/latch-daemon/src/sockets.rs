@@ -92,7 +92,14 @@ pub async fn start_socket(
     })
 }
 
-pub async fn start_reverse_proxy_socket(
+#[derive(Clone, Copy)]
+enum ScopedProxyKind {
+    Reverse,
+    Forward,
+}
+
+async fn start_scoped_proxy_socket(
+    proxy_kind: ScopedProxyKind,
     path: PathBuf,
     mode: u32,
     group_gid: Option<u32>,
@@ -120,10 +127,15 @@ pub async fn start_reverse_proxy_socket(
                     if !is_peer_allowed(&kind, &peer, &state) {
                         continue;
                     }
-                    connections.spawn(latch_proxy::serve_reverse_connection(
-                        Arc::clone(&proxy),
-                        stream,
-                    ));
+                    let proxy = Arc::clone(&proxy);
+                    match proxy_kind {
+                        ScopedProxyKind::Reverse => {
+                            connections.spawn(latch_proxy::serve_reverse_connection(proxy, stream));
+                        }
+                        ScopedProxyKind::Forward => {
+                            connections.spawn(latch_proxy::serve_forward_connection(proxy, stream));
+                        }
+                    }
                 }
             }
         }
@@ -134,6 +146,46 @@ pub async fn start_reverse_proxy_socket(
         shutdown_tx: Some(shutdown_tx),
         join,
     })
+}
+
+pub async fn start_reverse_proxy_socket(
+    path: PathBuf,
+    mode: u32,
+    group_gid: Option<u32>,
+    scope: Arc<ListenerScope>,
+    state: Arc<DaemonState>,
+    proxy: Arc<latch_proxy::ProxySharedState>,
+) -> Result<RunningSocket, DaemonError> {
+    start_scoped_proxy_socket(
+        ScopedProxyKind::Reverse,
+        path,
+        mode,
+        group_gid,
+        scope,
+        state,
+        proxy,
+    )
+    .await
+}
+
+pub async fn start_forward_proxy_socket(
+    path: PathBuf,
+    mode: u32,
+    group_gid: Option<u32>,
+    scope: Arc<ListenerScope>,
+    state: Arc<DaemonState>,
+    proxy: Arc<latch_proxy::ProxySharedState>,
+) -> Result<RunningSocket, DaemonError> {
+    start_scoped_proxy_socket(
+        ScopedProxyKind::Forward,
+        path,
+        mode,
+        group_gid,
+        scope,
+        state,
+        proxy,
+    )
+    .await
 }
 
 fn is_peer_allowed(kind: &SocketKind, peer: &PeerIdentity, state: &DaemonState) -> bool {
@@ -322,10 +374,13 @@ fn scoped_precheck(
             if cap_ids.is_empty() {
                 return Err("run_open on a scoped listener requires cap_ids".to_owned());
             }
+            let mut has_http = false;
+            let mut all_reverse_ready = true;
             for cap_id in cap_ids {
                 let rule = scoped_static_rule(state, scope, cap_id)?;
                 match rule.verb {
                     CapVerb::Http => {
+                        has_http = true;
                         let reverse_ready = state.config.read().is_ok_and(|cfg| {
                             cfg.capabilities.iter().any(|cap| {
                                 cap.id == cap_id.as_str()
@@ -333,11 +388,7 @@ fn scoped_precheck(
                                     && cap.base_url_env.is_some()
                             })
                         });
-                        if *mode == latch_protocol::HttpRunMode::ForwardProxy || !reverse_ready {
-                            return Err(format!(
-                                "capability `{cap_id}` requires the forward proxy, which scoped listeners do not serve"
-                            ));
-                        }
+                        all_reverse_ready &= reverse_ready;
                     }
                     CapVerb::Exec => {}
                     CapVerb::Ssh
@@ -350,6 +401,28 @@ fn scoped_precheck(
                     | CapVerb::Reveal => {
                         return Err(format!("capability `{cap_id}` cannot be opened as a run"));
                     }
+                }
+            }
+            if has_http {
+                let wants_reverse = match mode {
+                    latch_protocol::HttpRunMode::Auto => all_reverse_ready,
+                    latch_protocol::HttpRunMode::BaseUrl => true,
+                    latch_protocol::HttpRunMode::ForwardProxy => false,
+                };
+                if wants_reverse {
+                    if !all_reverse_ready {
+                        return Err(
+                            "base URL mode requires capabilities with service_prefix and base_url_env"
+                                .to_owned(),
+                        );
+                    }
+                    if scope.advertised_reverse_addr().is_none() {
+                        return Err("scoped listener does not configure a reverse proxy".to_owned());
+                    }
+                } else if scope.advertised_forward_addr().is_none() {
+                    return Err(
+                        "forward proxy mode requires a scoped forward proxy listener".to_owned(),
+                    );
                 }
             }
             Ok(())
@@ -664,15 +737,22 @@ async fn handle_agent_line(
             let active_leases = visible_leases(state, scope).len();
             let (reverse_proxy_addr, forward_proxy_addr, ssh_agent_socket, ca_cert_pem) =
                 match scope {
-                    Some(scope) => (
-                        scope.advertised_reverse_addr().map(|a| a.to_string()),
-                        None,
-                        scope
-                            .ssh_agent_socket
+                    Some(scope) => {
+                        let forward_proxy_addr =
+                            scope.advertised_forward_addr().map(|a| a.to_string());
+                        let ca_cert_pem = forward_proxy_addr
                             .as_ref()
-                            .map(|p| p.display().to_string()),
-                        None,
-                    ),
+                            .map(|_| state.session_ca.ca_cert_pem().to_owned());
+                        (
+                            scope.advertised_reverse_addr().map(|a| a.to_string()),
+                            forward_proxy_addr,
+                            scope
+                                .ssh_agent_socket
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                            ca_cert_pem,
+                        )
+                    }
                     None => (
                         state
                             .bound_reverse_addr

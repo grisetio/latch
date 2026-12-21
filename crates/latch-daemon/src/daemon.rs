@@ -1,8 +1,10 @@
 use crate::DaemonError;
 use crate::config::DaemonConfig;
 use crate::config::ScopedListenerConfig;
-use crate::scope::ScopedSshBackend;
-use crate::sockets::{RunningSocket, SocketKind, start_reverse_proxy_socket, start_socket};
+use crate::scope::{ListenerScope, ScopedSshBackend};
+use crate::sockets::{
+    RunningSocket, SocketKind, start_forward_proxy_socket, start_reverse_proxy_socket, start_socket,
+};
 use crate::state::DaemonState;
 use latch_platform::{KeyUnsealer, resolve_group_gid};
 use latch_proxy::{
@@ -17,14 +19,19 @@ use tokio::sync::oneshot;
 
 struct ScopedListenerHandle {
     name: String,
+    scope: Arc<ListenerScope>,
+    connection_drain: tokio::sync::mpsc::Receiver<()>,
     agent_sock: RunningSocket,
     reverse_tcp: Option<latch_proxy::server::RunningProxy>,
     reverse_unix: Option<RunningSocket>,
+    forward_tcp: Option<latch_proxy::server::RunningProxy>,
+    forward_unix: Option<RunningSocket>,
     ssh_agent: Option<RunningSshAgent>,
 }
 
 impl ScopedListenerHandle {
-    async fn shutdown(self) {
+    async fn shutdown(mut self) {
+        self.scope.notify_revocation();
         self.agent_sock.shutdown().await;
         if let Some(listener) = self.reverse_tcp {
             listener.shutdown().await;
@@ -32,9 +39,17 @@ impl ScopedListenerHandle {
         if let Some(listener) = self.reverse_unix {
             listener.shutdown().await;
         }
+        if let Some(listener) = self.forward_tcp {
+            listener.shutdown().await;
+        }
+        if let Some(listener) = self.forward_unix {
+            listener.shutdown().await;
+        }
         if let Some(listener) = self.ssh_agent {
             listener.shutdown().await;
         }
+        self.scope.notify_revocation();
+        let _ = self.connection_drain.recv().await;
     }
 }
 
@@ -98,6 +113,17 @@ impl DaemonHandle {
 
     pub fn scoped_reverse_proxy_socket_path(&self, name: &str) -> Option<&PathBuf> {
         self.scoped(name)?.reverse_unix.as_ref().map(|s| &s.path)
+    }
+
+    pub fn scoped_forward_proxy_addr(&self, name: &str) -> Option<SocketAddr> {
+        self.scoped(name)?
+            .forward_tcp
+            .as_ref()
+            .map(|p| p.local_addr)
+    }
+
+    pub fn scoped_forward_proxy_socket_path(&self, name: &str) -> Option<&PathBuf> {
+        self.scoped(name)?.forward_unix.as_ref().map(|s| &s.path)
     }
 
     pub fn scoped_ssh_agent_socket_path(&self, name: &str) -> Option<&PathBuf> {
@@ -200,6 +226,8 @@ impl LatchDaemon {
             oauth_capture_cb: Some(oauth_capture_cb),
             listener_scope: None,
             allowed_caps: None,
+            scope_revocation: None,
+            connection_drain: None,
         });
 
         let reverse_proxy = if let Some(addr) = reverse_addr {
@@ -325,6 +353,7 @@ async fn start_scoped_listener(
     let mode = cfg
         .agent_socket_mode
         .unwrap_or(if group_gid.is_some() { 0o660 } else { 0o600 });
+    let (drain_tx, connection_drain) = tokio::sync::mpsc::channel(1);
     let proxy_state = Arc::new(ProxySharedState {
         run_registry: Arc::clone(&primary.run_registry),
         routing: Arc::clone(&primary.routing),
@@ -337,17 +366,13 @@ async fn start_scoped_listener(
         oauth_capture_cb: primary.oauth_capture_cb.clone(),
         listener_scope: Some(scope.name.clone()),
         allowed_caps: Some(Arc::clone(&scope.allowed_caps)),
+        scope_revocation: Some(Arc::clone(&scope.revocation)),
+        connection_drain: Some(drain_tx),
     });
-    let reverse_tcp = match cfg.reverse_proxy_addr {
-        Some(addr) => {
-            let proxy = ReverseProxyServer::bind(addr, Arc::clone(&proxy_state)).await?;
-            scope.advertise_reverse_addr(proxy.local_addr);
-            Some(proxy)
-        }
-        None => None,
-    };
     let mut handle = ScopedListenerHandle {
         name: cfg.name.clone(),
+        scope: Arc::clone(&scope),
+        connection_drain,
         agent_sock: start_socket(
             SocketKind::Scoped(Arc::clone(&scope)),
             cfg.agent_socket.clone(),
@@ -356,14 +381,39 @@ async fn start_scoped_listener(
             Arc::clone(state),
         )
         .await?,
-        reverse_tcp,
+        reverse_tcp: None,
         reverse_unix: None,
+        forward_tcp: None,
+        forward_unix: None,
         ssh_agent: None,
     };
     let rest = async {
+        if let Some(addr) = cfg.reverse_proxy_addr {
+            let proxy = ReverseProxyServer::bind(addr, Arc::clone(&proxy_state)).await?;
+            scope.advertise_reverse_addr(proxy.local_addr);
+            handle.reverse_tcp = Some(proxy);
+        }
         if let Some(path) = &cfg.reverse_proxy_socket {
             handle.reverse_unix = Some(
                 start_reverse_proxy_socket(
+                    path.clone(),
+                    mode,
+                    group_gid,
+                    Arc::clone(&scope),
+                    Arc::clone(state),
+                    Arc::clone(&proxy_state),
+                )
+                .await?,
+            );
+        }
+        if let Some(addr) = cfg.forward_proxy_addr {
+            let proxy = ForwardProxyServer::bind(addr, Arc::clone(&proxy_state)).await?;
+            scope.advertise_forward_addr(proxy.local_addr);
+            handle.forward_tcp = Some(proxy);
+        }
+        if let Some(path) = &cfg.forward_proxy_socket {
+            handle.forward_unix = Some(
+                start_forward_proxy_socket(
                     path.clone(),
                     mode,
                     group_gid,

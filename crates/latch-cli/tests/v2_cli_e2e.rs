@@ -3036,3 +3036,352 @@ exec /bin/sh -c "$cmd"
     dst_daemon.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_scoped_forward_proxy_run_over_unix_socket_bridge_matches_vsock_topology()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::get;
+    use latch_bitwarden::{DecryptedLogin, VaultItem};
+    use latch_crypto::store::VaultMasterKey;
+    use latch_platform::MemoryUnsealer;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::net::{TcpListener, UnixStream};
+
+    const GH_SECRET: &str = "ghp_scoped_forward_mitm_secret_9876543210";
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    let keys_dir = root.join("keys");
+    std::fs::create_dir_all(&keys_dir)?;
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_port = upstream_listener.local_addr()?.port();
+    let upstream_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/repos/org/demo",
+            get(|headers: HeaderMap| async move {
+                let expected = format!("Bearer {GH_SECRET}");
+                if headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == expected)
+                {
+                    (StatusCode::OK, "gh-scoped-ok")
+                } else {
+                    (StatusCode::UNAUTHORIZED, "bad-auth")
+                }
+            }),
+        );
+        let _ = axum::serve(upstream_listener, app).await;
+    });
+
+    let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let bridge_addr = bridge_listener.local_addr()?;
+    let uid = latch_platform::current_uid();
+
+    let raw = format!(
+        r#"
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "{p}/agent.sock"
+admin_socket = "{p}/admin.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "{r}/vault.sqlite"
+audit_log_path = "{r}/audit.jsonl"
+audit_head_path = "{r}/audit.head"
+keys_dirs = ["{r}/keys"]
+allow_non_root_keys_dir = true
+allow_debugger_attach = true
+allow_loopback_proxy_targets = true
+agent_socket_mode = 384
+
+[[capabilities]]
+id = "github.read"
+verb = "http"
+approval_tier = "auto"
+scheme = "http"
+host = "127.0.0.1"
+port = {upstream_port}
+path_glob = "/repos/**"
+methods = ["GET"]
+auth_scheme = "bearer"
+vault_item_id = "gh-item"
+forward_mitm = true
+
+[[capabilities]]
+id = "github.admin"
+verb = "http"
+approval_tier = "auto"
+scheme = "http"
+host = "127.0.0.1"
+port = {upstream_port}
+path_glob = "/**"
+methods = ["GET", "POST"]
+auth_scheme = "bearer"
+vault_item_id = "gh-item"
+forward_mitm = true
+
+[[scoped_listeners]]
+name = "russet"
+agent_socket = "{r}/russet/agent.sock"
+allowed_uids = [{uid}]
+capabilities = ["github.read"]
+forward_proxy_socket = "{r}/russet/forward-proxy.sock"
+advertised_forward_proxy_addr = "{bridge_addr}"
+
+[[scoped_listeners]]
+name = "rev-only"
+agent_socket = "{r}/rev-only/agent.sock"
+allowed_uids = [{uid}]
+capabilities = ["github.read"]
+reverse_proxy_addr = "127.0.0.1:0"
+"#,
+        p = root.join("primary").display(),
+        r = root.display(),
+    );
+
+    let cfg = DaemonConfig::load_from_str(&raw)?;
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+    daemon.state().store_vault_item(&VaultItem {
+        id: "gh-item".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-21T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: false,
+        name: "GitHub Read".to_owned(),
+        notes: None,
+        login: Some(DecryptedLogin {
+            username: Some("bot".to_owned()),
+            password: Some(GH_SECRET.to_owned()),
+            totp: None,
+            uris: Vec::new(),
+            passkeys: Vec::new(),
+        }),
+        fields: Vec::new(),
+    })?;
+
+    let fwd_sock = daemon
+        .scoped_forward_proxy_socket_path("russet")
+        .ok_or("russet forward proxy socket")?
+        .clone();
+    let bridge = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = bridge_listener.accept().await else {
+                break;
+            };
+            let fwd_sock = fwd_sock.clone();
+            tokio::spawn(async move {
+                let Ok(mut unix) = UnixStream::connect(&fwd_sock).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+            });
+        }
+    });
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let russet_agent = daemon
+        .scoped_agent_socket_path("russet")
+        .ok_or("russet agent socket")?
+        .display()
+        .to_string();
+    let rev_only_agent = daemon
+        .scoped_agent_socket_path("rev-only")
+        .ok_or("rev-only agent socket")?
+        .display()
+        .to_string();
+
+    let status_out = tokio::task::spawn_blocking({
+        let russet_agent = russet_agent.clone();
+        move || {
+            Command::new(latch_bin)
+                .args(["--agent-socket", &russet_agent, "--json", "status"])
+                .output()
+        }
+    })
+    .await??;
+    assert!(
+        status_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout)?;
+    assert_eq!(
+        status_json["payload"]["forward_proxy_addr"],
+        bridge_addr.to_string()
+    );
+    assert_eq!(status_json["payload"]["ca_cert_pem"], daemon.ca_cert_pem());
+
+    let out_dir = root.join("run-out");
+    std::fs::create_dir(&out_dir)?;
+    let script = r#"
+env > "$OUT/env"
+touch "$OUT/ready"
+i=0
+while [ ! -f "$OUT/go" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+printf 'proxy=%s\n' "$HTTPS_PROXY"
+"#;
+    let mut cmd = Command::new(latch_bin);
+    for var in [
+        "LATCH_LEASE_TOKEN",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "AWS_CA_BUNDLE",
+        "GIT_SSL_CAINFO",
+        "CARGO_HTTP_CAINFO",
+        "NODE_EXTRA_CA_CERTS",
+        "DENO_CERT",
+        "NODE_USE_ENV_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+    let child = cmd
+        .env("OUT", &out_dir)
+        .args([
+            "--agent-socket",
+            &russet_agent,
+            "--session-id",
+            "vm-session",
+            "run",
+            "--proxy",
+            "github.read",
+            "--",
+            "env",
+            "GH_TOKEN=latch-proxy-placeholder",
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    for _ in 0..400 {
+        if out_dir.join("ready").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(out_dir.join("ready").exists(), "child did not reach ready");
+
+    let env_map: std::collections::BTreeMap<String, String> =
+        std::fs::read_to_string(out_dir.join("env"))?
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+    let proxy = env_map
+        .get("HTTPS_PROXY")
+        .ok_or("missing HTTPS_PROXY")?
+        .clone();
+    let proxy_url = url::Url::parse(&proxy)?;
+    assert_eq!(proxy_url.host_str(), Some("127.0.0.1"));
+    assert_eq!(proxy_url.port(), Some(bridge_addr.port()));
+    assert_eq!(
+        env_map.get("GH_TOKEN").map(String::as_str),
+        Some("latch-proxy-placeholder")
+    );
+    let extra_ca_path = env_map
+        .get("NODE_EXTRA_CA_CERTS")
+        .ok_or("missing NODE_EXTRA_CA_CERTS")?;
+    let extra_ca_pem = std::fs::read(extra_ca_path)?;
+    assert!(
+        String::from_utf8_lossy(&extra_ca_pem).contains(daemon.ca_cert_pem().trim()),
+        "CA file missing daemon session CA"
+    );
+
+    let mitm_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy)?)
+        .add_root_certificate(reqwest::Certificate::from_pem(&extra_ca_pem)?)
+        .build()?;
+    let target_url = format!("https://127.0.0.1:{upstream_port}/repos/org/demo");
+    let resp = mitm_client
+        .get(&target_url)
+        .bearer_auth("latch-proxy-placeholder")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await?, "gh-scoped-ok");
+
+    std::fs::write(out_dir.join("go"), b"")?;
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let run_token = proxy_url.password().ok_or("missing proxy password")?;
+    assert!(!stdout.contains(run_token), "run token leaked: {stdout}");
+    assert!(!stdout.contains(GH_SECRET), "secret leaked: {stdout}");
+
+    let after = mitm_client
+        .get(&target_url)
+        .bearer_auth("latch-proxy-placeholder")
+        .send()
+        .await;
+    assert!(after.is_err() || after.is_ok_and(|r| r.status() != 200));
+
+    let out_of_scope = tokio::task::spawn_blocking({
+        let russet_agent = russet_agent.clone();
+        move || {
+            Command::new(latch_bin)
+                .args([
+                    "--agent-socket",
+                    &russet_agent,
+                    "run",
+                    "--proxy",
+                    "github.admin",
+                    "--",
+                    "true",
+                ])
+                .output()
+        }
+    })
+    .await??;
+    assert!(!out_of_scope.status.success());
+
+    let rev_only = tokio::task::spawn_blocking(move || {
+        Command::new(latch_bin)
+            .args([
+                "--agent-socket",
+                &rev_only_agent,
+                "run",
+                "--proxy",
+                "github.read",
+                "--",
+                "true",
+            ])
+            .output()
+    })
+    .await??;
+    assert!(!rev_only.status.success());
+
+    bridge.abort();
+    upstream_task.abort();
+    daemon.shutdown().await;
+    Ok(())
+}

@@ -1,5 +1,9 @@
 use axum::Router;
 use axum::http::HeaderMap;
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full};
+use hyper::client::conn::http1 as client_http1;
+use hyper_util::rt::TokioIo;
 use latch_bitwarden::{DecryptedLogin, DecryptedUri, VaultItem};
 use latch_crypto::ssh_keys::SshPrivateKey;
 use latch_crypto::store::VaultMasterKey;
@@ -14,6 +18,8 @@ use latch_protocol::{
 use p256::ecdsa::SigningKey;
 use p256::pkcs8::EncodePublicKey as _;
 use rand::rngs::OsRng;
+use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject as _};
+use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -21,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1168,5 +1175,922 @@ async fn reload_updates_scoped_allowlists_and_revokes_removed_caps() -> TestResu
     drop(persistent);
     drop(run);
     fx.daemon.shutdown().await;
+    Ok(())
+}
+
+async fn spawn_https_upstream(
+    expected_secret: &'static str,
+    label: &'static str,
+) -> TestResult<(SocketAddr, Vec<u8>)> {
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new())?;
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate()?;
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+    let ca_pem = ca_cert.pem().into_bytes();
+
+    let mut leaf_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])?;
+    leaf_params.is_ca = rcgen::IsCa::NoCa;
+    let leaf_key = rcgen::KeyPair::generate()?;
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key)?;
+
+    #[expect(
+        deprecated,
+        reason = "ring provider matches workspace rustls config in integration test"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| async move {
+                        let expected = format!("Bearer {expected_secret}");
+                        let ok = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v == expected);
+                        let body = if ok {
+                            format!("https={label}")
+                        } else {
+                            "https=unauthorized".to_owned()
+                        };
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                            Bytes::from(body),
+                        )))
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    Ok((addr, ca_pem))
+}
+
+async fn spawn_tcp_to_unix_bridge(
+    listener: TcpListener,
+    socket: PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                let Ok(mut unix) = UnixStream::connect(&socket).await else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut unix).await;
+            });
+        }
+    })
+}
+
+async fn connect_raw(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    proxy_auth: Option<&str>,
+) -> TestResult<(u16, TcpStream)> {
+    let mut tcp = TcpStream::connect(proxy).await?;
+    let auth_hdr = proxy_auth
+        .map(|h| format!("Proxy-Authorization: {h}\r\n"))
+        .unwrap_or_default();
+    let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_hdr}\r\n");
+    tcp.write_all(req.as_bytes()).await?;
+    tcp.flush().await?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut byte)).await??;
+        if n == 0 {
+            return Err("EOF reading CONNECT response".into());
+        }
+        buf.push(byte[0]);
+    }
+    let header = String::from_utf8_lossy(&buf);
+    let status = header
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    Ok((status, tcp))
+}
+
+async fn open_mitm_client(
+    proxy: SocketAddr,
+    target: SocketAddr,
+    ca_pem: &str,
+    proxy_auth: Option<&str>,
+) -> TestResult<Result<client_http1::SendRequest<Full<Bytes>>, u16>> {
+    let (status, tcp) = connect_raw(proxy, target, proxy_auth).await?;
+    if status != 200 {
+        return Ok(Err(status));
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+        roots.add(cert?)?;
+    }
+    #[expect(
+        deprecated,
+        reason = "ring provider matches workspace rustls config in integration test"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = ServerName::from(target.ip());
+    let tls = connector.connect(server_name, tcp).await?;
+    let (sender, conn) = client_http1::handshake(TokioIo::new(tls)).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(Ok(sender))
+}
+
+async fn mitm_get(
+    sender: &mut client_http1::SendRequest<Full<Bytes>>,
+    target: SocketAddr,
+    path: &str,
+) -> TestResult<(u16, String)> {
+    let req = hyper::Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("Host", target.to_string())
+        .header("Authorization", "Bearer latch-proxy-placeholder")
+        .body(Full::new(Bytes::new()))?;
+    let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req)).await??;
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok((status, String::from_utf8(body.to_vec())?))
+}
+
+fn basic_run_auth(run_token: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("latch:{run_token}"))
+    )
+}
+
+fn proxy_url_run_token(proxy_url: &str) -> TestResult<String> {
+    let parsed = url::Url::parse(proxy_url)?;
+    Ok(parsed
+        .password()
+        .ok_or("missing proxy password")?
+        .to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_forward_proxy_serves_mitm_and_enforces_scope_and_tunnel_isolation() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    enroll_key(&root.join("keys"))?;
+    let (gh_upstream, gh_ca) = spawn_https_upstream(API_SECRET, "github").await?;
+    let (priv_upstream, priv_ca) = spawn_https_upstream(PRIVATE_SECRET, "private").await?;
+    let (tunnel_upstream, tunnel_ca) = spawn_https_upstream("unused", "tunnel").await?;
+    let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let bridge_addr = bridge_listener.local_addr()?;
+    let uid = current_uid();
+
+    let raw = format!(
+        r#"
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "{p}/agent.sock"
+admin_socket = "{p}/admin.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "{r}/vault.sqlite"
+audit_log_path = "{r}/audit.jsonl"
+audit_head_path = "{r}/audit.head"
+keys_dirs = ["{r}/keys"]
+allow_non_root_keys_dir = true
+allow_debugger_attach = true
+allow_loopback_proxy_targets = true
+strict_forward_proxy = false
+allowlisted_tunnel_hosts = ["127.0.0.1"]
+agent_socket_mode = 384
+
+[[capabilities]]
+id = "github.read"
+verb = "http"
+approval_tier = "auto"
+scheme = "https"
+host = "127.0.0.1"
+port = {gh_port}
+auth_scheme = "bearer"
+vault_item_id = "gh-item"
+default_max_uses = 5
+forward_mitm = true
+
+[[capabilities]]
+id = "api.private"
+verb = "http"
+approval_tier = "auto"
+scheme = "https"
+host = "127.0.0.1"
+port = {priv_port}
+auth_scheme = "bearer"
+vault_item_id = "priv-item"
+default_max_uses = 5
+forward_mitm = true
+
+[[scoped_listeners]]
+name = "vm-tcp"
+agent_socket = "{r}/vm-tcp/agent.sock"
+capabilities = ["github.read"]
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+
+[[scoped_listeners]]
+name = "vm-unix"
+agent_socket = "{r}/vm-unix/agent.sock"
+capabilities = ["github.read"]
+allowed_uids = [{uid}]
+forward_proxy_socket = "{r}/vm-unix/forward.sock"
+advertised_forward_proxy_addr = "{bridge_addr}"
+
+[[scoped_listeners]]
+name = "vm-rev-only"
+agent_socket = "{r}/vm-rev-only/agent.sock"
+capabilities = ["github.read"]
+reverse_proxy_addr = "127.0.0.1:0"
+
+[[scoped_listeners]]
+name = "vm-wrong-uid"
+agent_socket = "{r}/vm-wrong-uid/agent.sock"
+capabilities = ["github.read"]
+allowed_uids = [4294967294]
+forward_proxy_socket = "{r}/vm-wrong-uid/forward.sock"
+advertised_forward_proxy_addr = "127.0.0.1:18199"
+"#,
+        p = root.join("primary").display(),
+        r = root.display(),
+        gh_port = gh_upstream.port(),
+        priv_port = priv_upstream.port(),
+    );
+    let cfg = DaemonConfig::load_from_str(&raw)?;
+    let daemon = LatchDaemon::start(
+        cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        vec![gh_ca, priv_ca, tunnel_ca],
+    )
+    .await?;
+    daemon
+        .state()
+        .store_vault_item(&login_item("gh-item", API_SECRET))?;
+    daemon
+        .state()
+        .store_vault_item(&login_item("priv-item", PRIVATE_SECRET))?;
+
+    let vm_unix_fwd_sock = daemon
+        .scoped_forward_proxy_socket_path("vm-unix")
+        .ok_or("vm-unix forward socket")?
+        .clone();
+    let bridge = spawn_tcp_to_unix_bridge(bridge_listener, vm_unix_fwd_sock).await;
+
+    let primary_agent = daemon.agent_socket_path().clone();
+    let primary_fwd = daemon.forward_proxy_addr().ok_or("primary forward")?;
+    let vm_tcp_agent = daemon
+        .scoped_agent_socket_path("vm-tcp")
+        .ok_or("vm-tcp agent")?
+        .clone();
+    let vm_tcp_fwd = daemon
+        .scoped_forward_proxy_addr("vm-tcp")
+        .ok_or("vm-tcp forward")?;
+    let vm_unix_agent = daemon
+        .scoped_agent_socket_path("vm-unix")
+        .ok_or("vm-unix agent")?
+        .clone();
+    let vm_rev_agent = daemon
+        .scoped_agent_socket_path("vm-rev-only")
+        .ok_or("vm-rev-only agent")?
+        .clone();
+    let ca_pem = daemon.ca_cert_pem().to_owned();
+
+    let st_tcp = call(&vm_tcp_agent, "s1", json!({"op": "status"})).await?;
+    assert_eq!(
+        st_tcp["payload"]["forward_proxy_addr"],
+        vm_tcp_fwd.to_string()
+    );
+    assert_eq!(st_tcp["payload"]["ca_cert_pem"], ca_pem);
+
+    let st_unix = call(&vm_unix_agent, "s1", json!({"op": "status"})).await?;
+    assert!(st_unix["payload"]["reverse_proxy_addr"].is_null());
+    assert_eq!(
+        st_unix["payload"]["forward_proxy_addr"],
+        bridge_addr.to_string()
+    );
+    assert_eq!(st_unix["payload"]["ca_cert_pem"], ca_pem);
+
+    let st_rev = call(&vm_rev_agent, "s1", json!({"op": "status"})).await?;
+    assert!(st_rev["payload"]["forward_proxy_addr"].is_null());
+    assert!(st_rev["payload"]["ca_cert_pem"].is_null());
+    assert_eq!(
+        code(
+            &call(
+                &vm_rev_agent,
+                "s1",
+                json!({"op": "run_open", "cap_ids": ["github.read"], "mode": "forward_proxy"}),
+            )
+            .await?
+        ),
+        "forbidden"
+    );
+    assert_eq!(
+        code(
+            &call(
+                &vm_rev_agent,
+                "s1",
+                json!({"op": "run_open", "cap_ids": ["github.read"]}),
+            )
+            .await?
+        ),
+        "forbidden"
+    );
+    assert_eq!(
+        code(
+            &call(
+                &vm_unix_agent,
+                "s1",
+                json!({"op": "run_open", "cap_ids": ["github.read"], "mode": "base_url"}),
+            )
+            .await?
+        ),
+        "forbidden"
+    );
+    assert_eq!(
+        code(
+            &call(
+                &vm_unix_agent,
+                "s1",
+                json!({"op": "run_open", "cap_ids": ["api.private"], "mode": "forward_proxy"}),
+            )
+            .await?
+        ),
+        "forbidden"
+    );
+
+    let mut unix_wire = Wire::connect(&vm_unix_agent).await?;
+    let unix_open = unix_wire
+        .call(
+            "run-unix",
+            json!({"op": "run_open", "cap_ids": ["github.read"], "mode": "forward_proxy"}),
+        )
+        .await?;
+    assert_eq!(code(&unix_open), "ok", "{unix_open}");
+    let unix_proxy_url = unix_open["payload"]["proxy_url"]
+        .as_str()
+        .ok_or("proxy_url")?;
+    assert!(
+        unix_proxy_url.ends_with(&format!("@{bridge_addr}")),
+        "{unix_proxy_url}"
+    );
+    assert_eq!(unix_open["payload"]["ca_cert_pem"], ca_pem);
+    let unix_run_tok = proxy_url_run_token(unix_proxy_url)?;
+    let unix_run_auth = basic_run_auth(&unix_run_tok);
+    let unix_run_lease = unix_open["payload"]["lease_ids"][0]
+        .as_str()
+        .ok_or("unix run lease")?
+        .to_owned();
+
+    let mut mitm = open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&unix_run_auth))
+        .await?
+        .map_err(|s| format!("unexpected CONNECT status {s}"))?;
+    let (status, body) = mitm_get(&mut mitm, gh_upstream, "/repos/org/repo").await?;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "https=github");
+
+    for denied_target in [priv_upstream, tunnel_upstream] {
+        for proxy_addr in [vm_tcp_fwd, bridge_addr] {
+            let (st, _) = connect_raw(proxy_addr, denied_target, None).await?;
+            assert_eq!(st, 403, "{proxy_addr} -> {denied_target}");
+            let (st, _) = connect_raw(proxy_addr, denied_target, Some(&unix_run_auth)).await?;
+            assert_eq!(st, 403, "{proxy_addr} -> {denied_target}");
+        }
+    }
+
+    let lease_uses = |id: &str| {
+        daemon
+            .state()
+            .active_leases()
+            .into_iter()
+            .find(|l| l.lease_id == id)
+            .and_then(|l| l.remaining_uses)
+    };
+    let unix_uses_before = lease_uses(&unix_run_lease);
+    for foreign_proxy in [primary_fwd, vm_tcp_fwd] {
+        let (st, _) = connect_raw(foreign_proxy, gh_upstream, Some(&unix_run_auth)).await?;
+        assert_eq!(st, 403);
+    }
+    assert_eq!(lease_uses(&unix_run_lease), unix_uses_before);
+
+    let (p_lease, p_tok) = grant(&primary_agent, "p", "github.read").await?;
+    let (t_lease, t_tok) = grant(&vm_tcp_agent, "t", "github.read").await?;
+    let (u_lease, u_tok) = grant(&vm_unix_agent, "u", "github.read").await?;
+    assert_eq!(lease_uses(&p_lease), Some(5));
+    assert_eq!(lease_uses(&t_lease), Some(5));
+    assert_eq!(lease_uses(&u_lease), Some(5));
+
+    for (proxy_addr, foreign_tok) in [
+        (vm_tcp_fwd, p_tok.as_str()),
+        (bridge_addr, p_tok.as_str()),
+        (primary_fwd, t_tok.as_str()),
+        (bridge_addr, t_tok.as_str()),
+        (vm_tcp_fwd, u_tok.as_str()),
+    ] {
+        let bearer = format!("Bearer {foreign_tok}");
+        let mut c = open_mitm_client(proxy_addr, gh_upstream, &ca_pem, Some(&bearer))
+            .await?
+            .map_err(|s| format!("expected MITM handshake for in-scope host, got {s}"))?;
+        let (st, _) = mitm_get(&mut c, gh_upstream, "/repos/a/b").await?;
+        assert_eq!(st, 403);
+    }
+    assert_eq!(lease_uses(&p_lease), Some(5));
+    assert_eq!(lease_uses(&t_lease), Some(5));
+    assert_eq!(lease_uses(&u_lease), Some(5));
+
+    let bearer_t = format!("Bearer {t_tok}");
+    let mut tcp_client = open_mitm_client(vm_tcp_fwd, gh_upstream, &ca_pem, Some(&bearer_t))
+        .await?
+        .map_err(|s| format!("unexpected CONNECT status {s}"))?;
+    let (st, body) = mitm_get(&mut tcp_client, gh_upstream, "/repos/a/b").await?;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body, "https=github");
+    assert_eq!(lease_uses(&t_lease), Some(4));
+
+    let wrong_uid_sock = daemon
+        .scoped_forward_proxy_socket_path("vm-wrong-uid")
+        .ok_or("vm-wrong-uid socket")?;
+    let mut denied_stream = UnixStream::connect(wrong_uid_sock).await?;
+    let _ = denied_stream
+        .write_all(
+            format!("CONNECT {gh_upstream} HTTP/1.1\r\nHost: {gh_upstream}\r\n\r\n").as_bytes(),
+        )
+        .await;
+    let mut buf = [0u8; 64];
+    let read_res =
+        tokio::time::timeout(Duration::from_secs(3), denied_stream.read(&mut buf)).await?;
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "expected wrong-uid forward_proxy_socket connection to be dropped, got {read_res:?}"
+    );
+
+    drop(unix_wire);
+    bridge.abort();
+    daemon.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_revokes_scoped_forward_proxy_leases_and_active_mitm_connections() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().to_path_buf();
+    enroll_key(&root.join("keys"))?;
+    let (gh_upstream, gh_ca) = spawn_https_upstream(API_SECRET, "github").await?;
+    let bridge_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let bridge_addr = bridge_listener.local_addr()?;
+    let uid = current_uid();
+
+    let render_cfg =
+        |caps: &[&str], tier: &str, forward_mitm: bool, allowed_uids: &str, fwd_sock: &str| {
+            let cap_list = caps
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                r#"
+config_version = 2
+
+[vault]
+backend = "local"
+
+[daemon]
+agent_socket = "{p}/agent.sock"
+admin_socket = "{p}/admin.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+forward_proxy_addr = "127.0.0.1:0"
+vault_db_path = "{r}/vault.sqlite"
+audit_log_path = "{r}/audit.jsonl"
+audit_head_path = "{r}/audit.head"
+keys_dirs = ["{r}/keys"]
+allow_non_root_keys_dir = true
+allow_debugger_attach = true
+allow_loopback_proxy_targets = true
+agent_socket_mode = 384
+
+[[capabilities]]
+id = "github.read"
+verb = "http"
+approval_tier = "{tier}"
+scheme = "https"
+host = "127.0.0.1"
+port = {gh_port}
+service_prefix = "gh"
+base_url_env = "GH_API_URL"
+auth_scheme = "bearer"
+vault_item_id = "gh-item"
+default_max_uses = 5
+forward_mitm = {forward_mitm}
+
+[[capabilities]]
+id = "tool.exec"
+verb = "exec"
+approval_tier = "auto"
+vault_item_id = "exec-item"
+env_var = "TOOL_TOKEN"
+
+[[scoped_listeners]]
+name = "vm-fwd"
+agent_socket = "{r}/vm-fwd/agent.sock"
+capabilities = [{cap_list}]
+allow_exec = true
+allow_signed_approval = true
+{allowed_uids}forward_proxy_socket = "{r}/vm-fwd/{fwd_sock}"
+advertised_forward_proxy_addr = "{bridge_addr}"
+"#,
+                p = root.join("primary").display(),
+                r = root.display(),
+                gh_port = gh_upstream.port(),
+            )
+        };
+
+    let config_path = root.join("latch.toml");
+    let initial = render_cfg(
+        &["github.read", "tool.exec"],
+        "auto",
+        true,
+        &format!("allowed_uids = [{uid}]\n"),
+        "forward.sock",
+    );
+    std::fs::write(&config_path, &initial)?;
+    let cfg = DaemonConfig::load_from_str(&initial)?;
+    let daemon = LatchDaemon::start(
+        cfg,
+        Some(config_path.clone()),
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        vec![gh_ca],
+    )
+    .await?;
+    daemon
+        .state()
+        .store_vault_item(&login_item("gh-item", API_SECRET))?;
+    daemon
+        .state()
+        .store_vault_item(&login_item("exec-item", EXEC_SECRET))?;
+
+    let fwd_sock = daemon
+        .scoped_forward_proxy_socket_path("vm-fwd")
+        .ok_or("vm-fwd forward socket")?
+        .clone();
+    let bridge = spawn_tcp_to_unix_bridge(bridge_listener, fwd_sock).await;
+    let vm_agent = daemon
+        .scoped_agent_socket_path("vm-fwd")
+        .ok_or("vm-fwd agent")?
+        .clone();
+    let primary_agent = daemon.agent_socket_path().clone();
+    let primary_fwd = daemon.forward_proxy_addr().ok_or("primary forward")?;
+    let admin_sock = daemon.admin_socket_path().clone();
+    let ca_pem = daemon.ca_cert_pem().to_owned();
+
+    let mut run_wire = Wire::connect(&vm_agent).await?;
+    let opened = run_wire
+        .call(
+            "s-run",
+            json!({"op": "run_open", "cap_ids": ["github.read"], "mode": "forward_proxy"}),
+        )
+        .await?;
+    assert_eq!(code(&opened), "ok", "{opened}");
+    let run_tok = proxy_url_run_token(opened["payload"]["proxy_url"].as_str().ok_or("url")?)?;
+    let run_auth = basic_run_auth(&run_tok);
+    let run_lease = opened["payload"]["lease_ids"][0]
+        .as_str()
+        .ok_or("run lease")?
+        .to_owned();
+
+    let (direct_lease, direct_tok) = grant(&vm_agent, "s-direct", "github.read").await?;
+    let (primary_lease, primary_tok) = grant(&primary_agent, "s-primary", "github.read").await?;
+
+    let mut active_run_mitm = open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&run_auth))
+        .await?
+        .map_err(|s| format!("run MITM failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut active_run_mitm, gh_upstream, "/repos/1")
+            .await?
+            .0,
+        200
+    );
+
+    let direct_bearer = format!("Bearer {direct_tok}");
+    let mut active_lease_mitm =
+        open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&direct_bearer))
+            .await?
+            .map_err(|s| format!("lease MITM failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut active_lease_mitm, gh_upstream, "/repos/2")
+            .await?
+            .0,
+        200
+    );
+
+    let primary_bearer = format!("Bearer {primary_tok}");
+    let mut primary_mitm =
+        open_mitm_client(primary_fwd, gh_upstream, &ca_pem, Some(&primary_bearer))
+            .await?
+            .map_err(|s| format!("primary MITM failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut primary_mitm, gh_upstream, "/repos/3")
+            .await?
+            .0,
+        200
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["tool.exec"],
+            "auto",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    let reloaded = admin(&admin_sock, AdminRequest::PolicyReload).await?;
+    assert!(reloaded.ok, "{:?}", reloaded.message);
+
+    let active_ids: Vec<String> = daemon
+        .state()
+        .active_leases()
+        .into_iter()
+        .map(|l| l.lease_id)
+        .collect();
+    assert!(!active_ids.contains(&run_lease));
+    assert!(!active_ids.contains(&direct_lease));
+    assert!(active_ids.contains(&primary_lease));
+
+    let after_run = mitm_get(&mut active_run_mitm, gh_upstream, "/repos/after-1").await;
+    assert!(
+        after_run.is_err() || after_run.is_ok_and(|(s, _)| s == 403),
+        "active run MITM connection survived policy reload"
+    );
+    let after_lease = mitm_get(&mut active_lease_mitm, gh_upstream, "/repos/after-2").await;
+    assert!(
+        after_lease.is_err() || after_lease.is_ok_and(|(s, _)| s == 403),
+        "active lease MITM connection survived policy reload"
+    );
+    let (new_connect_run, _) = connect_raw(bridge_addr, gh_upstream, Some(&run_auth)).await?;
+    assert_eq!(new_connect_run, 403);
+    let (new_connect_direct, _) =
+        connect_raw(bridge_addr, gh_upstream, Some(&direct_bearer)).await?;
+    assert_eq!(new_connect_direct, 403);
+    assert_eq!(
+        mitm_get(&mut primary_mitm, gh_upstream, "/repos/primary-still-ok")
+            .await?
+            .0,
+        200
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "moved-forward.sock",
+        ),
+    )?;
+    let rebind = admin(&admin_sock, AdminRequest::PolicyReload).await?;
+    assert!(!rebind.ok);
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+
+    let (tighten_lease, tighten_tok) = grant(&vm_agent, "s-tighten", "github.read").await?;
+    let tighten_bearer = format!("Bearer {tighten_tok}");
+    let mut tighten_mitm =
+        open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&tighten_bearer))
+            .await?
+            .map_err(|s| format!("tighten MITM failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut tighten_mitm, gh_upstream, "/repos/before-tighten")
+            .await?
+            .0,
+        200
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "signed_approval",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+    assert!(
+        daemon
+            .state()
+            .active_leases()
+            .into_iter()
+            .all(|l| l.lease_id != tighten_lease)
+    );
+    let after_tighten = mitm_get(&mut tighten_mitm, gh_upstream, "/repos/after-tighten").await;
+    assert!(
+        after_tighten.is_err() || after_tighten.is_ok_and(|(s, _)| s == 403),
+        "active MITM connection survived approval tier tightening"
+    );
+    let mut reuse_tightened =
+        open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&tighten_bearer))
+            .await?
+            .map_err(|s| format!("unexpected CONNECT status {s}"))?;
+    assert_eq!(
+        mitm_get(&mut reuse_tightened, gh_upstream, "/repos/reuse-tightened")
+            .await?
+            .0,
+        403
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+
+    let primary_rev = daemon.reverse_proxy_addr().ok_or("primary reverse")?;
+    let (disable_mitm_primary_lease, disable_mitm_primary_tok) =
+        grant(&primary_agent, "s-prim-rev", "github.read").await?;
+    let (_, disable_mitm_scoped_tok) = grant(&vm_agent, "s-disable-mitm", "github.read").await?;
+    let disable_mitm_bearer = format!("Bearer {disable_mitm_scoped_tok}");
+    let mut disable_mitm_conn = open_mitm_client(
+        bridge_addr,
+        gh_upstream,
+        &ca_pem,
+        Some(&disable_mitm_bearer),
+    )
+    .await?
+    .map_err(|s| format!("disable-mitm failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut disable_mitm_conn, gh_upstream, "/repos/before-disable")
+            .await?
+            .0,
+        200
+    );
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            false,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+    assert!(
+        daemon
+            .state()
+            .active_leases()
+            .into_iter()
+            .any(|l| l.lease_id == disable_mitm_primary_lease)
+    );
+    assert_eq!(
+        get_with_lease(primary_rev, "/gh/repos/rev-ok", &disable_mitm_primary_tok)
+            .await?
+            .0,
+        200
+    );
+    let after_disable = mitm_get(&mut disable_mitm_conn, gh_upstream, "/repos/after-disable").await;
+    assert!(
+        after_disable.is_err() || after_disable.is_ok_and(|(s, _)| s == 403),
+        "active MITM connection survived forward_mitm=false reload"
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+    let mut readded_wire = Wire::connect(&vm_agent).await?;
+    let readded_open = readded_wire
+        .call(
+            "s-readded",
+            json!({"op": "run_open", "cap_ids": ["github.read"], "mode": "forward_proxy"}),
+        )
+        .await?;
+    assert_eq!(code(&readded_open), "ok", "{readded_open}");
+    let readded_tok =
+        proxy_url_run_token(readded_open["payload"]["proxy_url"].as_str().ok_or("url")?)?;
+    let readded_auth = basic_run_auth(&readded_tok);
+    let mut uid_mitm = open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&readded_auth))
+        .await?
+        .map_err(|s| format!("readded MITM failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut uid_mitm, gh_upstream, "/repos/readded")
+            .await?
+            .0,
+        200
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            true,
+            "allowed_uids = [4294967294]\n",
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+    let after_uid = mitm_get(&mut uid_mitm, gh_upstream, "/repos/after-uid").await;
+    assert!(
+        after_uid.is_err() || after_uid.is_ok_and(|(s, _)| s == 403),
+        "active MITM connection survived allowed_uids removal"
+    );
+
+    std::fs::write(
+        &config_path,
+        render_cfg(
+            &["github.read", "tool.exec"],
+            "auto",
+            true,
+            &format!("allowed_uids = [{uid}]\n"),
+            "forward.sock",
+        ),
+    )?;
+    assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
+    let (_, shutdown_tok) = grant(&vm_agent, "s-shutdown", "github.read").await?;
+    let shutdown_bearer = format!("Bearer {shutdown_tok}");
+    let mut shutdown_mitm =
+        open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&shutdown_bearer))
+            .await?
+            .map_err(|s| format!("shutdown MITM failed: {s}"))?;
+    assert_eq!(
+        mitm_get(&mut shutdown_mitm, gh_upstream, "/repos/before-shutdown")
+            .await?
+            .0,
+        200
+    );
+
+    drop(readded_wire);
+    drop(run_wire);
+    daemon.shutdown().await;
+    let after_shutdown = mitm_get(&mut shutdown_mitm, gh_upstream, "/repos/after-shutdown").await;
+    assert!(
+        after_shutdown.is_err(),
+        "direct MITM connection survived daemon shutdown: {after_shutdown:?}"
+    );
+    bridge.abort();
     Ok(())
 }

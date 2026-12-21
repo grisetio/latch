@@ -854,6 +854,8 @@ async fn listener_scope_rejects_foreign_grants_and_caps_before_authorization() -
         oauth_capture_cb: None,
         listener_scope: Some("vm-1".into()),
         allowed_caps: Some(Arc::clone(&allowed)),
+        scope_revocation: None,
+        connection_drain: None,
     });
     let headers = [("Host", "localhost"), ("x-api-key", KEY)];
 
@@ -910,5 +912,214 @@ async fn listener_scope_rejects_foreign_grants_and_caps_before_authorization() -
         403
     );
     assert_eq!(auth.seen().len(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_forward_proxy_enforces_scope_tunnel_policy_and_revocation() -> TestResult {
+    const SCOPED_TOKEN: &str = "1122334455667788112233445566778811223344556677881122334455667788";
+    const OTHER_SCOPE_TOKEN: &str =
+        "8877665544332211887766554433221188776655443322118877665544332211";
+    let (upstream, tls) = https_upstream(check_api_key).await?;
+    let (private_upstream, _) = https_upstream(check_api_key).await?;
+    let (tunnel_upstream, _) = https_upstream(check_api_key).await?;
+
+    let mut allowed_route = bound_route("gh.read", LEASE_KEY, upstream.port())?;
+    allowed_route.policy.scheme = "https".into();
+    allowed_route.injection = inject_header("x-api-key", "");
+    let mut private_route = bound_route("priv.read", LEASE_HF, private_upstream.port())?;
+    private_route.policy.scheme = "https".into();
+    private_route.injection = inject_header("x-api-key", "");
+
+    let mut routing = ProxyRoutingTable {
+        strict_mode: false,
+        ..ProxyRoutingTable::default()
+    };
+    routing
+        .allowlisted_tunnel_hosts
+        .insert("127.0.0.1".to_owned());
+    routing.forward_routes.push(ForwardRoute {
+        cap_id: allowed_route.cap_id.clone(),
+        verb: CapVerb::Http,
+        policy: allowed_route.policy.clone(),
+        injection: allowed_route.injection.clone(),
+        oauth_capture: false,
+        block_redirects: true,
+        allow_private_ip: false,
+        max_request_body_bytes: None,
+    });
+    routing.forward_routes.push(ForwardRoute {
+        cap_id: private_route.cap_id.clone(),
+        verb: CapVerb::Http,
+        policy: private_route.policy.clone(),
+        injection: private_route.injection.clone(),
+        oauth_capture: false,
+        block_redirects: true,
+        allow_private_ip: false,
+        max_request_body_bytes: None,
+    });
+
+    let auth = TokenAuthorizer::new(vec![("gh.read", LEASE_KEY), ("priv.read", LEASE_HF)]);
+    let mut primary = shared_state(routing, loopback(), auth.clone())?;
+    Arc::get_mut(&mut primary)
+        .ok_or("shared state")?
+        .upstream_tls = tls.clone();
+
+    let mut primary_grant = grant();
+    primary_grant.forward_routes = vec![allowed_route.clone()];
+    let mut scoped_grant = primary_grant.clone();
+    scoped_grant.run_id = "scoped-run".into();
+    scoped_grant.session_id = "scope:vm-1:session".into();
+    scoped_grant.run_token_sha256 = Sha256::digest(SCOPED_TOKEN).into();
+    let mut other_grant = primary_grant.clone();
+    other_grant.run_id = "other-run".into();
+    other_grant.session_id = "scope:vm-2:session".into();
+    other_grant.run_token_sha256 = Sha256::digest(OTHER_SCOPE_TOKEN).into();
+    primary.run_registry.register_run(primary_grant);
+    primary.run_registry.register_run(scoped_grant);
+    primary.run_registry.register_run(other_grant);
+
+    let allowed = Arc::new(RwLock::new(BTreeSet::from([CapId::new("gh.read")?])));
+    let revocation = Arc::new(tokio::sync::watch::Sender::new(0u64));
+    let scoped = Arc::new(ProxySharedState {
+        run_registry: Arc::clone(&primary.run_registry),
+        routing: Arc::clone(&primary.routing),
+        secret_registry: Arc::new(RwLock::new(SecretRegistry::new())),
+        oauth_tokens: Arc::clone(&primary.oauth_tokens),
+        ssrf_policy: loopback(),
+        upstream_tls: tls,
+        session_ca: Arc::clone(&primary.session_ca),
+        authorizer: auth.clone(),
+        oauth_capture_cb: None,
+        listener_scope: Some("vm-1".into()),
+        allowed_caps: Some(Arc::clone(&allowed)),
+        scope_revocation: Some(Arc::clone(&revocation)),
+        connection_drain: None,
+    });
+
+    let proxy = ForwardProxyServer::bind("127.0.0.1:0".parse()?, scoped.clone()).await?;
+    let primary_proxy = ForwardProxyServer::bind("127.0.0.1:0".parse()?, primary.clone()).await?;
+
+    let scoped_basic = proxy_auth(SCOPED_TOKEN);
+    let primary_basic = proxy_auth(TOKEN);
+    let other_basic = proxy_auth(OTHER_SCOPE_TOKEN);
+    let allowed_authority = upstream.to_string();
+    let private_authority = private_upstream.to_string();
+    let tunnel_authority = tunnel_upstream.to_string();
+
+    for (addr, auth_hdr) in [
+        (proxy.local_addr, primary_basic.as_str()),
+        (proxy.local_addr, other_basic.as_str()),
+        (primary_proxy.local_addr, scoped_basic.as_str()),
+    ] {
+        assert_eq!(
+            send(
+                addr,
+                "CONNECT",
+                &allowed_authority,
+                &[
+                    ("Host", &allowed_authority),
+                    ("Proxy-Authorization", auth_hdr)
+                ],
+            )
+            .await?
+            .0,
+            403
+        );
+    }
+
+    for authority in [&private_authority, &tunnel_authority] {
+        assert_eq!(
+            send(
+                proxy.local_addr,
+                "CONNECT",
+                authority,
+                &[("Host", authority)],
+            )
+            .await?
+            .0,
+            403
+        );
+        assert_eq!(
+            send(
+                proxy.local_addr,
+                "CONNECT",
+                authority,
+                &[("Host", authority), ("Proxy-Authorization", &scoped_basic)],
+            )
+            .await?
+            .0,
+            403
+        );
+    }
+    let plain_tunnel_url = format!("http://{tunnel_authority}/probe");
+    assert_eq!(
+        send(
+            proxy.local_addr,
+            "GET",
+            &plain_tunnel_url,
+            &[("Host", &tunnel_authority)],
+        )
+        .await?
+        .0,
+        403
+    );
+    assert!(auth.seen().is_empty());
+
+    let mut client = tunnel(
+        proxy.local_addr,
+        upstream,
+        &scoped.session_ca,
+        &scoped_basic,
+    )
+    .await?;
+    assert_eq!(
+        inner(&mut client, upstream, "GET", "/ok", &[]).await?,
+        (200, "read".to_owned())
+    );
+    {
+        let seen = auth.seen.lock().map_err(|_| "poisoned")?;
+        let ctx = seen.last().ok_or("authorized")?;
+        assert_eq!(ctx.listener_scope.as_deref(), Some("vm-1"));
+        assert_eq!(ctx.session_id, "scope:vm-1:session");
+    }
+
+    allowed.write().map_err(|_| "poisoned")?.clear();
+    scoped.run_registry.clear();
+    revocation.send_modify(|v| *v = v.wrapping_add(1));
+
+    let after = inner(&mut client, upstream, "GET", "/after", &[]).await;
+    assert!(
+        after.is_err() || after.is_ok_and(|(status, _)| status == 403),
+        "expected closed connection or 403 after scope revocation"
+    );
+    assert_eq!(
+        send(
+            proxy.local_addr,
+            "CONNECT",
+            &allowed_authority,
+            &[
+                ("Host", &allowed_authority),
+                ("Proxy-Authorization", &scoped_basic)
+            ],
+        )
+        .await?
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            proxy.local_addr,
+            "CONNECT",
+            &allowed_authority,
+            &[("Host", &allowed_authority)],
+        )
+        .await?
+        .0,
+        403
+    );
+
+    proxy.shutdown().await;
+    primary_proxy.shutdown().await;
     Ok(())
 }

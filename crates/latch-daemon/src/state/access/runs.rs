@@ -1111,15 +1111,23 @@ impl Access<'_> {
             };
             let addr = match listener_scope_of(self.caller.session) {
                 Some(name) => {
-                    if !reverse {
+                    let scope = self.state.listener_scope(name);
+                    let addr = if reverse {
+                        scope.and_then(|s| s.advertised_reverse_addr())
+                    } else {
+                        scope.and_then(|s| s.advertised_forward_addr())
+                    };
+                    if addr.is_none() {
                         return Err(Failure::Denied(
                             DecisionCode::Forbidden,
-                            "scoped listeners serve HTTP only through their reverse proxy".into(),
+                            if reverse {
+                                "scoped listener does not configure a reverse proxy".into()
+                            } else {
+                                "scoped listener does not configure a forward proxy".into()
+                            },
                         ));
                     }
-                    self.state
-                        .listener_scope(name)
-                        .and_then(|scope| scope.advertised_reverse_addr())
+                    addr
                 }
                 None if reverse => *self.state.bound_reverse_addr.read().map_err(unavailable)?,
                 None => *self.state.bound_forward_addr.read().map_err(unavailable)?,
