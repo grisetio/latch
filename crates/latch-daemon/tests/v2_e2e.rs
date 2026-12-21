@@ -6408,3 +6408,6 @@ mod standard;
 
 #[path = "v2_e2e/vault_delete.rs"]
 mod vault_delete;
+
+#[path = "v2_e2e/capture_meta.rs"]
+mod capture_meta;

@@ -19,9 +19,10 @@ use latch_protocol::generate::{
     UsernameSpec,
 };
 use latch_protocol::rpc::{
-    AgentEnvelope, AgentRequest, AgentResponse, AgentResponsePayload, CaptureSummary, DecisionCode,
-    HttpRunMode, RedactedExecEnv, RunOpenedPayload, VaultItemKind, VaultItemListEntry,
-    VaultItemSummary, decode_ndjson_line, encode_ndjson_line, format_latch_error,
+    AgentEnvelope, AgentRequest, AgentResponse, AgentResponsePayload, CaptureMetadataField,
+    CaptureSummary, DecisionCode, HttpRunMode, RedactedExecEnv, RunOpenedPayload, VaultItemKind,
+    VaultItemListEntry, VaultItemSummary, decode_ndjson_line, encode_ndjson_line,
+    format_latch_error,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{DerSignature, Signature, SigningKey};
@@ -1820,7 +1821,35 @@ fn agent_capture_ops_roundtrip() -> TestResult {
             ),
             r#"{"v":1,"id":"a-6","session_id":"thread-1","op":"capture_save","capture_id":"cap-1","name":"github-token","field_name":"token","drop_after":true,"lease_token":"lt-1","wait_timeout_secs":30}"#,
         ),
+        (
+            envelope(
+                "a-6b",
+                AgentRequest::CaptureSaveWithMeta {
+                    capture_id: "cap-1".to_owned(),
+                    name: "tailscale-oauth".to_owned(),
+                    field_name: Some("client_secret".to_owned()),
+                    meta: vec![CaptureMetadataField {
+                        name: "client_id".to_owned(),
+                        value: "k12345CNTRL".to_owned(),
+                    }],
+                    drop_after: true,
+                    lease_token: Some("lt-1".to_owned()),
+                    wait_timeout_secs: Some(30),
+                },
+            ),
+            r#"{"v":1,"id":"a-6b","session_id":"thread-1","op":"capture_save_with_meta","capture_id":"cap-1","name":"tailscale-oauth","field_name":"client_secret","meta":[{"name":"client_id","value":"k12345CNTRL"}],"drop_after":true,"lease_token":"lt-1","wait_timeout_secs":30}"#,
+        ),
     ];
+    let redacted_meta = format!(
+        "{:?}",
+        CaptureMetadataField {
+            name: "client_id".to_owned(),
+            value: "never-log-me".to_owned(),
+        }
+    );
+    assert!(redacted_meta.contains("client_id"));
+    assert!(redacted_meta.contains("[REDACTED]"));
+    assert!(!redacted_meta.contains("never-log-me"));
     for (req, wire) in &cases {
         assert_wire_eq(req, wire)?;
         assert_eq!(&decode_ndjson_line::<AgentEnvelope>(wire)?, req);

@@ -204,6 +204,19 @@ pub enum AgentRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_timeout_secs: Option<u64>,
     },
+    CaptureSaveWithMeta {
+        capture_id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_name: Option<String>,
+        meta: Vec<CaptureMetadataField>,
+        #[serde(default)]
+        drop_after: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_timeout_secs: Option<u64>,
+    },
     GenerateLogin {
         origin: String,
         name: String,
@@ -462,6 +475,21 @@ pub struct AdhocRouteSpec {
 pub struct EnvRefSpec {
     pub env_var: String,
     pub secret_ref: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct CaptureMetadataField {
+    pub name: String,
+    pub value: String,
+}
+
+impl fmt::Debug for CaptureMetadataField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptureMetadataField")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

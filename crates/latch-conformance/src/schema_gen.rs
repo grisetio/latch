@@ -287,6 +287,7 @@ references!(
     CapId,
     CapVerb,
     CapabilityApprovalSpec,
+    CaptureMetadataField,
     CaptureSummary,
     CatalogEntry,
     DecisionCode,
@@ -556,6 +557,10 @@ fn agent() -> Family {
         env_var: String,
         secret_ref: String,
     });
+    record!(d, CaptureMetadataField, false, {
+        name: String,
+        value: String,
+    });
     record!(d, RunOpenedPayload, false, {
         run_id: String,
         mode: HttpRunMode,
@@ -640,6 +645,15 @@ fn agent() -> Family {
             capture_id: String,
             name: String,
             field_name: Option<String>,
+            drop_after: bool [default],
+            lease_token: Option<String>,
+            wait_timeout_secs: Option<u64>,
+        },
+        CaptureSaveWithMeta => "capture_save_with_meta" {
+            capture_id: String,
+            name: String,
+            field_name: Option<String>,
+            meta: Vec<CaptureMetadataField>,
             drop_after: bool [default],
             lease_token: Option<String>,
             wait_timeout_secs: Option<u64>,

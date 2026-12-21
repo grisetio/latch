@@ -406,6 +406,67 @@
         },
         {
           "properties": {
+            "capture_id": {
+              "type": "string"
+            },
+            "drop_after": {
+              "type": "boolean"
+            },
+            "field_name": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lease_token": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "meta": {
+              "items": {
+                "$ref": "#/$defs/CaptureMetadataField"
+              },
+              "type": "array"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "const": "capture_save_with_meta"
+            },
+            "wait_timeout_secs": {
+              "anyOf": [
+                {
+                  "maximum": 18446744073709551615,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "capture_id",
+            "name",
+            "meta",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "capture": {
               "type": "boolean"
             },
@@ -1772,6 +1833,21 @@
         "generate",
         "reveal"
       ]
+    },
+    "CaptureMetadataField": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
     },
     "CaptureSummary": {
       "properties": {

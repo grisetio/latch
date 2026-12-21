@@ -644,6 +644,7 @@ async fn scoped_listener_rejects_out_of_scope_and_personal_operations() -> TestR
         json!({"op": "capture_list"}),
         json!({"op": "capture_drop", "capture_id": "c"}),
         json!({"op": "capture_save", "capture_id": "c", "name": "n"}),
+        json!({"op": "capture_save_with_meta", "capture_id": "c", "name": "n", "meta": [{"name": "client_id", "value": "k1"}]}),
         json!({"op": "generate_login", "origin": "https://scoped.example", "name": "n"}),
         json!({"op": "generate_secret"}),
         json!({"op": "generate_alias"}),

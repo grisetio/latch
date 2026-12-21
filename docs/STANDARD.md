@@ -275,7 +275,7 @@ Clients determine `session_id` in this strict precedence order:
 | `inject_prepare` | Authorize and resolve `latch://` / `deadbolt://` references for template rendering |
 | `credential_helper` | Resolve a single non-service login for Git or Docker credential helpers |
 | `browser_fill` | Trigger a push-mode browser sign-in ceremony |
-| `capture_list` / `capture_drop` / `capture_save` | Inspect, drop, or persist session-owned blind captures |
+| `capture_list` / `capture_drop` / `capture_save` / `capture_save_with_meta` | Inspect, drop, or persist session-owned blind captures (with optional public companion metadata) |
 | `generate_login` / `generate_secret` / `generate_alias` / `list_generate_providers` | Generate credentials and email aliases inside the broker without returning secret values |
 
 ### 5.3 Run Lifecycle and Facade Modes (`run_open`, `run_begin`, `run_close`)
@@ -310,7 +310,7 @@ Four delivery facades ride this lifecycle:
 
 ### 5.6 Blind Capture, Generation, and Session Revocation
 
-- **Blind captures:** Secrets captured by the browser plane (`capture.submit`) or generated with `generate_secret` remain in broker session memory. Agents inspect metadata with `capture_list`, drop them with `capture_drop`, persist them into a writable vault with `capture_save`, or deliver them to a command with `run_open` (`capture_id`).
+- **Blind captures:** Secrets captured by the browser plane (`capture.submit`) or generated with `generate_secret` remain in broker session memory. Agents inspect metadata with `capture_list`, drop them with `capture_drop`, persist them into a writable vault with `capture_save` (or `capture_save_with_meta` when attaching non-secret companion text fields such as `client_id`, `app_id`, `installation_id`, or `username`), or deliver them to a command with `run_open` (`capture_id`).
 - **Broker-side generation:** `generate_login`, `generate_secret`, and `generate_alias` create strong passwords, passphrases, random secrets, and email aliases inside `latchd`. Only value-free metadata (vault item summary, username, alias address, entropy bits, `generation_id`, or `CaptureSummary`) is returned; generated passwords and secrets never enter the agent response. `list_generate_providers` exposes configured alias providers and minimum entropy floors.
 - **Session revocation:** `session_revoke` is a unit request (`{"v":1,"id":"...","session_id":"...","op":"session_revoke"}`) that revokes every active lease belonging to the envelope's `session_id` and returns `{"kind":"session_revoked","revoked":<count>}`.
 

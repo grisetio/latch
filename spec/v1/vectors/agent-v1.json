@@ -122,6 +122,25 @@
         }
       },
       {
+        "definition": "AgentEnvelope",
+        "frame": {
+          "v": 1,
+          "id": "a",
+          "session_id": "demo",
+          "op": "capture_save_with_meta",
+          "capture_id": "cap-1",
+          "name": "tailscale-oauth",
+          "field_name": "client_secret",
+          "meta": [
+            {
+              "name": "client_id",
+              "value": "k12345CNTRL"
+            }
+          ],
+          "drop_after": false
+        }
+      },
+      {
         "definition": "AgentResponse",
         "frame": {
           "v": 1,
