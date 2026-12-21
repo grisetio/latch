@@ -67,8 +67,14 @@ impl DaemonState {
                 RequestOutcome::Pending { request_id, .. } => {
                     let result = match req.wait_timeout_secs {
                         Some(wait) => {
-                            self.wait_for_approval(ApprovalPlane::Agent, uid, &request_id, wait)
-                                .await
+                            self.wait_for_approval(
+                                ApprovalPlane::Agent,
+                                uid,
+                                latch_policy::listener_scope_of(&req.session_id),
+                                &request_id,
+                                wait,
+                            )
+                            .await
                         }
                         None => PendingResolution::Pending,
                     };
@@ -228,7 +234,7 @@ impl DaemonState {
         );
         let mut table = self.cap_table.lock().map_err(|_| forbidden())?;
         if matches!(
-            table.check_approval_prompt(uid, &capability.id),
+            table.check_approval_prompt(uid, None, &capability.id),
             ApprovalPromptCheck::SilentCooldown { .. }
         ) {
             return Err(forbidden());

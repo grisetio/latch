@@ -209,6 +209,8 @@ impl DaemonConfig {
             backup: spec.backup,
             capabilities: Vec::new(),
             alias_providers: Vec::new(),
+            scoped_listeners: Vec::new(),
+            fleet_targets: Vec::new(),
         };
         cfg.validate()?;
         Ok(cfg)

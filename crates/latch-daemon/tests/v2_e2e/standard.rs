@@ -32,6 +32,8 @@ fn config(path: &Path) -> DaemonConfig {
         backup: None,
         capabilities: vec![],
         alias_providers: vec![],
+        scoped_listeners: Vec::new(),
+        fleet_targets: vec![],
     }
 }
 async fn start(cfg: DaemonConfig) -> TestResult<DaemonHandle> {
@@ -1412,6 +1414,7 @@ async fn pending_payload_is_canonical_and_completion_precedes_first_poll() -> Te
         let wait = state.wait_for_approval(
             latch_daemon::state::ApprovalPlane::Admin,
             latch_platform::current_uid(),
+            None,
             &request_id,
             300,
         );

@@ -149,6 +149,8 @@ fn test_daemon_config(
         backup: None,
         capabilities,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
     })
 }
 
@@ -448,6 +450,8 @@ async fn cli_passphrase_unlock_rejects_wrong_passphrase_and_imports_backup() -> 
         backup: None,
         capabilities: Vec::new(),
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
     };
 
     let daemon = LatchDaemon::start(cfg, None, None, Vec::new()).await?;

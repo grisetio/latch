@@ -29,6 +29,8 @@ impl PartialEq for Snapshot {
     }
 }
 
+impl Eq for Snapshot {}
+
 struct Inspection {
     owner: StoreOwner,
     session: WriteSession,
@@ -536,7 +538,7 @@ impl DaemonState {
                 caller_uid,
                 request.action(),
                 plan.approval_target,
-                Some(snapshot),
+                Some(ApprovalSnapshot::VaultDelete(snapshot)),
             )?;
             let Some(timeout) = wait else {
                 return Ok(AdminResponsePayload::AdminApprovalPending {
@@ -578,7 +580,7 @@ impl DaemonState {
                 &token,
                 request.action(),
                 &plan.approval_target,
-                Some(&snapshot),
+                Some(&ApprovalSnapshot::VaultDelete(snapshot)),
             )?;
             let intent = Intent::new(uid, live.account.clone(), plan, Some(key));
             self.try_append_audit(intent.event("vault_delete_intent", DecisionCode::Ok))?;
@@ -666,12 +668,17 @@ impl DaemonState {
             invalidate = mirror || confirmed;
             if invalidate {
                 self.invalidate_access(Some((LEGACY_STORE_VAULT, id)));
-                let affected = |snapshot: &Snapshot| snapshot.item_id == id;
-                self.cancel_pending(|p| p.delete_snapshot.as_ref().is_some_and(affected));
+                let affected = |snapshot: &ApprovalSnapshot| match snapshot {
+                    ApprovalSnapshot::VaultDelete(s) => s.item_id == id,
+                    ApprovalSnapshot::FleetPropagate(s) => {
+                        s.references_item(LEGACY_STORE_VAULT, id)
+                    }
+                };
+                self.cancel_pending(|p| p.approval_snapshot.as_ref().is_some_and(affected));
                 self.admin_approval_tokens
                     .lock()
                     .map_err(storage_error)?
-                    .retain(|t| !t.delete_snapshot.as_ref().is_some_and(affected));
+                    .retain(|t| !t.approval_snapshot.as_ref().is_some_and(affected));
             }
             let overlay = permanent
                 && store

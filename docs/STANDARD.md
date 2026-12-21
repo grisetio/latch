@@ -496,16 +496,22 @@ Wire exchange (`latch-approval-v1`, NDJSON lines, reply ceiling `256 KiB`):
 
 ### 7.5 Enrollment
 
+- **macOS Touch ID / Secure Enclave (`latch-se-approver enroll`):**
+  ```sh
+  latch-se-approver enroll [--key-file <path>] [--label <label>] [--reuse-existing] [--json]
+  ```
+  Run as the interactive user. The helper creates a device-bound P-256 key protected by `.privateKeyUsage` and `.biometryCurrentSet`. It writes the opaque local key atomically with mode `0600`. Use `--reuse-existing` for a key staged by `latch init` or to retry installation. In both cases the helper restores the key, verifies its SPKI and any stored biometric state, and displays the comparison code from §7.2.
+
+  Only the public installer runs through `sudo`. Both processes check that the resolved executable is root-owned and not writable by group or others, and that every ancestor directory is root-owned and not world-writable (group-writable directories are accepted only when protected by the sticky bit, such as `/nix/store`). The installer binds the account to `SUDO_UID`. It accepts at most 8 KiB of JSON with exactly seven fields: `version: 1`, `keyId`, `alg: "es256"`, `publicKey`, `label`, `securityLevel: "secure_enclave"`, and an RFC 3339 `enrolledAt`. It rejects duplicate fields and trailing data. The local blob, biometric state, and comparison code are not part of this document.
+
+  The installer publishes a root-owned `0644` file at `/etc/latch/keys/<user>/<keyId>.json` without replacing existing files. An existing valid file for the same public key is accepted unchanged. The caller verifies the installed key and comparison code. A failed installation leaves the local key available for retry. This narrower installer format does not change the general v1 `KeyFile` schema.
+
+  The [lower-level commands](../native/latch-se-approver/README.md) remain available: `keygen` writes the local file and emits public JSON without installing it, `info` reports public metadata, and `approve` handles the NDJSON protocol in §7.4.
 - **FIDO2 / CTAP2 (`latch-approve-fido2 enroll`):**
   ```sh
   latch-approve-fido2 enroll --label "YubiKey" [--rp-id approve.latch.local] [--origin https://approve.latch.local] [--device <path>] [--out <dir-or-file>] [--pin] [--allow-synced]
   ```
   Registers an ES256 credential with `fido2-cred -M`, verifies attestation and user verification with `fido2-cred -V -v es256`, rejects backup-eligible credentials unless `--allow-synced` is passed, and emits `<keyId>.json`.
-- **macOS Secure Enclave (`latch-se-approver keygen`):**
-  ```sh
-  latch-se-approver keygen --key-file ~/.local/share/latch/se-approver.key --label "MacBook Touch ID"
-  ```
-  Creates a zero-entitlement CryptoKit `SecureEnclave.P256.Signing.PrivateKey` protected by `[.privateKeyUsage, .biometryCurrentSet]`, writes its opaque `dataRepresentation` atomically at mode `0600`, prints the `KeyFile` JSON to stdout, and prints the `XXXXX-XXXXX` comparison code to stderr.
 
 ## 8. Plane 5: Vault Provider Plane (`vault-exec-v1`)
 

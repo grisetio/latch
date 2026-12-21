@@ -77,19 +77,23 @@ You can also start from one of the annotated configurations in [`examples/`](exa
 
 ### 2. Enroll and install your hardware approval key
 
-`latchd` verifies hardware approvals only against root-owned key files in `/etc/latch/keys/$USER`. `latch init` stages a `<keyId>.json` file and prints the exact `sudo install` commands without invoking `sudo` itself. To enroll manually:
+`latch init` prints the command for your profile. It does not run `sudo`. By default, `latchd` trusts public keys in the root-owned directory `/etc/latch/keys/<user>`.
+
+**Touch ID on macOS:** Run the printed command as your login user, not as root. For the default profile, it reuses the key that `latch init` just created:
 
 ```sh
-# FIDO2 / CTAP2 security key:
-latch-approve-fido2 enroll --label "Security Key" --out /tmp
-
-# macOS Touch ID / Secure Enclave:
-latch-se-approver keygen --key-file ~/.local/share/latch/se-approver.key --label "Touch ID" > /tmp/<keyId>.json
-
-# Install the enrolled public key as root:
-sudo install -d -o root -m 0755 "/etc/latch/keys/$USER"
-sudo install -o root -m 0644 /tmp/<keyId>.json "/etc/latch/keys/$USER/"
+latch-se-approver enroll --key-file "${XDG_DATA_HOME:-$HOME/.local/share}/latch/se-approver.key" --label latch-personal-touch-id --reuse-existing
 ```
+
+If you configured the approver yourself and **do not have a key yet**, create and enroll one in a single command:
+
+```sh
+latch-se-approver enroll
+```
+
+The helper displays a comparison code and uses `sudo` only to install the public key. The resolved helper must be root-owned and non-group/world-writable, and ancestor directories must be root-owned and non-world-writable (sticky-bit protected directories such as `/nix/store` are accepted). If installation fails, keep the local key and use the printed retry command. See the [Touch ID guide](native/latch-se-approver/README.md) for trusted installs, `--json`, and the lower-level `keygen`, `info`, and `approve` commands.
+
+**FIDO2 or a custom `--keys-dir`:** Run the manual `sudo install` commands printed by `latch init` for the staged public JSON file. To register a separate FIDO2 key, use `latch-approve-fido2 enroll --label "Security Key" --out <directory>` and install the resulting `<keyId>.json` in your configured directory.
 
 ### 3. Start, unlock, and verify
 
@@ -156,6 +160,27 @@ Ask a registered browser host to sign in on an exact origin without exposing can
 latch browser fill --origin https://app.example.com --purpose "download monthly invoice" --wait
 ```
 
+### Scoped secondary listeners (local VMs and sandboxes)
+
+Expose an explicit capability allowlist on a dedicated agent socket, reverse proxy (loopback TCP or Unix socket), and optional SSH agent socket without exposing personal logins, browser fill, vault listings, captures, generation, or `admin.sock`:
+
+```toml
+[[scoped_listeners]]
+name = "workstations"
+agent_socket = "/run/latch-vm/agent.sock"
+reverse_proxy_socket = "/run/latch-vm/reverse-proxy.sock"
+advertised_reverse_proxy_addr = "127.0.0.1:19180"
+capabilities = ["latch.probe", "hf", "sparks.dsgb10", "sparks.gigi", "tailscale.read"]
+```
+
+### Hardware-approved scoped fleet propagation (remote Linux workstations)
+
+Provision or refresh only a remote workstation's capability slice from an unlocked host over SSH, gated by hardware `signed_approval` (Touch ID or T3 elevation) and sealed directly to a one-time P-256 ECDH key held in the target `latchd`. Configure remote workstations with `vault.backend = "local"` and `unseal_mode = "ephemeral"` so secrets live only in memory and never require Bitwarden credentials or passwords on the remote host:
+
+```sh
+latch fleet propagate lathe
+```
+
 ### Terminal hardware approval
 
 Approve a pending request interactively from a terminal (for example when a FIDO2 key requires a PIN):
@@ -218,7 +243,7 @@ Every Rust crate enforces `#![forbid(unsafe_code)]` except minimal audited OS FF
 - **`crates/latch-helpers`:** Standalone ecosystem binaries: `git-credential-latch`, `docker-credential-latch`, `latch-browser-host`, and `latch-approve-fido2`.
 - **`crates/latch-conformance`:** Standard conformance suite (`latch-conformance`) validating offline golden vectors, JSON Schemas, and live broker, browser, approver, and `exec` vault targets.
 - **`crates/latch-daemon` (`latchd`):** Core broker daemon hosting `agent.sock`, `admin.sock`, optional `browser.sock` and `ssh-agent.sock`, optional HTTP proxies, blind secret capture and generation, parallel `[[approvers]]` fan-out, and live `latch.toml` reload.
-- **`crates/latch-cli` (`latch`):** Synchronous CLI for agents and administrators (`init`, `catalog`, `status`, `items`, `logins`, `request`, `wait`, `run`, `inject`, `browser fill`, `approve`, `alias onboard`, `capture`, `generate`, `reauth`, `doctor`, `audit verify`, `vault`, `lease`, `profile`, `secret`, `backup`).
+- **`crates/latch-cli` (`latch`):** Synchronous CLI for agents and administrators (`init`, `catalog`, `status`, `items`, `logins`, `request`, `wait`, `run`, `inject`, `browser fill`, `approve`, `alias onboard`, `capture`, `generate`, `reauth`, `doctor`, `audit verify`, `vault`, `lease`, `profile`, `secret`, `fleet`, `backup`).
 - **`native/latch-se-approver`:** Standalone macOS Swift helper storing a zero-entitlement CryptoKit Secure Enclave P-256 signing key in a `0600` file and prompting Touch ID over `latch-approval-v1`.
 
 ## Build and Verify

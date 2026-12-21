@@ -44,11 +44,11 @@ pub use rpc::{
     AgentEnvelope, AgentRequest, AgentResponse, AgentResponsePayload, AliasProviderOnboardRequest,
     BackupMaterial, BitwardenSyncCredentials, CaptureSummary, DecisionCode, DestructiveAction,
     EnvRefSpec, HandoverBackupTargetSummary, HandoverManifest, HttpRunMode, InjectTarget,
-    InjectTargetError, MigratedCipherSummary, ProtocolError, RedactedCredential, RedactedExecEnv,
-    RedactedInjectValues, RunOpenedPayload, UnlockMaterial, VaultDeleteOutcome, VaultDeletePlan,
-    VaultDeleteResult, VaultItemKind, VaultItemListEntry, VaultItemSummary, decode_ndjson_line,
-    decode_ndjson_line_with_limit, encode_ndjson_line, encode_ndjson_line_with_limit,
-    format_latch_error,
+    InjectTargetError, MigratedCipherSummary, PropagateSliceItemSummary, ProtocolError,
+    RedactedCredential, RedactedExecEnv, RedactedInjectValues, RunOpenedPayload, SliceBindingInfo,
+    UnlockMaterial, VaultDeleteOutcome, VaultDeletePlan, VaultDeleteResult, VaultItemKind,
+    VaultItemListEntry, VaultItemSummary, decode_ndjson_line, decode_ndjson_line_with_limit,
+    encode_ndjson_line, encode_ndjson_line_with_limit, format_latch_error,
 };
 pub use vault_exec::{
     VAULT_EXEC_PROTOCOL_VERSION, VaultExecError, VaultExecListItem, VaultExecOp, VaultExecRequest,

@@ -62,8 +62,11 @@ check: fmt-check check-comments lint test
         trap 'rm -rf -- "$tmp"' EXIT
         if [[ "$(command -v swiftc)" == /usr/bin/* ]]; then
             env -u SDKROOT -u DEVELOPER_DIR swiftc -O native/latch-se-approver/main.swift -o "$tmp/latch-se-approver"
+            env -u SDKROOT -u DEVELOPER_DIR swiftc -DLATCH_SE_TEST native/latch-se-approver/main.swift native/latch-se-approver/EnrollmentTests.swift -o "$tmp/latch-se-approver-test"
         else
             swiftc -O native/latch-se-approver/main.swift -o "$tmp/latch-se-approver"
+            swiftc -DLATCH_SE_TEST native/latch-se-approver/main.swift native/latch-se-approver/EnrollmentTests.swift -o "$tmp/latch-se-approver-test"
         fi
         test -x "$tmp/latch-se-approver"
+        "$tmp/latch-se-approver-test"
     fi

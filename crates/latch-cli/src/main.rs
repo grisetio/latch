@@ -1,5 +1,6 @@
 mod approve;
 mod client;
+mod fleet;
 mod generate;
 mod init;
 mod inject;
@@ -457,6 +458,13 @@ enum Commands {
     Secret {
         #[command(subcommand)]
         action: SecretCommands,
+    },
+    #[command(
+        about = "Propagate and receive Touch-ID-approved, recipient-bound credential slices across hosts"
+    )]
+    Fleet {
+        #[command(subcommand)]
+        action: fleet::FleetCommands,
     },
 }
 
@@ -2300,6 +2308,9 @@ fn dispatch(cmd: Commands, ctx: &DispatchContext<'_>) -> u8 {
                 EXIT_OK
             }
         },
+        Commands::Fleet { action } => {
+            fleet::dispatch_fleet(action, admin_sock, profile_name, json_mode)
+        }
     }
 }
 
@@ -5048,5 +5059,144 @@ keys_dirs = ["/acme-cfg/keys"]
         ] {
             assert!(parse_generate(argv).is_err(), "accepted {argv:?}");
         }
+    }
+
+    #[test]
+    fn fleet_cli_subcommands_parse_and_accept_hyphen_approval_token()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parse = |args: &[&str]| -> Result<fleet::FleetCommands, clap::Error> {
+            let matches = Cli::command().try_get_matches_from(args)?;
+            let cli = Cli::from_matches_validated(&matches)?;
+            let Commands::Fleet { action } = cli.command else {
+                return Err(
+                    Cli::command().error(clap::error::ErrorKind::InvalidSubcommand, "fleet")
+                );
+            };
+            Ok(action)
+        };
+
+        assert!(matches!(
+            parse(&["latch", "fleet", "target-spec"])?,
+            fleet::FleetCommands::TargetSpec
+        ));
+        assert!(matches!(
+            parse(&["latch", "fleet", "prepare-receive", "--ttl-secs", "90"])?,
+            fleet::FleetCommands::PrepareReceive { ttl_secs: Some(90) }
+        ));
+        assert!(matches!(
+            parse(&["latch", "fleet", "receive", "--receive-id", "rcv_default"])?,
+            fleet::FleetCommands::Receive {
+                receive_id,
+                prune: false,
+                no_prune: false,
+            } if receive_id == "rcv_default"
+        ));
+        assert!(matches!(
+            parse(&[
+                "latch",
+                "fleet",
+                "receive",
+                "--receive-id",
+                "rcv_prune",
+                "--prune"
+            ])?,
+            fleet::FleetCommands::Receive {
+                receive_id,
+                prune: true,
+                no_prune: false,
+            } if receive_id == "rcv_prune"
+        ));
+        assert!(matches!(
+            parse(&[
+                "latch",
+                "fleet",
+                "receive",
+                "--receive-id",
+                "rcv_abc",
+                "--no-prune"
+            ])?,
+            fleet::FleetCommands::Receive {
+                receive_id,
+                prune: false,
+                no_prune: true,
+            } if receive_id == "rcv_abc"
+        ));
+        assert!(
+            parse(&[
+                "latch",
+                "fleet",
+                "receive",
+                "--receive-id",
+                "rcv_bad",
+                "--prune",
+                "--no-prune"
+            ])
+            .is_err()
+        );
+
+        let prop = parse(&[
+            "latch",
+            "fleet",
+            "propagate",
+            "worker-01",
+            "--ssh-host",
+            "ops@worker-01.lan",
+            "--cap",
+            "github.read",
+            "--cap",
+            "stripe.read",
+            "--remote-profile",
+            "worker",
+            "--remote-admin-socket",
+            "/run/latch/admin.sock",
+            "--remote-latch-bin",
+            "/usr/local/bin/latch",
+            "--no-prune",
+            "--allow-shared-items",
+            "--dry-run",
+            "--wait",
+            "60",
+            "--request-id",
+            "r_123",
+            "--approval-token",
+            "-hyphen-leading-b64url-token",
+        ])?;
+        let fleet::FleetCommands::Propagate {
+            target,
+            ssh_host,
+            caps,
+            remote_profile,
+            remote_admin_socket,
+            remote_latch_bin,
+            no_prune,
+            allow_shared_items,
+            dry_run,
+            wait,
+            request_id,
+            approval_token,
+            ..
+        } = prop
+        else {
+            return Err("expected fleet propagate".into());
+        };
+        assert_eq!(target, "worker-01");
+        assert_eq!(ssh_host.as_deref(), Some("ops@worker-01.lan"));
+        assert_eq!(caps, vec!["github.read", "stripe.read"]);
+        assert_eq!(remote_profile.as_deref(), Some("worker"));
+        assert_eq!(
+            remote_admin_socket.as_deref(),
+            Some("/run/latch/admin.sock")
+        );
+        assert_eq!(remote_latch_bin.as_deref(), Some("/usr/local/bin/latch"));
+        assert!(no_prune);
+        assert!(allow_shared_items);
+        assert!(dry_run);
+        assert_eq!(wait, Some(60));
+        assert_eq!(request_id.as_deref(), Some("r_123"));
+        assert_eq!(
+            approval_token.as_deref(),
+            Some("-hyphen-leading-b64url-token")
+        );
+        Ok(())
     }
 }

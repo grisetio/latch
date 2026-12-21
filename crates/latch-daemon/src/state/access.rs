@@ -397,7 +397,13 @@ impl<'a> Access<'a> {
                 };
                 match self
                     .state
-                    .wait_for_approval(ApprovalPlane::Agent, self.caller.uid, &request_id, wait)
+                    .wait_for_approval(
+                        ApprovalPlane::Agent,
+                        self.caller.uid,
+                        listener_scope_of(self.caller.session),
+                        &request_id,
+                        wait,
+                    )
                     .await
                 {
                     PendingResolution::Approved {

@@ -325,6 +325,29 @@ fn approver_label(profile: &str, kind: &str) -> String {
     format!("latch-{profile}-{kind}")
 }
 
+fn enrollment_commands(
+    approver: &ResolvedApprover,
+    keys_dir: &Path,
+    pending_key: &Path,
+    se_key: &Path,
+    profile: &str,
+) -> Vec<String> {
+    match approver {
+        ResolvedApprover::None => Vec::new(),
+        ResolvedApprover::Se { binary } if keys_dir == default_keys_dir_for_current_user() => {
+            vec![format!(
+                "{} enroll --key-file {} --label {} --reuse-existing",
+                shell_quote(binary),
+                shell_quote(se_key),
+                shell_quote_str(&approver_label(profile, "touch-id")),
+            )]
+        }
+        ResolvedApprover::Se { .. } | ResolvedApprover::Fido2 => {
+            root_install_commands(pending_key, keys_dir)
+        }
+    }
+}
+
 struct StagingDir {
     path: PathBuf,
 }
@@ -637,14 +660,17 @@ pub fn run_init(profile_name: &str, args: InitArgs, json_mode: bool) -> Result<(
         "set `[bitwarden].email` in `latch.toml` before running `latch vault sync`".to_owned()
     });
 
+    let install_for = |pending_key: &Path| {
+        enrollment_commands(
+            &resolved_approver,
+            &target_keys_dir,
+            pending_key,
+            &se_key_file,
+            profile_name,
+        )
+    };
     if args.dry_run {
-        let planned_install = match &resolved_approver {
-            ResolvedApprover::None => Vec::new(),
-            ResolvedApprover::Se { .. } | ResolvedApprover::Fido2 => {
-                let placeholder = paths.pending_keys_dir.join("<keyId>.json");
-                root_install_commands(&placeholder, &target_keys_dir)
-            }
-        };
+        let planned_install = install_for(&paths.pending_keys_dir.join("<keyId>.json"));
         let summary = InitSummary {
             profile: profile_name.to_owned(),
             dry_run: true,
@@ -722,7 +748,7 @@ pub fn run_init(profile_name: &str, args: InitArgs, json_mode: bool) -> Result<(
 
     let install_commands = pending_key_file
         .as_deref()
-        .map(|file| root_install_commands(file, &target_keys_dir))
+        .map(install_for)
         .unwrap_or_default();
 
     let service = if args.start {
@@ -788,7 +814,9 @@ fn print_summary(summary: &InitSummary, json_mode: bool) {
     }
     if !summary.install_commands.is_empty() {
         println!();
-        println!("Install the enrolled approval key as root (latch never runs sudo):");
+        println!(
+            "Run as your user to install the public approval key (latch init never runs sudo):"
+        );
         for cmd in &summary.install_commands {
             println!("  {cmd}");
         }
@@ -888,6 +916,38 @@ mod tests {
             resolve_bitwarden_url(Some(" https://vault.example ".to_owned()), true, false),
             Ok("https://vault.example".to_owned())
         );
+    }
+
+    #[test]
+    fn enrollment_guidance_reuses_touch_id_only_for_the_standard_directory() {
+        let se = ResolvedApprover::Se {
+            binary: PathBuf::from("/opt/latch-se-approver"),
+        };
+        let standard = default_keys_dir_for_current_user();
+        let custom = Path::new("/opt/custom keys");
+        let local = Path::new("/Users/A B/profiles/work/se-approver.key");
+        for pending in [
+            Path::new("pending/<keyId>.json"),
+            Path::new("pending/k.json"),
+        ] {
+            let commands =
+                |approver, dir| enrollment_commands(approver, dir, pending, local, "work");
+            assert_eq!(
+                commands(&se, &standard),
+                vec![
+                    "/opt/latch-se-approver enroll --key-file '/Users/A B/profiles/work/se-approver.key' --label latch-work-touch-id --reuse-existing"
+                ]
+            );
+            assert_eq!(
+                commands(&se, custom),
+                root_install_commands(pending, custom)
+            );
+            assert_eq!(
+                commands(&ResolvedApprover::Fido2, &standard),
+                root_install_commands(pending, &standard)
+            );
+            assert!(commands(&ResolvedApprover::None, &standard).is_empty());
+        }
     }
 
     #[test]

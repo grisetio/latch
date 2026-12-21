@@ -1,6 +1,8 @@
 use crate::DaemonError;
 use crate::config::DaemonConfig;
-use crate::sockets::{RunningSocket, SocketKind, start_socket};
+use crate::config::ScopedListenerConfig;
+use crate::scope::ScopedSshBackend;
+use crate::sockets::{RunningSocket, SocketKind, start_reverse_proxy_socket, start_socket};
 use crate::state::DaemonState;
 use latch_platform::{KeyUnsealer, resolve_group_gid};
 use latch_proxy::{
@@ -13,8 +15,32 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+struct ScopedListenerHandle {
+    name: String,
+    agent_sock: RunningSocket,
+    reverse_tcp: Option<latch_proxy::server::RunningProxy>,
+    reverse_unix: Option<RunningSocket>,
+    ssh_agent: Option<RunningSshAgent>,
+}
+
+impl ScopedListenerHandle {
+    async fn shutdown(self) {
+        self.agent_sock.shutdown().await;
+        if let Some(listener) = self.reverse_tcp {
+            listener.shutdown().await;
+        }
+        if let Some(listener) = self.reverse_unix {
+            listener.shutdown().await;
+        }
+        if let Some(listener) = self.ssh_agent {
+            listener.shutdown().await;
+        }
+    }
+}
+
 pub struct DaemonHandle {
     state: Arc<DaemonState>,
+    scoped: Vec<ScopedListenerHandle>,
     agent_sock: RunningSocket,
     browser_sock: Option<RunningSocket>,
     admin_sock: RunningSocket,
@@ -55,6 +81,32 @@ impl DaemonHandle {
         self.forward_proxy.as_ref().map(|p| p.local_addr)
     }
 
+    fn scoped(&self, name: &str) -> Option<&ScopedListenerHandle> {
+        self.scoped.iter().find(|s| s.name == name)
+    }
+
+    pub fn scoped_agent_socket_path(&self, name: &str) -> Option<&PathBuf> {
+        self.scoped(name).map(|s| &s.agent_sock.path)
+    }
+
+    pub fn scoped_reverse_proxy_addr(&self, name: &str) -> Option<SocketAddr> {
+        self.scoped(name)?
+            .reverse_tcp
+            .as_ref()
+            .map(|p| p.local_addr)
+    }
+
+    pub fn scoped_reverse_proxy_socket_path(&self, name: &str) -> Option<&PathBuf> {
+        self.scoped(name)?.reverse_unix.as_ref().map(|s| &s.path)
+    }
+
+    pub fn scoped_ssh_agent_socket_path(&self, name: &str) -> Option<&PathBuf> {
+        self.scoped(name)?
+            .ssh_agent
+            .as_ref()
+            .map(|s| &s.socket_path)
+    }
+
     pub fn ca_cert_pem(&self) -> &str {
         self.state.session_ca.ca_cert_pem()
     }
@@ -69,6 +121,9 @@ impl DaemonHandle {
         self.expiry.abort();
         let _ = self.expiry.await;
         self.agent_sock.shutdown().await;
+        for scoped in self.scoped {
+            scoped.shutdown().await;
+        }
         if let Some(listener) = self.browser_sock {
             listener.shutdown().await;
         }
@@ -118,6 +173,7 @@ impl LatchDaemon {
         let ssh_mode = config.daemon.ssh_socket_mode.unwrap_or(default_shared_mode);
 
         let auto_sync_interval = config.daemon.auto_sync_interval_secs;
+        let scoped_configs = config.scoped_listeners.clone();
         let state = DaemonState::new(config, config_path, unsealer, extra_upstream_roots_pem)?;
         let upstream_tls = build_upstream_tls_config(&state.extra_upstream_roots_pem)?;
 
@@ -142,6 +198,8 @@ impl LatchDaemon {
             session_ca: Arc::clone(&state.session_ca),
             authorizer: Arc::clone(&state) as Arc<dyn latch_proxy::ProxyAuthorizer>,
             oauth_capture_cb: Some(oauth_capture_cb),
+            listener_scope: None,
+            allowed_caps: None,
         });
 
         let reverse_proxy = if let Some(addr) = reverse_addr {
@@ -154,7 +212,7 @@ impl LatchDaemon {
             None
         };
         let forward_proxy = if let Some(addr) = forward_addr {
-            let proxy = ForwardProxyServer::bind(addr, proxy_state).await?;
+            let proxy = ForwardProxyServer::bind(addr, Arc::clone(&proxy_state)).await?;
             if let Ok(mut g) = state.bound_forward_addr.write() {
                 *g = Some(proxy.local_addr);
             }
@@ -162,6 +220,18 @@ impl LatchDaemon {
         } else {
             None
         };
+        let mut scoped = Vec::with_capacity(scoped_configs.len());
+        for scoped_cfg in &scoped_configs {
+            match start_scoped_listener(scoped_cfg, &state, &proxy_state).await {
+                Ok(handle) => scoped.push(handle),
+                Err(e) => {
+                    for handle in scoped {
+                        handle.shutdown().await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
         let ssh_agent = if let Some(path) = ssh_path {
             Some(
                 SshAgentServer::bind(
@@ -226,6 +296,7 @@ impl LatchDaemon {
         Ok(DaemonHandle {
             expiry,
             state,
+            scoped,
             agent_sock,
             browser_sock,
             admin_sock,
@@ -235,5 +306,96 @@ impl LatchDaemon {
             auto_sync_shutdown,
             auto_sync_task,
         })
+    }
+}
+
+async fn start_scoped_listener(
+    cfg: &ScopedListenerConfig,
+    state: &Arc<DaemonState>,
+    primary: &ProxySharedState,
+) -> Result<ScopedListenerHandle, DaemonError> {
+    let scope = state
+        .listener_scope(&cfg.name)
+        .cloned()
+        .ok_or_else(|| DaemonError::Config(format!("unknown scoped listener `{}`", cfg.name)))?;
+    let group_gid = match &cfg.agent_socket_group {
+        Some(group) => Some(resolve_group_gid(group)?),
+        None => None,
+    };
+    let mode = cfg
+        .agent_socket_mode
+        .unwrap_or(if group_gid.is_some() { 0o660 } else { 0o600 });
+    let proxy_state = Arc::new(ProxySharedState {
+        run_registry: Arc::clone(&primary.run_registry),
+        routing: Arc::clone(&primary.routing),
+        secret_registry: Arc::clone(&primary.secret_registry),
+        oauth_tokens: Arc::clone(&primary.oauth_tokens),
+        ssrf_policy: primary.ssrf_policy.clone(),
+        upstream_tls: Arc::clone(&primary.upstream_tls),
+        session_ca: Arc::clone(&primary.session_ca),
+        authorizer: Arc::clone(&primary.authorizer),
+        oauth_capture_cb: primary.oauth_capture_cb.clone(),
+        listener_scope: Some(scope.name.clone()),
+        allowed_caps: Some(Arc::clone(&scope.allowed_caps)),
+    });
+    let reverse_tcp = match cfg.reverse_proxy_addr {
+        Some(addr) => {
+            let proxy = ReverseProxyServer::bind(addr, Arc::clone(&proxy_state)).await?;
+            scope.advertise_reverse_addr(proxy.local_addr);
+            Some(proxy)
+        }
+        None => None,
+    };
+    let mut handle = ScopedListenerHandle {
+        name: cfg.name.clone(),
+        agent_sock: start_socket(
+            SocketKind::Scoped(Arc::clone(&scope)),
+            cfg.agent_socket.clone(),
+            mode,
+            group_gid,
+            Arc::clone(state),
+        )
+        .await?,
+        reverse_tcp,
+        reverse_unix: None,
+        ssh_agent: None,
+    };
+    let rest = async {
+        if let Some(path) = &cfg.reverse_proxy_socket {
+            handle.reverse_unix = Some(
+                start_reverse_proxy_socket(
+                    path.clone(),
+                    mode,
+                    group_gid,
+                    Arc::clone(&scope),
+                    Arc::clone(state),
+                    proxy_state,
+                )
+                .await?,
+            );
+        }
+        if let Some(path) = &cfg.ssh_agent_socket {
+            handle.ssh_agent = Some(
+                SshAgentServer::bind(
+                    path.clone(),
+                    mode,
+                    group_gid,
+                    Arc::new(ScopedSshBackend {
+                        state: Arc::clone(state),
+                        scope: Arc::clone(&scope),
+                    }) as Arc<dyn latch_ssh::SshAgentBackend>,
+                )
+                .await?,
+            );
+        }
+        Ok::<(), DaemonError>(())
+    }
+    .await;
+    match rest {
+        Ok(()) => Ok(handle),
+        Err(e) => {
+            handle.shutdown().await;
+            Err(e)
+        }
     }
 }

@@ -980,7 +980,7 @@ async fn removal_cancels_pending_disclosures_and_revokes_only_affected_leases() 
         assert!(
             matches!(
                 state
-                    .wait_for_approval(ApprovalPlane::Agent, current_uid(), &id, 1)
+                    .wait_for_approval(ApprovalPlane::Agent, current_uid(), None, &id, 1)
                     .await,
                 latch_daemon::state::PendingResolution::Expired
             ),

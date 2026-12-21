@@ -18,6 +18,7 @@ pub use server::{
     DEFAULT_MAX_REQUEST_BODY_BYTES, ForwardProxyServer, ForwardRoute,
     MAX_CONFIGURABLE_REQUEST_BODY_BYTES, OAuthCaptureAction, OAuthCaptureCallback, OAuthTokenMap,
     ProxyAuthorizer, ProxyRoutingTable, ProxySharedState, ReverseProxyServer, ReverseRoute,
+    serve_reverse_connection,
 };
 pub use signers::aws::{AwsSignerConfig, verify_sigv4_signature};
 pub use signers::github_app::GitHubAppMinter;

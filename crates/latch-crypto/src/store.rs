@@ -4,7 +4,7 @@ use crate::{CryptoError, random_bytes, xaes};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -251,6 +251,49 @@ impl BackupKey {
     }
 }
 
+impl Zeroize for BackupKey {
+    fn zeroize(&mut self) {
+        match self {
+            Self::RawKey(key) => key.zeroize(),
+            Self::Passphrase { passphrase, .. } => passphrase.zeroize(),
+        }
+    }
+}
+
+impl Drop for BackupKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for BackupKey {}
+
+impl fmt::Debug for BackupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RawKey(_) => f.write_str("BackupKey::RawKey([REDACTED])"),
+            Self::Passphrase {
+                memory_kib,
+                iterations,
+                parallelism,
+                ..
+            } => f
+                .debug_struct("BackupKey::Passphrase")
+                .field("passphrase", &"[REDACTED]")
+                .field("memory_kib", memory_kib)
+                .field("iterations", iterations)
+                .field("parallelism", parallelism)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileSliceReport {
+    pub imported: usize,
+    pub pruned: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 struct BackupSnapshot {
     format_version: u32,
@@ -484,7 +527,7 @@ impl VaultStore {
         Ok(())
     }
 
-    pub fn set_sealed_meta(&self, key: &str, plaintext: &[u8]) -> Result<(), CryptoError> {
+    fn seal_meta_value(&self, key: &str, plaintext: &[u8]) -> Result<String, CryptoError> {
         let nonce = random_bytes::<24>()?;
         let aad = format!("latch-meta-v1\0{key}");
         let ct = xaes::encrypt(
@@ -493,7 +536,15 @@ impl VaultStore {
             aad.as_bytes(),
             plaintext,
         )?;
-        let encoded = format!("{}:{}", STANDARD.encode(nonce), STANDARD.encode(ct));
+        Ok(format!(
+            "{}:{}",
+            STANDARD.encode(nonce),
+            STANDARD.encode(ct)
+        ))
+    }
+
+    pub fn set_sealed_meta(&self, key: &str, plaintext: &[u8]) -> Result<(), CryptoError> {
+        let encoded = self.seal_meta_value(key, plaintext)?;
         self.set_sync_meta(key, &encoded)
     }
 
@@ -731,6 +782,79 @@ impl VaultStore {
             "DELETE FROM vault_items WHERE vault_id = ?1 AND item_id = ?2",
             params![vault_id, item_id],
         )? != 0)
+    }
+
+    pub fn reconcile_slice(
+        &self,
+        items: &[(NeutralItemMetadata, SecretBytes)],
+        prune: bool,
+        sealed_meta: Option<(&str, &[u8])>,
+    ) -> Result<ReconcileSliceReport, CryptoError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut keep = HashSet::with_capacity(items.len());
+        {
+            let mut upsert = tx.prepare(
+                "INSERT OR REPLACE INTO vault_items (
+                    item_id, vault_id, revision_date, item_kind, browser_fillable,
+                    provider_meta_bytes, nonce, ciphertext, aad_version, collection_ids_json, cipher_type
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2, '[]', 0)",
+            )?;
+            for (meta, plaintext) in items {
+                if !keep.insert((meta.vault_id.as_str(), meta.item_id.as_str())) {
+                    return Err(CryptoError::Store(format!(
+                        "duplicate slice item ({}, {})",
+                        meta.vault_id, meta.item_id
+                    )));
+                }
+                let aad = Self::build_v2_aad(meta)?;
+                let nonce = random_bytes::<24>()?;
+                let ciphertext = xaes::encrypt(
+                    self.master_key.as_bytes(),
+                    &nonce,
+                    &aad,
+                    plaintext.as_slice(),
+                )?;
+                upsert.execute(params![
+                    meta.item_id,
+                    meta.vault_id,
+                    meta.revision_date,
+                    meta.kind,
+                    meta.browser_fillable,
+                    meta.provider_meta_bytes,
+                    nonce.as_slice(),
+                    ciphertext
+                ])?;
+            }
+        }
+        let mut pruned = 0usize;
+        if prune {
+            let existing = tx
+                .prepare("SELECT vault_id, item_id FROM vault_items")?
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut delete =
+                tx.prepare("DELETE FROM vault_items WHERE vault_id = ?1 AND item_id = ?2")?;
+            for (vault_id, item_id) in existing {
+                if !keep.contains(&(vault_id.as_str(), item_id.as_str())) {
+                    pruned += delete.execute(params![vault_id, item_id])?;
+                }
+            }
+        }
+        if let Some((key, plaintext)) = sealed_meta {
+            let encoded = self.seal_meta_value(key, plaintext)?;
+            tx.execute(
+                "INSERT INTO vault_meta(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, encoded],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ReconcileSliceReport {
+            imported: items.len(),
+            pruned,
+        })
     }
 
     pub fn prune_vault_except(
@@ -1600,5 +1724,119 @@ mod tests {
             Some(LEGACY_LOCAL_V1_META.to_vec())
         );
         Ok(())
+    }
+
+    #[test]
+    fn reconcile_slice_upserts_prunes_and_rolls_back_atomically() -> TestResult {
+        let store = VaultStore::open_in_memory(VaultMasterKey::generate()?)?;
+        let item_a = neutral("default", "a");
+        let item_b = neutral("default", "b");
+        let item_c = neutral("work", "c");
+        store.put_neutral_item(&item_a, b"old-a")?;
+        store.put_neutral_item(&item_b, b"old-b")?;
+
+        let report = store.reconcile_slice(
+            &[
+                (item_a.clone(), SecretBytes::from_slice(b"new-a")),
+                (item_c.clone(), SecretBytes::from_slice(b"new-c")),
+            ],
+            false,
+            Some(("fleet_active_slice_caps_v1", br#"["cap.a","cap.c"]"#)),
+        )?;
+        assert_eq!(
+            report,
+            ReconcileSliceReport {
+                imported: 2,
+                pruned: 0
+            }
+        );
+        assert_eq!(
+            store.get_neutral_item("default", "a")?,
+            Some((item_a.clone(), SecretBytes::from_slice(b"new-a")))
+        );
+        assert!(store.get_neutral_item("default", "b")?.is_some());
+        assert!(store.get_neutral_item("work", "c")?.is_some());
+        assert_eq!(
+            store
+                .get_sealed_meta("fleet_active_slice_caps_v1")?
+                .map(|b| b.as_slice().to_vec()),
+            Some(br#"["cap.a","cap.c"]"#.to_vec())
+        );
+
+        let report = store.reconcile_slice(
+            &[(item_a.clone(), SecretBytes::from_slice(b"pruned-a"))],
+            true,
+            Some(("fleet_active_slice_caps_v1", br#"["cap.a"]"#)),
+        )?;
+        assert_eq!(
+            report,
+            ReconcileSliceReport {
+                imported: 1,
+                pruned: 2
+            }
+        );
+        assert_eq!(
+            store.get_neutral_item("default", "a")?,
+            Some((item_a.clone(), SecretBytes::from_slice(b"pruned-a")))
+        );
+        assert!(store.get_neutral_item("default", "b")?.is_none());
+        assert!(store.get_neutral_item("work", "c")?.is_none());
+        assert_eq!(
+            store
+                .get_sealed_meta("fleet_active_slice_caps_v1")?
+                .map(|b| b.as_slice().to_vec()),
+            Some(br#"["cap.a"]"#.to_vec())
+        );
+
+        let bad_meta = neutral("default", "bad\0id");
+        assert!(
+            store
+                .reconcile_slice(
+                    &[
+                        (item_b.clone(), SecretBytes::from_slice(b"never-committed")),
+                        (bad_meta, SecretBytes::from_slice(b"bad")),
+                    ],
+                    true,
+                    Some(("fleet_active_slice_caps_v1", br#"["never"]"#)),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_neutral_item("default", "a")?,
+            Some((item_a.clone(), SecretBytes::from_slice(b"pruned-a")))
+        );
+        assert!(store.get_neutral_item("default", "b")?.is_none());
+        assert_eq!(
+            store
+                .get_sealed_meta("fleet_active_slice_caps_v1")?
+                .map(|b| b.as_slice().to_vec()),
+            Some(br#"["cap.a"]"#.to_vec())
+        );
+
+        assert!(
+            store
+                .reconcile_slice(
+                    &[
+                        (item_b.clone(), SecretBytes::from_slice(b"dup-1")),
+                        (item_b, SecretBytes::from_slice(b"dup-2")),
+                    ],
+                    true,
+                    None,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_neutral_item("default", "a")?,
+            Some((item_a, SecretBytes::from_slice(b"pruned-a")))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_key_raw_zeroizes_and_redacts_debug() {
+        let mut raw = BackupKey::RawKey([0x5a; 32]);
+        assert_eq!(format!("{raw:?}"), "BackupKey::RawKey([REDACTED])");
+        raw.zeroize();
+        assert!(matches!(raw, BackupKey::RawKey(bytes) if bytes == [0u8; 32]));
     }
 }
