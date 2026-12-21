@@ -34,6 +34,8 @@ pub enum PolicyError {
     NeedsApproval(CapId),
     #[error("capability `{0}` is denied by policy")]
     Denied(CapId),
+    #[error("lease belongs to a different listener scope")]
+    ListenerScopeMismatch,
 }
 
 impl PolicyError {
@@ -49,6 +51,7 @@ impl PolicyError {
             Self::LeaseExpired(_) | Self::UsesExhausted(_) => DecisionCode::Expired,
             Self::InvalidAttenuation(_) | Self::Denied(_) => DecisionCode::Denied,
             Self::NeedsApproval(_) => DecisionCode::NeedsApproval,
+            Self::ListenerScopeMismatch => DecisionCode::Forbidden,
         }
     }
 }

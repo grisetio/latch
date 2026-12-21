@@ -683,7 +683,10 @@ fn should_auto_provision_se(manager: ServiceManager, cfg: &DaemonConfig, no_se: 
     manager == ServiceManager::Launchd
         && se_unconfigured
         && !no_se
-        && cfg.daemon.unseal_mode != Some(UnsealMode::Passphrase)
+        && !matches!(
+            cfg.daemon.unseal_mode,
+            Some(UnsealMode::Passphrase | UnsealMode::Ephemeral)
+        )
 }
 
 pub(crate) fn start_profile_service(
@@ -1146,6 +1149,13 @@ mod tests {
             &se_cfg,
             false
         ));
+
+        let mut ephemeral_cfg = make_cfg(StarterUnseal::None)?;
+        ephemeral_cfg.daemon.unseal_mode = Some(UnsealMode::Ephemeral);
+        assert!(
+            !should_auto_provision_se(ServiceManager::Launchd, &ephemeral_cfg, false),
+            "persisted `unseal_mode = \"ephemeral\"` must skip Secure Enclave auto-provisioning"
+        );
         Ok(())
     }
 }

@@ -92,6 +92,7 @@ impl<'a> Control<'a> {
             }
             self.state.run_registry.revoke_run(&id);
             self.state.taint_table.unregister(&id);
+            self.state.untaint_run(&id);
             if let Ok(mut scopes) = self.state.route_scopes.lock() {
                 scopes.retain(|_, s| s.run != id);
             }
@@ -109,6 +110,7 @@ impl<'a> Control<'a> {
         peer: &PeerIdentity,
         session: &str,
         run_id: String,
+        scoped: bool,
     ) -> ResultPayload {
         let refused = || {
             (
@@ -119,6 +121,13 @@ impl<'a> Control<'a> {
         let (_, _, token) = self.run.as_ref().ok_or_else(refused)?;
         if !self.owns(&run_id, session) || self.state.run_registry.lookup_token(token).is_none() {
             return Err(refused());
+        }
+        if scoped {
+            self.state.taint_session(&run_id, session);
+            return Ok(AgentResponsePayload::RunActive {
+                run_id,
+                tainted_pid: 0,
+            });
         }
         let pid = peer.pid.ok_or_else(refused)?;
         let identity = process_info(pid).map_err(|_| refused())?.identity;
@@ -304,6 +313,9 @@ impl DaemonState {
     ) -> Result<AuthorizedLease, PolicyError> {
         let scopes = self.route_scopes.lock().map_err(|_| PolicyError::Rng)?;
         let scope = scopes.get(raw).ok_or(PolicyError::InvalidToken)?;
+        if !thread_in_listener_scope(&scope.session, ctx.listener_scope.as_deref()) {
+            return Err(PolicyError::ListenerScopeMismatch);
+        }
         if ctx.caller_uid != Some(scope.uid)
             || ctx.session_id != scope.session
             || !scope
@@ -1097,15 +1109,22 @@ impl Access<'_> {
                 HttpRunMode::ForwardProxy => false,
                 HttpRunMode::BaseUrl => true,
             };
-            let addr = if reverse {
-                &self.state.bound_reverse_addr
-            } else {
-                &self.state.bound_forward_addr
-            };
-            let addr = addr
-                .read()
-                .map_err(unavailable)?
-                .ok_or_else(|| deny("requested proxy is disabled"))?;
+            let addr = match listener_scope_of(self.caller.session) {
+                Some(name) => {
+                    if !reverse {
+                        return Err(Failure::Denied(
+                            DecisionCode::Forbidden,
+                            "scoped listeners serve HTTP only through their reverse proxy".into(),
+                        ));
+                    }
+                    self.state
+                        .listener_scope(name)
+                        .and_then(|scope| scope.advertised_reverse_addr())
+                }
+                None if reverse => *self.state.bound_reverse_addr.read().map_err(unavailable)?,
+                None => *self.state.bound_forward_addr.read().map_err(unavailable)?,
+            }
+            .ok_or_else(|| deny("requested proxy is disabled"))?;
             if reverse {
                 payload.mode = HttpRunMode::BaseUrl;
                 payload
@@ -1219,9 +1238,14 @@ impl Access<'_> {
         let mut authorized = Vec::with_capacity(debits.len());
         for debit in debits {
             let auth = match debit.proof {
-                ExecProof::Static(token) => {
-                    table.authorize_use(&token, &debit.id, CapVerb::Exec, None, None)?
-                }
+                ExecProof::Static(token) => table.authorize_use(
+                    &token,
+                    &debit.id,
+                    CapVerb::Exec,
+                    None,
+                    None,
+                    listener_scope_of(self.caller.session),
+                )?,
                 ExecProof::Reference { binding, token } => table.authorize_vault_exec(
                     self.caller.session,
                     &debit.id,

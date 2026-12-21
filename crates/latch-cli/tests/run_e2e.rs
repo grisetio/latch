@@ -94,6 +94,8 @@ fn daemon_config(dir: &Path) -> TestResult<DaemonConfig> {
         backup: None,
         capabilities: Vec::new(),
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
     })
 }
 

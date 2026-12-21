@@ -9,6 +9,7 @@ let latchCapabilityContext = Data("latch-capability-v1".utf8) + Data([0])
 let maxNdjsonLineBytes = 65_536
 let maxApprovalPayloadBytes = 16_384
 let maxKeyFileBytes = 64 * 1024
+let maxPublicKeyBytes = 8 * 1024
 let maxApprovalWindowSeconds: Int64 = 300
 
 private let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
@@ -123,17 +124,20 @@ func readBoundedLine(fd: Int32, maxBytes: Int) throws -> Data {
   return buffer
 }
 
-func writeFileAtomicallyExclusive(_ data: Data, to path: String) throws {
-  guard !path.isEmpty, !path.hasSuffix("/") else {
-    throw ApproverError.usage("invalid --key-file path: \(path)")
-  }
-
+func requireNewKeyFile(_ path: String) throws {
   var st = stat()
   if lstat(path, &st) == 0 {
     throw ApproverError.keyFileExists("refusing to overwrite existing key file: \(path)")
   } else if errno != ENOENT {
     throw ApproverError.io("cannot inspect \(path): \(posixErrorMessage(errno))")
   }
+}
+
+func writeFileAtomicallyExclusive(_ data: Data, to path: String, requirePrivateParent: Bool) throws {
+  guard !path.isEmpty, !path.hasSuffix("/") else {
+    throw ApproverError.usage("invalid --key-file path: \(path)")
+  }
+  try requireNewKeyFile(path)
 
   let fileURL = URL(fileURLWithPath: path)
   let parentURL = fileURL.deletingLastPathComponent()
@@ -142,6 +146,14 @@ func writeFileAtomicallyExclusive(_ data: Data, to path: String) throws {
     withIntermediateDirectories: true,
     attributes: [.posixPermissions: 0o700]
   )
+  if requirePrivateParent {
+    var st = stat()
+    guard lstat(parentURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
+      st.st_uid == getuid(), (st.st_mode & 0o777) == 0o700
+    else {
+      throw ApproverError.io("key directory must be owned by you with mode 0700: \(parentURL.path)")
+    }
+  }
 
   var randomBytes = [UInt8](repeating: 0, count: 12)
   arc4random_buf(&randomBytes, randomBytes.count)
@@ -166,6 +178,9 @@ func writeFileAtomicallyExclusive(_ data: Data, to path: String) throws {
     }
   }
 
+  if requirePrivateParent && fchmod(fd, 0o600) != 0 {
+    throw ApproverError.io("cannot set key file mode: \(posixErrorMessage(errno))")
+  }
   try writeAll(fd: fd, data: data)
   if fsync(fd) != 0 {
     throw ApproverError.io("fsync failed for \(tmpPath): \(posixErrorMessage(errno))")
@@ -262,23 +277,27 @@ func formatRFC3339UTC(_ date: Date = Date()) -> String {
   return formatter.string(from: date)
 }
 
-struct LocalKeyBlob: Codable {
+struct LocalKeyBlob<Blob: Codable>: Codable, CustomDebugStringConvertible {
   let version: Int
-  let blob: String
+  var blob: Blob
   let publicKey: String
   let domainState: String?
+
+  var debugDescription: String { "LocalKeyBlob(<redacted>)" }
 }
 
-struct LoadedKey {
+struct LoadedKey: CustomDebugStringConvertible {
   let blob: Data
   let spkiDer: Data
   let publicKeyB64Url: String
   let keyId: String
   let comparisonCode: String
   let domainState: String?
+
+  var debugDescription: String { "LoadedKey(<redacted>)" }
 }
 
-struct LatchKeyFile: Encodable {
+struct LatchKeyFile: Codable {
   let version: UInt32
   let keyId: String
   let alg: String
@@ -286,6 +305,26 @@ struct LatchKeyFile: Encodable {
   let label: String
   let securityLevel: String
   let enrolledAt: String
+
+  init(spkiDer: Data, label: String, enrolledAt: String = formatRFC3339UTC()) {
+    self.version = 1
+    self.keyId = computeKeyId(spkiDer: spkiDer)
+    self.alg = "es256"
+    self.publicKey = base64UrlEncode(spkiDer)
+    self.label = label
+    self.securityLevel = "secure_enclave"
+    self.enrolledAt = enrolledAt
+  }
+
+  func encoded() throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    let data = try encoder.encode(self)
+    guard data.count <= maxPublicKeyBytes else {
+      throw ApproverError.invalidKeyFile("public key JSON exceeds \(maxPublicKeyBytes) bytes")
+    }
+    return data
+  }
 }
 
 struct KeyInfoOutput: Encodable {
@@ -636,7 +675,7 @@ func readLocalKey(at path: String) throws -> LoadedKey {
     throw ApproverError.invalidKeyFile("key file is empty: \(path)")
   }
 
-  if let stored = try? JSONDecoder().decode(LocalKeyBlob.self, from: data) {
+  if let stored = try? JSONDecoder().decode(LocalKeyBlob<String>.self, from: data) {
     guard stored.version == 1 else {
       throw ApproverError.invalidKeyFile("unsupported local key file version: \(stored.version)")
     }
@@ -900,13 +939,17 @@ func runKeygen(keyFilePath: String, label: String) throws {
     throw ApproverError.unavailable("Secure Enclave is not available on this Mac")
   }
 
-  var st = stat()
-  if lstat(keyFilePath, &st) == 0 {
-    throw ApproverError.keyFileExists("refusing to overwrite existing key file: \(keyFilePath)")
-  } else if errno != ENOENT {
-    throw ApproverError.io("cannot inspect \(keyFilePath): \(posixErrorMessage(errno))")
+  try requireNewKeyFile(keyFilePath)
+  let (biometryState, domainState) = checkBiometry(LAContext())
+  if biometryState == "not_available" || biometryState == "not_enrolled" {
+    throw ApproverError.unavailable("Touch ID is \(biometryState); enroll Touch ID before keygen")
   }
+  let spkiDer = try generateLocalKey(at: keyFilePath, domainState: domainState, requirePrivateParent: false)
+  try writeStdoutLine(LatchKeyFile(spkiDer: spkiDer, label: label))
+  writeStderr("Comparison code: \(computeComparisonCode(spkiDer: spkiDer))")
+}
 
+func generateLocalKey(at keyFilePath: String, domainState: Data?, requirePrivateParent: Bool) throws -> Data {
   var cfError: Unmanaged<CFError>?
   guard
     let access = SecAccessControlCreateWithFlags(
@@ -919,12 +962,6 @@ func runKeygen(keyFilePath: String, label: String) throws {
     throw ApproverError.crypto("failed to create Secure Enclave access control: \(detail)")
   }
 
-  let context = LAContext()
-  let (biometryState, domainState) = checkBiometry(context)
-  if biometryState == "not_available" || biometryState == "not_enrolled" {
-    throw ApproverError.unavailable("Touch ID is \(biometryState); enroll Touch ID before keygen")
-  }
-
   let privateKey: SecureEnclave.P256.Signing.PrivateKey
   do {
     privateKey = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
@@ -933,34 +970,521 @@ func runKeygen(keyFilePath: String, label: String) throws {
   }
 
   let spkiDer = privateKey.publicKey.derRepresentation
-  let publicKeyB64Url = base64UrlEncode(spkiDer)
-  let keyId = computeKeyId(spkiDer: spkiDer)
-  let comparisonCode = computeComparisonCode(spkiDer: spkiDer)
-
-  let stored = LocalKeyBlob(
+  var stored = LocalKeyBlob(
     version: 1,
-    blob: privateKey.dataRepresentation.base64EncodedString(),
-    publicKey: publicKeyB64Url,
+    blob: privateKey.dataRepresentation,
+    publicKey: base64UrlEncode(spkiDer),
     domainState: domainState.map(base64UrlEncode)
   )
+  defer { stored.blob.resetBytes(in: stored.blob.indices) }
   let encoder = JSONEncoder()
   encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
   var storedBytes = try encoder.encode(stored)
+  defer { storedBytes.resetBytes(in: storedBytes.indices) }
   storedBytes.append(0x0A)
 
-  try writeFileAtomicallyExclusive(storedBytes, to: keyFilePath)
+  try writeFileAtomicallyExclusive(storedBytes, to: keyFilePath, requirePrivateParent: requirePrivateParent)
+  return spkiDer
+}
 
-  let keyFile = LatchKeyFile(
-    version: 1,
-    keyId: keyId,
-    alg: "es256",
-    publicKey: publicKeyB64Url,
-    label: label,
-    securityLevel: "secure_enclave",
-    enrolledAt: formatRFC3339UTC()
-  )
-  try writeStdoutLine(keyFile)
-  writeStderr("Comparison code: \(comparisonCode)")
+func readBounded(fd: Int32, limit: Int) throws -> Data {
+  var data = Data(count: limit + 1)
+  var length = 0
+  do {
+    try data.withUnsafeMutableBytes { buffer in
+      guard let base = buffer.baseAddress else { throw ApproverError.io("empty read buffer") }
+      while length < buffer.count {
+        let n = Darwin.read(fd, base.advanced(by: length), buffer.count - length)
+        if n == 0 { return }
+        if n < 0 {
+          if errno == EINTR { continue }
+          throw ApproverError.io("read failed: \(posixErrorMessage(errno))")
+        }
+        length += n
+      }
+      throw ApproverError.invalidKeyFile("key JSON exceeds \(limit) bytes")
+    }
+  } catch {
+    data.resetBytes(in: data.indices)
+    throw error
+  }
+  data.count = length
+  return data
+}
+
+func decodeKeyObject<T: Decodable>(_ type: T.Type, from data: Data, allowed: Set<String>) throws -> T {
+  let invalid = ApproverError.invalidKeyFile("expected a single version 1 key object with unique fields")
+  var index = data.startIndex
+  func consume(_ byte: UInt8) -> Bool {
+    guard index < data.endIndex, data[index] == byte else { return false }
+    index += 1
+    return true
+  }
+  func whitespace() {
+    while consume(32) || consume(9) || consume(10) || consume(13) {}
+  }
+  func stringToken() throws -> Range<Int> {
+    let start = index
+    guard consume(0x22) else { throw invalid }
+    while index < data.endIndex {
+      if consume(0x22) { return start..<index }
+      if consume(0x5C) && index == data.endIndex { throw invalid }
+      index += 1
+    }
+    throw invalid
+  }
+
+  var names = Set<String>()
+  let decoder = JSONDecoder()
+  whitespace()
+  guard consume(0x7B) else { throw invalid }
+  repeat {
+    whitespace()
+    let token = try stringToken()
+    guard let name = try? decoder.decode(String.self, from: data[token]),
+      name.utf8.allSatisfy({ $0 < 128 }), allowed.contains(name), names.insert(name).inserted
+    else {
+      throw ApproverError.invalidKeyFile("unknown or duplicate key field")
+    }
+    whitespace()
+    guard consume(0x3A) else { throw invalid }
+    whitespace()
+    if name == "version" {
+      guard consume(0x31) else { throw invalid }
+    } else {
+      _ = try stringToken()
+    }
+    whitespace()
+  } while consume(0x2C)
+  guard consume(0x7D), index == data.endIndex, let value = try? decoder.decode(type, from: data) else {
+    throw invalid
+  }
+  return value
+}
+
+func validatedSPKI(_ text: String) throws -> Data {
+  guard let der = base64UrlDecode(text),
+    let publicKey = try? P256.Signing.PublicKey(derRepresentation: der),
+    publicKey.derRepresentation == der
+  else {
+    throw ApproverError.invalidKeyFile("expected a P-256 X.509 SPKI public key")
+  }
+  return der
+}
+
+func validLabel(_ label: String) -> Bool {
+  !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    && label.unicodeScalars.count <= 128 && sanitizeDisplayText(label, maxLength: 128) == label
+}
+
+func validTimestamp(_ value: String) -> Bool {
+  let pattern = #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt](?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z"#
+  guard value.range(of: pattern, options: .regularExpression) != nil else { return false }
+  let formatter = DateFormatter()
+  formatter.locale = Locale(identifier: "en_US_POSIX")
+  formatter.timeZone = TimeZone(secondsFromGMT: 0)
+  formatter.dateFormat = "yyyy-MM-dd"
+  formatter.isLenient = false
+  return formatter.date(from: String(value.prefix(10))) != nil
+}
+
+func parsePublicKey(_ data: Data, expectedKeyId: String) throws -> LatchKeyFile {
+  guard data.count <= maxPublicKeyBytes else {
+    throw ApproverError.invalidKeyFile("public key JSON exceeds \(maxPublicKeyBytes) bytes")
+  }
+  let parsed = try decodeKeyObject(LatchKeyFile.self, from: data, allowed: [
+    "version", "keyId", "alg", "publicKey", "label", "securityLevel", "enrolledAt",
+  ])
+  let der = try validatedSPKI(parsed.publicKey)
+  let key = LatchKeyFile(spkiDer: der, label: parsed.label, enrolledAt: parsed.enrolledAt)
+  guard parsed.version == key.version, parsed.alg == key.alg, parsed.securityLevel == key.securityLevel,
+    validLabel(parsed.label), validTimestamp(parsed.enrolledAt)
+  else {
+    throw ApproverError.invalidKeyFile("invalid Secure Enclave public key metadata")
+  }
+  guard isKeyId(parsed.keyId), isKeyId(expectedKeyId), parsed.keyId == key.keyId, key.keyId == expectedKeyId else {
+    throw ApproverError.keyMismatch("public key does not match the expected keyId")
+  }
+  return key
+}
+
+func verifiedLocalSPKI(
+  at path: String, domainState: Data?,
+  restore: (Data) throws -> Data = { blob in
+    try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: blob).publicKey.derRepresentation
+  }
+) throws -> Data {
+  let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+  guard fd >= 0 else {
+    throw ApproverError.io("cannot open local key \(path): \(posixErrorMessage(errno))")
+  }
+  defer { _ = Darwin.close(fd) }
+  var st = stat()
+  guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+    st.st_uid == getuid(), (st.st_mode & 0o077) == 0
+  else {
+    throw ApproverError.invalidKeyFile("local key must be a private regular file owned by you: \(path)")
+  }
+  var data = try readBounded(fd: fd, limit: maxKeyFileBytes)
+  defer { data.resetBytes(in: data.indices) }
+  if data.last == 10 { data.removeLast() }
+  var stored = try decodeKeyObject(LocalKeyBlob<Data>.self, from: data, allowed: [
+    "version", "blob", "publicKey", "domainState",
+  ])
+  defer { stored.blob.resetBytes(in: stored.blob.indices) }
+  if let state = stored.domainState {
+    guard let domainState, !domainState.isEmpty, base64UrlEncode(domainState) == state else {
+      throw ApproverError.invalidated("local key does not match the current Touch ID fingerprints")
+    }
+  }
+  let spkiDer = try validatedSPKI(stored.publicKey)
+  guard !stored.blob.isEmpty else {
+    throw ApproverError.invalidKeyFile("invalid Secure Enclave key blob")
+  }
+  guard try restore(stored.blob) == spkiDer else {
+    throw ApproverError.keyMismatch("local public key does not match the Secure Enclave key")
+  }
+  return spkiDer
+}
+
+func safeUsername(_ name: String) -> Bool {
+  !name.isEmpty && name != "." && name != ".." && name.utf8.allSatisfy {
+    (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+      || $0 == 46 || $0 == 95 || $0 == 45
+  }
+}
+
+func username(for uid: uid_t) throws -> String {
+  guard uid != 0, let entry = getpwuid(uid), entry.pointee.pw_uid == uid,
+    let name = String(validatingUTF8: entry.pointee.pw_name), safeUsername(name)
+  else {
+    throw ApproverError.unavailable("cannot resolve a safe non-root account for uid \(uid)")
+  }
+  return name
+}
+
+func sudoUsername(_ text: String?, expected: String) throws -> String {
+  guard safeUsername(expected), let text, let uid = uid_t(text), String(uid) == text,
+    try username(for: uid) == expected
+  else {
+    throw ApproverError.unavailable("SUDO_UID does not identify the expected non-root user")
+  }
+  return expected
+}
+
+func checkTrustedExecutable(_ path: String, inspect: (String) throws -> stat) throws {
+  guard path.hasPrefix("/"), path != "/" else {
+    throw ApproverError.unavailable("expected an absolute executable path")
+  }
+  var current = path
+  while true {
+    let st = try inspect(current)
+    let isExecutable = current == path
+    let kind = isExecutable ? S_IFREG : S_IFDIR
+    let stickyGroupDir = !isExecutable && (st.st_mode & S_ISVTX) != 0
+    let writeSafe = (st.st_mode & 0o002) == 0 && ((st.st_mode & 0o020) == 0 || stickyGroupDir)
+    guard (st.st_mode & S_IFMT) == kind, st.st_uid == 0, writeSafe else {
+      throw ApproverError.unavailable("unsafe executable or ancestor: \(current)")
+    }
+    if current == "/" { return }
+    current = (current as NSString).deletingLastPathComponent
+  }
+}
+
+func trustedExecutable() throws -> String {
+  var size: UInt32 = 0
+  _ = _NSGetExecutablePath(nil, &size)
+  var buffer = [CChar](repeating: 0, count: Int(size))
+  guard size > 0, _NSGetExecutablePath(&buffer, &size) == 0,
+    let resolved = realpath(buffer, nil)
+  else {
+    throw ApproverError.io("cannot resolve the helper's executable path")
+  }
+  defer { free(resolved) }
+  guard let path = String(validatingUTF8: resolved) else {
+    throw ApproverError.io("invalid executable path")
+  }
+  try checkTrustedExecutable(path) { component in
+    var st = stat()
+    guard lstat(component, &st) == 0 else {
+      throw ApproverError.io("cannot inspect \(component): \(posixErrorMessage(errno))")
+    }
+    return st
+  }
+  return path
+}
+
+struct PublicKeyStore {
+  let owner: uid_t
+  let group: gid_t
+  static let system = PublicKeyStore(owner: 0, group: 0)
+
+  private func directory(_ name: String, parent: Int32? = nil) throws -> Int32 {
+    let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    var created = false
+    let fd: Int32
+    if let parent {
+      created = mkdirat(parent, name, 0o755) == 0
+      guard created || errno == EEXIST else {
+        throw ApproverError.io("cannot create directory \(name): \(posixErrorMessage(errno))")
+      }
+      fd = openat(parent, name, flags)
+    } else {
+      fd = open(name, flags)
+    }
+    guard fd >= 0 else {
+      throw ApproverError.io("cannot open directory \(name): \(posixErrorMessage(errno))")
+    }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
+      st.st_uid == owner, st.st_gid == group, (st.st_mode & 0o022) == 0,
+      !created || fchmod(fd, 0o755) == 0
+    else {
+      _ = Darwin.close(fd)
+      throw ApproverError.io("unsafe key directory: \(name)")
+    }
+    return fd
+  }
+
+  func read(_ path: String, parent: Int32? = nil, matching key: LatchKeyFile) throws -> LatchKeyFile {
+    let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    let fd = parent.map { openat($0, path, flags) } ?? open(path, flags)
+    guard fd >= 0 else {
+      throw ApproverError.io("cannot open installed key \(path): \(posixErrorMessage(errno))")
+    }
+    defer { _ = Darwin.close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+      st.st_uid == owner, st.st_gid == group, (st.st_mode & 0o777) == 0o644
+    else {
+      throw ApproverError.invalidKeyFile("unsafe installed key: \(path)")
+    }
+    var data = try readBounded(fd: fd, limit: maxPublicKeyBytes)
+    if data.last == 10 { data.removeLast() }
+    let installed = try parsePublicKey(data, expectedKeyId: key.keyId)
+    guard installed.publicKey == key.publicKey else {
+      throw ApproverError.keyMismatch("installed public key differs from the local key")
+    }
+    return installed
+  }
+
+  private func writeTemporary(_ data: Data, in dir: Int32, name: String) throws {
+    let fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+    guard fd >= 0 else {
+      throw ApproverError.io("cannot create temporary public key: \(posixErrorMessage(errno))")
+    }
+    var closed = false
+    do {
+      guard fchown(fd, owner, group) == 0, fchmod(fd, 0o644) == 0 else {
+        throw ApproverError.io("cannot set public key ownership or mode: \(posixErrorMessage(errno))")
+      }
+      try writeAll(fd: fd, data: data)
+      guard fsync(fd) == 0 else {
+        throw ApproverError.io("cannot sync public key: \(posixErrorMessage(errno))")
+      }
+      closed = true
+      guard Darwin.close(fd) == 0 else {
+        throw ApproverError.io("cannot close public key: \(posixErrorMessage(errno))")
+      }
+    } catch {
+      if !closed { _ = Darwin.close(fd) }
+      _ = unlinkat(dir, name, 0)
+      throw error
+    }
+  }
+
+  func install(_ key: LatchKeyFile, user: String, under etcPath: String) throws {
+    guard safeUsername(user) else { throw ApproverError.invalidRequest("unsafe target user") }
+    let data = try key.encoded()
+    let etc = try directory(etcPath)
+    defer { _ = Darwin.close(etc) }
+    let latch = try directory("latch", parent: etc)
+    defer { _ = Darwin.close(latch) }
+    let keys = try directory("keys", parent: latch)
+    defer { _ = Darwin.close(keys) }
+    let dir = try directory(user, parent: keys)
+    defer { _ = Darwin.close(dir) }
+    let name = "\(key.keyId).json"
+    let temporary = ".\(key.keyId).tmp.\(UUID().uuidString)"
+    try writeTemporary(data, in: dir, name: temporary)
+    if renameatx_np(dir, temporary, dir, name, UInt32(RENAME_EXCL)) != 0 {
+      let code = errno
+      guard unlinkat(dir, temporary, 0) == 0 else {
+        throw ApproverError.io("cannot remove temporary public key: \(posixErrorMessage(errno))")
+      }
+      guard code == EEXIST else {
+        throw ApproverError.io("cannot publish public key: \(posixErrorMessage(code))")
+      }
+      _ = try read(name, parent: dir, matching: key)
+    }
+    guard fsync(dir) == 0 else {
+      throw ApproverError.io("cannot sync public key directory: \(posixErrorMessage(errno))")
+    }
+  }
+}
+
+func runInstallPublicKey(expectedUser: String, expectedKeyId: String) throws {
+  guard geteuid() == 0 else {
+    throw ApproverError.unavailable("install-public-key requires root via sudo")
+  }
+  _ = try trustedExecutable()
+  let user = try sudoUsername(getenv("SUDO_UID").map { String(cString: $0) }, expected: expectedUser)
+  guard isKeyId(expectedKeyId) else { throw ApproverError.invalidRequest("invalid expected keyId") }
+  var data = try readBounded(fd: STDIN_FILENO, limit: maxPublicKeyBytes)
+  defer { data.resetBytes(in: data.indices) }
+  let key = try parsePublicKey(data, expectedKeyId: expectedKeyId)
+  try PublicKeyStore.system.install(key, user: user, under: "/private/etc")
+}
+
+func runInstaller(_ process: Process, publicKey: LatchKeyFile) throws {
+  let data = try publicKey.encoded()
+  let pipe = Pipe()
+  process.standardInput = pipe
+  let writer = pipe.fileHandleForWriting
+  guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+    throw ApproverError.io("cannot configure installer pipe: \(posixErrorMessage(errno))")
+  }
+  try process.run()
+  do {
+    try writeAll(fd: writer.fileDescriptor, data: data)
+    try writer.close()
+  } catch {
+    try? writer.close()
+    process.waitUntilExit()
+    throw error
+  }
+  process.waitUntilExit()
+  guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+    throw ApproverError.io("sudo installation failed or was denied (status \(process.terminationStatus))")
+  }
+}
+
+func installWithSudo(_ key: LatchKeyFile, user: String) throws {
+  let executable: String
+  do {
+    executable = try trustedExecutable()
+  } catch {
+    throw ApproverError.unavailable("""
+      \(error)
+      Refusing to run sudo on a potentially user-writable helper. Ask an administrator to install a trusted copy.
+      The resolved executable must be root-owned and non-group/world-writable, and ancestor directories must be root-owned and non-world-writable (group-writable only with the sticky bit set).
+      """)
+  }
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+  process.arguments = [
+    "--", executable, "install-public-key", "--expected-user", user, "--expected-key-id", key.keyId,
+  ]
+  try runInstaller(process, publicKey: key)
+}
+
+func defaultKeyPath(dataHome: String?, home: String?, uid: uid_t) -> String {
+  let base: String
+  if let dataHome, !dataHome.isEmpty {
+    base = dataHome
+  } else {
+    let root = home.flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp/latch-home-\(uid)"
+    base = (root as NSString).appendingPathComponent(".local/share")
+  }
+  return (base as NSString).appendingPathComponent("latch/se-approver.key")
+}
+
+func defaultLabel(host: String) -> String {
+  let short = host.prefix { $0 != "." }.trimmingCharacters(in: .whitespacesAndNewlines)
+  let safe = sanitizeDisplayText(String(short), maxLength: 119)
+  return (safe.isEmpty ? "Mac" : String(safe.unicodeScalars.prefix(119))) + " Touch ID"
+}
+
+func retryCommand(path: String, label: String) -> String {
+  func option(_ name: String, _ value: String) -> String {
+    let separator = value.hasPrefix("--") ? "=" : " "
+    return name + separator + "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+  return "latch-se-approver enroll \(option("--key-file", path)) \(option("--label", label)) --reuse-existing"
+}
+
+struct EnrollmentReport: Encodable {
+  let keyFile: String
+  let keyId: String
+  let comparisonCode: String
+  let label: String
+  let enrolledAt: String
+  let target: String
+}
+
+func enrollPublicKey(
+  spkiDer: Data, user: String, path: String, label: String, json: Bool
+) throws {
+  let key = LatchKeyFile(spkiDer: spkiDer, label: label)
+  let code = computeComparisonCode(spkiDer: spkiDer)
+  let target = "/etc/latch/keys/\(user)/\(key.keyId).json"
+  writeStderr("""
+    Local key: \(path)
+    keyId: \(key.keyId)
+    Comparison code: \(code)
+    Label: \(label)
+    enrolledAt: \(key.enrolledAt)
+    Public key target: \(target)
+    """)
+  try installWithSudo(key, user: user)
+  let installed = try PublicKeyStore.system.read(target, matching: key)
+  let installedDER = try validatedSPKI(installed.publicKey)
+  guard installedDER == spkiDer, computeComparisonCode(spkiDer: installedDER) == code else {
+    throw ApproverError.keyMismatch("installed key does not match the local Touch ID key")
+  }
+  if json {
+    try writeStdoutLine(EnrollmentReport(
+      keyFile: path, keyId: installed.keyId, comparisonCode: code, label: installed.label,
+      enrolledAt: installed.enrolledAt, target: target
+    ))
+  } else if installed.enrolledAt != key.enrolledAt || installed.label != label {
+    writeStderr("Already enrolled: \(installed.label) at \(installed.enrolledAt). Verified \(target)")
+  } else {
+    writeStderr("Verified \(target)")
+  }
+}
+
+func runEnroll(options: [String: String]) throws {
+  let uid = getuid()
+  let path = options["--key-file"] ?? defaultKeyPath(
+    dataHome: getenv("XDG_DATA_HOME").map { String(cString: $0) },
+    home: getenv("HOME").map { String(cString: $0) }, uid: uid)
+  let label = options["--label"] ?? defaultLabel(host: ProcessInfo.processInfo.hostName)
+  guard !path.isEmpty, !path.hasSuffix("/"), !path.unicodeScalars.contains(where: {
+    CharacterSet.controlCharacters.contains($0)
+  }) else {
+    throw ApproverError.usage("invalid --key-file path")
+  }
+  guard validLabel(label) else {
+    throw ApproverError.usage("--label must contain 1 to 128 printable characters")
+  }
+  guard geteuid() != 0, geteuid() == uid else {
+    throw ApproverError.unavailable("run enroll as your interactive user, not as root or with sudo")
+  }
+  let user = try username(for: uid)
+  let (state, domainState) = checkBiometry(LAContext())
+  guard state == "available", SecureEnclave.isAvailable else {
+    throw ApproverError.unavailable("Touch ID and Secure Enclave must be available (Touch ID: \(state))")
+  }
+  let retry = retryCommand(path: path, label: label)
+  var generated: Data?
+  if options["--reuse-existing"] == nil {
+    do {
+      try requireNewKeyFile(path)
+      generated = try generateLocalKey(at: path, domainState: domainState, requirePrivateParent: true)
+    } catch ApproverError.keyFileExists(let reason) {
+      throw ApproverError.keyFileExists("\(reason)\nTo reuse this key: \(retry)")
+    }
+  }
+  do {
+    let spkiDer = try verifiedLocalSPKI(at: path, domainState: domainState)
+    if let generated, generated != spkiDer {
+      throw ApproverError.keyMismatch("local key differs from the newly generated key")
+    }
+    try enrollPublicKey(spkiDer: spkiDer, user: user, path: path, label: label, json: options["--json"] != nil)
+  } catch {
+    throw ApproverError.io("\(error)\nLocal key left untouched. Retry with: \(retry)")
+  }
 }
 
 func runInfo(keyFilePath: String) throws {
@@ -1071,26 +1595,33 @@ func runApprove(keyFilePath: String) throws -> Never {
 
 let usageText = """
 Usage:
+  latch-se-approver enroll [--key-file <path>] [--label <label>] [--reuse-existing] [--json]
   latch-se-approver keygen  --key-file <path> --label <label>
   latch-se-approver info    --key-file <path>
   latch-se-approver approve --key-file <path>
 """
 
-func parseOptions(_ args: ArraySlice<String>, allowed: Set<String>) throws -> [String: String] {
+func parseOptions(
+  _ args: ArraySlice<String>, allowed: Set<String>, flags: Set<String> = []
+) throws -> [String: String] {
   var result: [String: String] = [:]
   var index = args.startIndex
   while index < args.endIndex {
     let token = args[index]
     let name: String
     let value: String
-    if let eqIndex = token.firstIndex(of: "="), token.hasPrefix("--") {
+    if flags.contains(token) {
+      name = token
+      value = ""
+      index = args.index(after: index)
+    } else if let eqIndex = token.firstIndex(of: "="), token.hasPrefix("--") {
       name = String(token[..<eqIndex])
       value = String(token[token.index(after: eqIndex)...])
       index = args.index(after: index)
     } else if token.hasPrefix("--") {
       name = token
       let valueIndex = args.index(after: index)
-      guard valueIndex < args.endIndex else {
+      guard valueIndex < args.endIndex, flags.isEmpty || !args[valueIndex].hasPrefix("--") else {
         throw ApproverError.usage("missing value for \(name)\n\(usageText)")
       }
       value = args[valueIndex]
@@ -1099,7 +1630,7 @@ func parseOptions(_ args: ArraySlice<String>, allowed: Set<String>) throws -> [S
       throw ApproverError.usage("unexpected argument: \(token)\n\(usageText)")
     }
 
-    guard allowed.contains(name) else {
+    guard allowed.contains(name) || flags.contains(token) else {
       throw ApproverError.usage("unknown option: \(name)\n\(usageText)")
     }
     guard result[name] == nil else {
@@ -1122,6 +1653,15 @@ func runCLI() throws {
   switch command {
   case "-h", "--help", "help":
     try writeAll(fd: STDOUT_FILENO, data: Data((usageText + "\n").utf8))
+  case "enroll":
+    let opts = try parseOptions(rest, allowed: ["--key-file", "--label"], flags: ["--reuse-existing", "--json"])
+    try runEnroll(options: opts)
+  case "install-public-key":
+    let opts = try parseOptions(rest, allowed: ["--expected-user", "--expected-key-id"])
+    guard let user = opts["--expected-user"], let id = opts["--expected-key-id"] else {
+      throw ApproverError.usage("install-public-key requires --expected-user and --expected-key-id")
+    }
+    try runInstallPublicKey(expectedUser: user, expectedKeyId: id)
   case "keygen":
     let opts = try parseOptions(rest, allowed: ["--key-file", "--label"])
     guard let keyFile = opts["--key-file"], let label = opts["--label"] else {
@@ -1146,7 +1686,11 @@ func runCLI() throws {
 }
 
 do {
+  #if LATCH_SE_TEST
+  try runEnrollmentTests()
+  #else
   try runCLI()
+  #endif
 } catch let error as ApproverError {
   writeStderr("error: \(error.description)")
   exit(error.exitCode)

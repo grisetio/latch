@@ -309,6 +309,60 @@ fn validate_target_name(name: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
+pub fn validate_ssh_destination(host: &str) -> Result<(), DaemonError> {
+    if host.is_empty() {
+        return Err(DaemonError::Config(
+            "ssh destination must not be empty".to_owned(),
+        ));
+    }
+    if host.starts_with('-') {
+        return Err(DaemonError::Config(format!(
+            "ssh destination `{host}` must not start with `-`"
+        )));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(DaemonError::Config(format!(
+            "ssh destination `{host}` must not contain whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_fleet_target_name(name: &str) -> Result<(), DaemonError> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(DaemonError::Config(format!(
+            "fleet target name `{name}` must be non-empty and match [A-Za-z0-9._-]+"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetTargetConfig {
+    pub name: String,
+    pub ssh_host: String,
+    pub capabilities: Vec<CapId>,
+    #[serde(default)]
+    pub remote_profile: Option<String>,
+    #[serde(default)]
+    pub remote_admin_socket: Option<String>,
+    #[serde(default)]
+    pub remote_latch_bin: Option<String>,
+    #[serde(default = "default_true")]
+    pub prune: bool,
+    #[serde(default)]
+    pub allow_shared_items: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonConfig {
     #[serde(default = "default_config_version")]
@@ -328,6 +382,178 @@ pub struct DaemonConfig {
     pub capabilities: Vec<CapabilityConfig>,
     #[serde(default)]
     pub alias_providers: Vec<AliasProviderConfig>,
+    #[serde(default)]
+    pub scoped_listeners: Vec<ScopedListenerConfig>,
+    #[serde(default)]
+    pub fleet_targets: Vec<FleetTargetConfig>,
+}
+
+pub const MAX_SCOPED_LISTENER_NAME_LEN: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedListenerConfig {
+    pub name: String,
+    pub agent_socket: PathBuf,
+    #[serde(default)]
+    pub agent_socket_group: Option<String>,
+    #[serde(default)]
+    pub agent_socket_mode: Option<u32>,
+    #[serde(default)]
+    pub allowed_uids: Vec<u32>,
+    pub capabilities: Vec<CapId>,
+    #[serde(default)]
+    pub allow_signed_approval: bool,
+    #[serde(default)]
+    pub allow_exec: bool,
+    #[serde(default)]
+    pub reverse_proxy_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub reverse_proxy_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub advertised_reverse_proxy_addr: Option<SocketAddr>,
+    #[serde(default)]
+    pub ssh_agent_socket: Option<PathBuf>,
+}
+
+impl ScopedListenerConfig {
+    pub fn socket_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.agent_socket)
+            .chain(&self.reverse_proxy_socket)
+            .chain(&self.ssh_agent_socket)
+    }
+
+    pub fn same_bindings(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.agent_socket == other.agent_socket
+            && self.agent_socket_group == other.agent_socket_group
+            && self.agent_socket_mode == other.agent_socket_mode
+            && self.reverse_proxy_addr == other.reverse_proxy_addr
+            && self.reverse_proxy_socket == other.reverse_proxy_socket
+            && self.advertised_reverse_proxy_addr == other.advertised_reverse_proxy_addr
+            && self.ssh_agent_socket == other.ssh_agent_socket
+    }
+
+    fn validate_name(&self) -> Result<(), DaemonError> {
+        let name = &self.name;
+        if name.is_empty()
+            || name.len() > MAX_SCOPED_LISTENER_NAME_LEN
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(DaemonError::Config(format!(
+                "scoped listener name `{name}` must be 1..={MAX_SCOPED_LISTENER_NAME_LEN} characters of [A-Za-z0-9._-]"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_capability(&self, cap: &CapabilityConfig) -> Result<(), DaemonError> {
+        let name = &self.name;
+        let id = &cap.id;
+        let fail = |reason: String| {
+            Err(DaemonError::Config(format!(
+                "scoped listener `{name}` capability `{id}`: {reason}"
+            )))
+        };
+        match cap.approval_tier {
+            ApprovalTier::Deny => return fail("deny-tier capabilities cannot be scoped".into()),
+            ApprovalTier::SignedApproval if !self.allow_signed_approval => {
+                return fail(
+                    "signed_approval capabilities require `allow_signed_approval = true`".into(),
+                );
+            }
+            ApprovalTier::SignedApproval | ApprovalTier::Auto => {}
+        }
+        match cap.verb {
+            CapVerb::Http => {
+                if self.reverse_proxy_addr.is_none() && self.reverse_proxy_socket.is_none() {
+                    return fail(
+                        "http capabilities require `reverse_proxy_addr` or `reverse_proxy_socket`"
+                            .into(),
+                    );
+                }
+            }
+            CapVerb::Exec => {
+                if !self.allow_exec {
+                    return fail(
+                        "exec capabilities deliver plaintext secrets to the scoped client; set `allow_exec = true` to permit plaintext exec secret delivery over this listener".into(),
+                    );
+                }
+            }
+            CapVerb::Ssh => {
+                if self.ssh_agent_socket.is_none() {
+                    return fail("ssh capabilities require `ssh_agent_socket`".into());
+                }
+                if let Some(bad) = cap
+                    .ssh_allowed_host_keys_b64
+                    .iter()
+                    .find(|b| decode_ssh_host_key(b).is_none())
+                {
+                    return fail(format!("malformed ssh_allowed_host_keys_b64 entry `{bad}`"));
+                }
+            }
+            CapVerb::BrowserFill
+            | CapVerb::Discover
+            | CapVerb::BrowserPasskey
+            | CapVerb::BrowserCapture
+            | CapVerb::BrowserSession
+            | CapVerb::Generate
+            | CapVerb::Reveal => {
+                return fail(format!(
+                    "verb `{}` cannot be served on a scoped listener",
+                    cap.verb.as_str()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_proxy(&self) -> Result<(), DaemonError> {
+        let name = &self.name;
+        let fail = |reason: &str| {
+            Err(DaemonError::Config(format!(
+                "scoped listener `{name}`: {reason}"
+            )))
+        };
+        if self.reverse_proxy_addr.is_some() && self.reverse_proxy_socket.is_some() {
+            return fail("`reverse_proxy_addr` and `reverse_proxy_socket` are mutually exclusive");
+        }
+        if self
+            .reverse_proxy_addr
+            .is_some_and(|addr| !addr.ip().is_loopback())
+        {
+            return fail("`reverse_proxy_addr` must be a loopback address");
+        }
+        if let Some(addr) = self.advertised_reverse_proxy_addr {
+            if !addr.ip().is_loopback() || addr.port() == 0 {
+                return fail(
+                    "`advertised_reverse_proxy_addr` must be a loopback address with a nonzero port",
+                );
+            }
+            if self.reverse_proxy_addr.is_none() && self.reverse_proxy_socket.is_none() {
+                return fail("`advertised_reverse_proxy_addr` requires a reverse proxy listener");
+            }
+        }
+        if self.reverse_proxy_socket.is_some() && self.advertised_reverse_proxy_addr.is_none() {
+            return fail("`reverse_proxy_socket` requires `advertised_reverse_proxy_addr`");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn decode_ssh_host_key(raw: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .ok()
+        .or_else(|| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(raw)
+                .ok()
+        })
+        .filter(|blob| !blob.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +561,17 @@ pub struct DaemonConfig {
 pub enum UnsealMode {
     Passphrase,
     AgeSe,
+    Ephemeral,
+}
+
+impl UnsealMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passphrase => "passphrase",
+            Self::AgeSe => "age_se",
+            Self::Ephemeral => "ephemeral",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -983,6 +1220,20 @@ impl DaemonConfig {
                 "daemon.unseal_mode = \"age_se\" requires both age_se_identity_path and sealed_master_key_path".into(),
             ));
         }
+        if self.daemon.unseal_mode == Some(UnsealMode::Ephemeral) {
+            if self.effective_vault_backend() != VaultBackend::Local {
+                return Err(DaemonError::Config(
+                    "daemon.unseal_mode = \"ephemeral\" requires local vault backend".into(),
+                ));
+            }
+            if self.daemon.age_se_identity_path.is_some()
+                || self.daemon.sealed_master_key_path.is_some()
+            {
+                return Err(DaemonError::Config(
+                    "daemon.unseal_mode = \"ephemeral\" cannot be combined with age_se_identity_path or sealed_master_key_path".into(),
+                ));
+            }
+        }
         let mut vault_ids = HashSet::new();
         let mut has_default = false;
         let mut has_bitwarden = false;
@@ -1136,7 +1387,155 @@ impl DaemonConfig {
         }
         self.capabilities
             .iter()
-            .try_for_each(CapabilityConfig::validate)
+            .try_for_each(CapabilityConfig::validate)?;
+        self.validate_scoped_listeners()?;
+        self.validate_fleet_targets()
+    }
+
+    fn validate_scoped_listeners(&self) -> Result<(), DaemonError> {
+        let mut names = HashSet::new();
+        let daemon = &self.daemon;
+        let mut paths: HashSet<&Path> = std::iter::once(&daemon.agent_socket)
+            .chain(std::iter::once(&daemon.admin_socket))
+            .chain(&daemon.browser_socket)
+            .chain(&daemon.ssh_agent_socket)
+            .map(PathBuf::as_path)
+            .collect();
+        let mut addrs: HashSet<SocketAddr> = daemon
+            .reverse_proxy_addr
+            .into_iter()
+            .chain(daemon.forward_proxy_addr)
+            .filter(|addr| addr.port() != 0)
+            .collect();
+        let admin_parent = daemon.admin_socket.parent();
+        for scope in &self.scoped_listeners {
+            scope.validate_name()?;
+            if !names.insert(scope.name.as_str()) {
+                return Err(DaemonError::Config(format!(
+                    "duplicate scoped listener name `{}`",
+                    scope.name
+                )));
+            }
+            if scope.capabilities.is_empty() {
+                return Err(DaemonError::Config(format!(
+                    "scoped listener `{}` requires a non-empty capabilities allowlist",
+                    scope.name
+                )));
+            }
+            scope.validate_proxy()?;
+            let mut seen = HashSet::new();
+            for id in &scope.capabilities {
+                if !seen.insert(id) {
+                    return Err(DaemonError::Config(format!(
+                        "scoped listener `{}` lists capability `{id}` twice",
+                        scope.name
+                    )));
+                }
+                let cap = self
+                    .capabilities
+                    .iter()
+                    .find(|c| c.id == id.as_str())
+                    .ok_or_else(|| {
+                        DaemonError::Config(format!(
+                            "scoped listener `{}` references unknown capability `{id}`",
+                            scope.name
+                        ))
+                    })?;
+                scope.validate_capability(cap)?;
+            }
+            for path in scope.socket_paths() {
+                if !paths.insert(path.as_path()) {
+                    return Err(DaemonError::Config(format!(
+                        "scoped listener `{}` socket `{}` collides with another socket",
+                        scope.name,
+                        path.display()
+                    )));
+                }
+                if path.parent() == admin_parent {
+                    return Err(DaemonError::Config(format!(
+                        "scoped listener `{}` socket `{}` must not share the admin socket directory",
+                        scope.name,
+                        path.display()
+                    )));
+                }
+            }
+            if let Some(addr) = scope.reverse_proxy_addr.filter(|addr| addr.port() != 0)
+                && !addrs.insert(addr)
+            {
+                return Err(DaemonError::Config(format!(
+                    "scoped listener `{}` reverse_proxy_addr {addr} collides with another proxy",
+                    scope.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scoped_listener(&self, name: &str) -> Option<&ScopedListenerConfig> {
+        self.scoped_listeners.iter().find(|s| s.name == name)
+    }
+
+    fn validate_fleet_targets(&self) -> Result<(), DaemonError> {
+        let mut fleet_names = HashSet::new();
+        for target in &self.fleet_targets {
+            validate_fleet_target_name(&target.name)?;
+            if !fleet_names.insert(target.name.as_str()) {
+                return Err(DaemonError::Config(format!(
+                    "duplicate fleet target name `{}`",
+                    target.name
+                )));
+            }
+            validate_ssh_destination(&target.ssh_host)?;
+            if let Some(profile) = &target.remote_profile {
+                validate_profile_name(profile)?;
+            }
+            if let Some(sock) = &target.remote_admin_socket {
+                validate_no_control_chars(
+                    &format!("fleet_targets.{}.remote_admin_socket", target.name),
+                    sock,
+                )?;
+            }
+            if let Some(bin) = &target.remote_latch_bin {
+                validate_no_control_chars(
+                    &format!("fleet_targets.{}.remote_latch_bin", target.name),
+                    bin,
+                )?;
+            }
+            if target.capabilities.is_empty() {
+                return Err(DaemonError::Config(format!(
+                    "fleet target `{}` must list at least one capability",
+                    target.name
+                )));
+            }
+            let mut target_caps = HashSet::new();
+            for cap_id in &target.capabilities {
+                if !target_caps.insert(cap_id.as_str()) {
+                    return Err(DaemonError::Config(format!(
+                        "fleet target `{}` lists duplicate capability `{cap_id}`",
+                        target.name
+                    )));
+                }
+                let Some(cap) = self.capabilities.iter().find(|c| c.id == cap_id.as_str()) else {
+                    return Err(DaemonError::Config(format!(
+                        "fleet target `{}` references unknown capability `{cap_id}`",
+                        target.name
+                    )));
+                };
+                if !matches!(cap.verb, CapVerb::Http | CapVerb::Exec | CapVerb::Ssh) {
+                    return Err(DaemonError::Config(format!(
+                        "fleet target `{}` capability `{cap_id}` has ineligible verb `{}`",
+                        target.name, cap.verb
+                    )));
+                }
+                if cap.approval_tier == ApprovalTier::Deny {
+                    return Err(DaemonError::Config(format!(
+                        "fleet target `{}` capability `{cap_id}` is denied by policy",
+                        target.name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn effective_approvers(&self) -> Vec<ApproverConfig> {
@@ -1580,6 +1979,221 @@ capture_save_approval_tier = "deny""#,
             format!("{base}allowed_folder_ids = \"folder-latch\"\n"),
         )?;
         assert!(DaemonConfig::load_from_path(&path).is_err());
+        Ok(())
+    }
+
+    const SCOPED_CAPS: &str = r#"
+[[capabilities]]
+id = "tool.exec"
+verb = "exec"
+approval_tier = "auto"
+env_var = "TOOL_TOKEN"
+
+[[capabilities]]
+id = "ssh.key"
+verb = "ssh"
+approval_tier = "auto"
+ssh_allowed_host_keys_b64 = ["AAAAC3NzaC1lZDI1NTE5"]
+
+[[capabilities]]
+id = "ssh.bad"
+verb = "ssh"
+approval_tier = "auto"
+ssh_allowed_host_keys_b64 = ["not base64!"]
+
+[[capabilities]]
+id = "api.signed"
+verb = "http"
+approval_tier = "signed_approval"
+host = "signed.example"
+
+[[capabilities]]
+id = "api.deny"
+verb = "http"
+approval_tier = "deny"
+host = "deny.example"
+
+[[capabilities]]
+id = "web.fill"
+verb = "browser_fill"
+approval_tier = "auto"
+"#;
+
+    const VM: &str = r#"name = "vm-1"
+agent_socket = "/tmp/latch-vm/agent.sock"
+reverse_proxy_addr = "127.0.0.1:0"
+"#;
+
+    fn scoped(listeners: &[String]) -> Result<DaemonConfig, DaemonError> {
+        let mut raw = format!("{DAEMON_TOML}{SCOPED_CAPS}");
+        for listener in listeners {
+            raw.push_str("\n[[scoped_listeners]]\n");
+            raw.push_str(listener);
+        }
+        DaemonConfig::load_from_str(&raw)
+    }
+
+    fn vm(extra: &str) -> String {
+        format!("{VM}{extra}\n")
+    }
+
+    fn scoped_err(listeners: &[String]) -> String {
+        match scoped(listeners) {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn scoped_listener_config_parses_and_requires_explicit_safe_allowlists() -> TestResult {
+        let cfg = scoped(&[vm(r#"capabilities = ["sparks.b3d"]"#)])?;
+        let listener = cfg.scoped_listener("vm-1").ok_or("listener")?;
+        assert!(!listener.allow_exec && !listener.allow_signed_approval);
+        assert!(listener.allowed_uids.is_empty());
+        assert!(
+            DaemonConfig::load_from_str(DAEMON_TOML)?
+                .scoped_listeners
+                .is_empty()
+        );
+
+        for bad in [
+            r#"capabilities = []"#,
+            r#"capabilities = ["sparks.b3d", "sparks.b3d"]"#,
+            r#"capabilities = ["missing.cap"]"#,
+            r#"capabilities = ["api.deny"]"#,
+            r#"capabilities = ["web.fill"]"#,
+            r#"capabilities = ["api.signed"]"#,
+            r#"capabilities = ["ssh.key"]"#,
+            "capabilities = [\"ssh.bad\"]\nssh_agent_socket = \"/tmp/latch-vm/ssh.sock\"",
+            "capabilities = [\"sparks.b3d\"]\nunknown_field = true",
+        ] {
+            assert!(scoped(&[vm(bad)]).is_err(), "{bad}");
+        }
+        let exec = scoped_err(&[vm(r#"capabilities = ["tool.exec"]"#)]);
+        assert!(exec.contains("allow_exec = true"), "{exec}");
+        scoped(&[vm("capabilities = [\"tool.exec\"]\nallow_exec = true")])?;
+        scoped(&[vm(
+            "capabilities = [\"api.signed\"]\nallow_signed_approval = true",
+        )])?;
+        scoped(&[vm(
+            "capabilities = [\"ssh.key\"]\nssh_agent_socket = \"/tmp/latch-vm/ssh.sock\"",
+        )])?;
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_listener_names_proxies_and_bindings_are_validated() -> TestResult {
+        let caps = r#"capabilities = ["sparks.b3d"]"#;
+        for name in ["", "bad:name", "has space", &"x".repeat(65)] {
+            let listener = format!(
+                "name = \"{name}\"\nagent_socket = \"/tmp/latch-vm/a.sock\"\nreverse_proxy_addr = \"127.0.0.1:0\"\n{caps}\n"
+            );
+            assert!(scoped(&[listener]).is_err(), "{name:?}");
+        }
+        let second = |extra: &str| {
+            format!(
+                "name = \"vm-2\"\nagent_socket = \"/tmp/latch-vm2/agent.sock\"\n{caps}\n{extra}\n"
+            )
+        };
+        assert!(scoped(&[vm(caps), vm(caps)]).is_err());
+        scoped(&[vm(caps), second("reverse_proxy_addr = \"127.0.0.1:0\"")])?;
+        let http_without_proxy =
+            format!("name = \"vm-2\"\nagent_socket = \"/tmp/latch-vm2/agent.sock\"\n{caps}\n");
+        assert!(scoped(&[http_without_proxy]).is_err());
+        for extra in [
+            "reverse_proxy_socket = \"/tmp/latch-vm2/proxy.sock\"\nreverse_proxy_addr = \"127.0.0.1:0\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"",
+            "reverse_proxy_addr = \"10.0.0.1:8080\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm2/proxy.sock\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm2/proxy.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:0\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm2/proxy.sock\"\nadvertised_reverse_proxy_addr = \"192.168.1.1:8080\"",
+            "reverse_proxy_socket = \"/tmp/latch-test/agent.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"",
+            "reverse_proxy_socket = \"/tmp/latch-vm/agent.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"",
+            "reverse_proxy_socket = \"/tmp/latch-test/vm-proxy.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"",
+            "reverse_proxy_addr = \"127.0.0.1:0\"\nssh_agent_socket = \"/tmp/latch-test/ssh.sock\"",
+        ] {
+            assert!(scoped(&[vm(caps), second(extra)]).is_err(), "{extra}");
+        }
+        scoped(&[
+            vm(caps),
+            second(
+                "reverse_proxy_socket = \"/tmp/latch-vm2/proxy.sock\"\nadvertised_reverse_proxy_addr = \"127.0.0.1:8080\"",
+            ),
+        ])?;
+        let fixed = "reverse_proxy_addr = \"127.0.0.1:9000\"";
+        let first = format!(
+            "name = \"vm-1\"\nagent_socket = \"/tmp/latch-vm/agent.sock\"\n{caps}\n{fixed}\n"
+        );
+        assert!(scoped(&[first.clone(), second(fixed)]).is_err());
+        scoped(&[first, second("reverse_proxy_addr = \"127.0.0.1:9001\"")])?;
+        let collides_primary = DAEMON_TOML.replace(
+            "reverse_proxy_addr = \"127.0.0.1:0\"",
+            "reverse_proxy_addr = \"127.0.0.1:9002\"",
+        );
+        assert!(
+            DaemonConfig::load_from_str(&format!(
+                "{collides_primary}\n[[scoped_listeners]]\nname = \"vm-1\"\nagent_socket = \"/tmp/latch-vm/agent.sock\"\nreverse_proxy_addr = \"127.0.0.1:9002\"\n{caps}\n"
+            ))
+            .is_err()
+        );
+        let a = scoped(&[vm(caps)])?;
+        let b = scoped(&[vm("capabilities = [\"tool.exec\"]\nallow_exec = true")])?;
+        let (a, b) = (
+            a.scoped_listener("vm-1").ok_or("a")?,
+            b.scoped_listener("vm-1").ok_or("b")?,
+        );
+        assert!(a.same_bindings(b));
+        let mut moved = a.clone();
+        moved.agent_socket = PathBuf::from("/tmp/latch-vm/other.sock");
+        assert!(!a.same_bindings(&moved));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_ephemeral_unseal_mode_and_fleet_targets() -> TestResult {
+        let ephemeral_local = DAEMON_TOML.replace(
+            "keys_dirs = [\"/tmp/latch-test/keys\"]",
+            "keys_dirs = [\"/tmp/latch-test/keys\"]\nunseal_mode = \"ephemeral\"",
+        );
+        let cfg = DaemonConfig::load_from_str(&ephemeral_local)?;
+        assert_eq!(cfg.daemon.unseal_mode, Some(UnsealMode::Ephemeral));
+
+        let ephemeral_bw = format!(
+            "{ephemeral_local}\n[bitwarden]\nbase_url = \"https://vault.example\"\ndevice_identifier = \"dev\"\n"
+        );
+        assert!(DaemonConfig::load_from_str(&ephemeral_bw).is_err());
+
+        let ephemeral_se = ephemeral_local.replace(
+            "unseal_mode = \"ephemeral\"",
+            "unseal_mode = \"ephemeral\"\nsealed_master_key_path = \"/tmp/sealed\"",
+        );
+        assert!(DaemonConfig::load_from_str(&ephemeral_se).is_err());
+
+        let with_fleet = format!(
+            "{DAEMON_TOML}\n[[fleet_targets]]\nname = \"worker-01.lan\"\nssh_host = \"ops@worker-01.lan\"\ncapabilities = [\"sparks.b3d\"]\n"
+        );
+        let cfg = DaemonConfig::load_from_str(&with_fleet)?;
+        assert_eq!(cfg.fleet_targets.len(), 1);
+        assert!(cfg.fleet_targets[0].prune);
+        assert!(!cfg.fleet_targets[0].allow_shared_items);
+
+        let bad_host = with_fleet.replace("ops@worker-01.lan", "-oProxyCommand=evil");
+        assert!(DaemonConfig::load_from_str(&bad_host).is_err());
+
+        let bad_cap = with_fleet.replace(
+            "capabilities = [\"sparks.b3d\"]",
+            "capabilities = [\"missing.cap\"]",
+        );
+        assert!(DaemonConfig::load_from_str(&bad_cap).is_err());
+
+        let browser_cap = format!(
+            "{DAEMON_TOML}\n[[capabilities]]\nid = \"site.login\"\nverb = \"browser_fill\"\napproval_tier = \"signed_approval\"\n\n[[fleet_targets]]\nname = \"worker\"\nssh_host = \"worker.lan\"\ncapabilities = [\"site.login\"]\n"
+        );
+        assert!(DaemonConfig::load_from_str(&browser_cap).is_err());
+
+        let deny_cap = format!(
+            "{DAEMON_TOML}\n[[capabilities]]\nid = \"blocked.api\"\nverb = \"http\"\napproval_tier = \"deny\"\nhost = \"blocked.example\"\n\n[[fleet_targets]]\nname = \"worker\"\nssh_host = \"worker.lan\"\ncapabilities = [\"blocked.api\"]\n"
+        );
+        assert!(DaemonConfig::load_from_str(&deny_cap).is_err());
         Ok(())
     }
 }

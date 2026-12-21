@@ -1368,6 +1368,8 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         }),
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: vec![
             cap_api,
             cap_mitm,
@@ -2379,6 +2381,8 @@ master_password = "leaked-in-nix-store"
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: vec![
             cap_t2_methods,
             cap_aws_pinned,
@@ -3514,6 +3518,8 @@ async fn reverse_proxy_slot_header_leases_and_private_ip_routes() -> TestResult 
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: vec![
             cap_hf,
             cap_b3d,

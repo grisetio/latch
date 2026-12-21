@@ -790,3 +790,125 @@ async fn revocation_during_body_upload_prevents_authorization() -> TestResult {
     proxy.shutdown().await;
     Ok(())
 }
+
+async fn duplex_request(
+    state: Arc<ProxySharedState>,
+    path: &str,
+    headers: Headers<'_>,
+) -> Result<(u16, String), Box<dyn std::error::Error>> {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(serve_reverse_connection(state, server));
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(client)).await?;
+    tokio::spawn(conn);
+    let mut req = Request::get(path);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = sender
+        .send_request(req.body(Full::new(Bytes::new()))?)
+        .await?;
+    let status = resp.status().as_u16();
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+#[tokio::test]
+async fn listener_scope_rejects_foreign_grants_and_caps_before_authorization() -> TestResult {
+    const SCOPED_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let upstream = spawn_echo_upstream().await?;
+    let route = bound_route("key.api", LEASE_KEY, upstream.port())?;
+    let mut primary_grant = grant();
+    primary_grant.placeholders.push(marker(&route, "key", KEY));
+    primary_grant
+        .reverse_routes
+        .insert("key".into(), route.clone());
+    let mut scoped_grant = primary_grant.clone();
+    scoped_grant.run_id = "scoped".into();
+    scoped_grant.session_id = "scope:vm-1:session".into();
+    scoped_grant.run_token_sha256 = Sha256::digest(SCOPED_TOKEN).into();
+    let mut routing = ProxyRoutingTable::default();
+    routing.reverse_routes.insert(
+        "plain".into(),
+        reverse_route(
+            "plain",
+            "key.api",
+            route.policy.clone(),
+            route.injection.clone(),
+            false,
+        )?,
+    );
+    let auth = TokenAuthorizer::new(vec![("key.api", LEASE_KEY)]);
+    let primary = shared_state(routing, loopback(), auth.clone())?;
+    primary.run_registry.register_run(primary_grant);
+    primary.run_registry.register_run(scoped_grant);
+    let allowed = Arc::new(RwLock::new(BTreeSet::from([CapId::new("key.api")?])));
+    let scoped = Arc::new(ProxySharedState {
+        run_registry: Arc::clone(&primary.run_registry),
+        routing: Arc::clone(&primary.routing),
+        secret_registry: Arc::new(RwLock::new(SecretRegistry::new())),
+        oauth_tokens: Arc::clone(&primary.oauth_tokens),
+        ssrf_policy: loopback(),
+        upstream_tls: Arc::clone(&primary.upstream_tls),
+        session_ca: Arc::clone(&primary.session_ca),
+        authorizer: auth.clone(),
+        oauth_capture_cb: None,
+        listener_scope: Some("vm-1".into()),
+        allowed_caps: Some(Arc::clone(&allowed)),
+    });
+    let headers = [("Host", "localhost"), ("x-api-key", KEY)];
+
+    let primary_path = format!("/_run/{TOKEN}/key/echo");
+    let scoped_path = format!("/_run/{SCOPED_TOKEN}/key/echo");
+    assert_eq!(
+        duplex_request(scoped.clone(), &primary_path, &headers)
+            .await?
+            .0,
+        403
+    );
+    assert_eq!(
+        duplex_request(primary.clone(), &scoped_path, &headers)
+            .await?
+            .0,
+        403
+    );
+    assert!(auth.seen().is_empty());
+
+    let (status, body) = duplex_request(scoped.clone(), &scoped_path, &headers).await?;
+    assert_eq!(status, 200, "{body}");
+    {
+        let seen = auth.seen.lock().map_err(|_| "poisoned")?;
+        let ctx = seen.last().ok_or("authorized")?;
+        assert_eq!(ctx.listener_scope.as_deref(), Some("vm-1"));
+        assert_eq!(ctx.session_id, "scope:vm-1:session");
+    }
+
+    let plain = [
+        ("Host", "localhost"),
+        ("x-api-key", "static-override-me"),
+        ("x-latch-lease", LEASE_KEY),
+        ("x-latch-session", "primary-victim"),
+    ];
+    duplex_request(scoped.clone(), "/plain/echo", &plain).await?;
+    {
+        let seen = auth.seen.lock().map_err(|_| "poisoned")?;
+        let ctx = seen.last().ok_or("authorized")?;
+        assert_eq!(ctx.session_id, "scope:vm-1:primary-victim");
+    }
+
+    allowed.write().map_err(|_| "poisoned")?.clear();
+    let before = auth.seen().len();
+    assert_eq!(
+        duplex_request(scoped.clone(), &scoped_path, &headers)
+            .await?
+            .0,
+        403
+    );
+    assert_eq!(
+        duplex_request(scoped.clone(), "/plain/echo", &plain)
+            .await?
+            .0,
+        403
+    );
+    assert_eq!(auth.seen().len(), before);
+    Ok(())
+}

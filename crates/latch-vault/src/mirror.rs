@@ -110,11 +110,10 @@ pub(crate) fn find_item(
     resolve_item_in_list(&items, query).cloned()
 }
 
-pub fn write_local_row(
-    store: &VaultStore,
+pub fn encode_local_row(
     store_vault: &str,
     item: &NeutralItem,
-) -> Result<(), VaultError> {
+) -> Result<(NeutralItemMetadata, SecretBytes), VaultError> {
     let meta = NeutralItemMetadata {
         item_id: item.item_id.clone(),
         vault_id: store_vault.to_owned(),
@@ -124,13 +123,20 @@ pub fn write_local_row(
         provider_meta_bytes: LOCAL_PROVIDER_META.to_vec(),
     };
     let payload = NeutralPayload::from_item(item);
-    let mut json = serde_json::to_vec(&payload)
+    let json = serde_json::to_vec(&payload)
         .map_err(|e| VaultError::InvalidItem(format!("cannot encode item: {e}")))?;
-    let written = store
-        .put_neutral_item(&meta, &json)
-        .map_err(VaultError::from);
-    json.zeroize();
-    written
+    Ok((meta, SecretBytes::new(json)))
+}
+
+pub fn write_local_row(
+    store: &VaultStore,
+    store_vault: &str,
+    item: &NeutralItem,
+) -> Result<(), VaultError> {
+    let (meta, json) = encode_local_row(store_vault, item)?;
+    store
+        .put_neutral_item(&meta, json.as_slice())
+        .map_err(VaultError::from)
 }
 
 pub(crate) fn write_local(

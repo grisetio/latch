@@ -16,7 +16,9 @@ pub use deadbolt::{
 pub use error::VaultError;
 pub use exec::{ExecProviderConfig, ExecVaultProvider};
 pub use local::LocalVaultProvider;
-pub use mirror::{LOCAL_PROVIDER_META, SharedVaultStore, decode_row, write_local_row};
+pub use mirror::{
+    LOCAL_PROVIDER_META, SharedVaultStore, decode_row, encode_local_row, write_local_row,
+};
 pub use model::{
     BROWSER_FILLABLE_FIELD, CreateItemRequest, ItemCandidate, LATCH_METADATA_FIELD_PREFIX,
     NeutralField, NeutralItem, NeutralItemMeta, NeutralLogin, NeutralPasskey, PasskeySignRequest,

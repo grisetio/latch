@@ -1,12 +1,13 @@
 use crate::DaemonError;
 use crate::config::DYNAMIC_BROWSER_PREFIX;
+use crate::scope::ListenerScope;
 use crate::state::{
     ApprovalPlane, DaemonState, GenerationCaller, LoginOptions, PendingResolution, RequestOutcome,
     origin_matcher,
 };
 use chrono::Utc;
 use latch_platform::{PeerIdentity, bind_unix_socket_secure, current_uid, peer_identity};
-use latch_policy::{AuditEvent, PolicyError};
+use latch_policy::{AuditEvent, LISTENER_SCOPE_PREFIX, PolicyError, thread_in_listener_scope};
 use latch_protocol::{
     AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, AgentEnvelope, AgentRequest,
     AgentResponse, AgentResponsePayload, BrowserRequest, CapVerb, DecisionCode, FillFailureCode,
@@ -21,11 +22,12 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use zeroize::{Zeroize as _, Zeroizing};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum SocketKind {
     Agent,
     Browser,
     Admin,
+    Scoped(Arc<ListenerScope>),
 }
 
 pub struct RunningSocket {
@@ -69,10 +71,11 @@ pub async fn start_socket(
                         Ok(p) => p,
                         Err(_) => continue,
                     };
-                    if !is_peer_allowed(kind, &peer, &state) {
+                    if !is_peer_allowed(&kind, &peer, &state) {
                         continue;
                     }
                     let st = Arc::clone(&state);
+                    let kind = kind.clone();
                     connections.spawn(async move {
                         let _ = serve_ndjson_connection(kind, stream, peer, st).await;
                     });
@@ -89,7 +92,51 @@ pub async fn start_socket(
     })
 }
 
-fn is_peer_allowed(kind: SocketKind, peer: &PeerIdentity, state: &DaemonState) -> bool {
+pub async fn start_reverse_proxy_socket(
+    path: PathBuf,
+    mode: u32,
+    group_gid: Option<u32>,
+    scope: Arc<ListenerScope>,
+    state: Arc<DaemonState>,
+    proxy: Arc<latch_proxy::ProxySharedState>,
+) -> Result<RunningSocket, DaemonError> {
+    let std_listener = bind_unix_socket_secure(&path, mode, group_gid)?;
+    let listener = UnixListener::from_std(std_listener)?;
+    let kind = SocketKind::Scoped(scope);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                accept_res = listener.accept() => {
+                    let Ok((stream, _addr)) = accept_res else {
+                        continue;
+                    };
+                    let Ok(peer) = peer_identity(&stream) else {
+                        continue;
+                    };
+                    if !is_peer_allowed(&kind, &peer, &state) {
+                        continue;
+                    }
+                    connections.spawn(latch_proxy::serve_reverse_connection(
+                        Arc::clone(&proxy),
+                        stream,
+                    ));
+                }
+            }
+        }
+        connections.shutdown().await;
+    });
+    Ok(RunningSocket {
+        path,
+        shutdown_tx: Some(shutdown_tx),
+        join,
+    })
+}
+
+fn is_peer_allowed(kind: &SocketKind, peer: &PeerIdentity, state: &DaemonState) -> bool {
     let Ok(cfg) = state.config.read() else {
         return false;
     };
@@ -98,6 +145,7 @@ fn is_peer_allowed(kind: SocketKind, peer: &PeerIdentity, state: &DaemonState) -
         SocketKind::Agent => &cfg.daemon.agent_allowed_uids,
         SocketKind::Browser => &cfg.daemon.browser_allowed_uids,
         SocketKind::Admin => &cfg.daemon.admin_allowed_uids,
+        SocketKind::Scoped(scope) => return scope.peer_allowed(peer, &cfg),
     };
     if allowlist.is_empty() {
         peer.uid == my_uid
@@ -157,8 +205,27 @@ async fn serve_ndjson_connection(
         if line.trim().is_empty() {
             continue;
         }
-        let reply_line = Zeroizing::new(match kind {
-            SocketKind::Agent => handle_agent_line(&line, &peer, &state, &mut control).await,
+        if matches!(&kind, SocketKind::Scoped(_)) && !is_peer_allowed(&kind, &peer, &state) {
+            let reply_id = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|v| v.get("id")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "err".to_owned());
+            let reply_line = forbidden_line(
+                reply_id,
+                format!(
+                    "caller uid {} is not permitted on this scoped listener",
+                    peer.uid
+                ),
+            );
+            let _ = write_half.write_all(reply_line.as_bytes()).await;
+            let _ = write_half.flush().await;
+            break;
+        }
+        let reply_line = Zeroizing::new(match &kind {
+            SocketKind::Agent => handle_agent_line(&line, &peer, &state, &mut control, None).await,
+            SocketKind::Scoped(scope) => {
+                handle_agent_line(&line, &peer, &state, &mut control, Some(scope)).await
+            }
             SocketKind::Browser => break,
             SocketKind::Admin => handle_admin_line(&line, &peer, &state).await,
         });
@@ -169,13 +236,174 @@ async fn serve_ndjson_connection(
     Ok(())
 }
 
+fn scoped_request_allowed(request: &AgentRequest) -> bool {
+    match request {
+        AgentRequest::Status
+        | AgentRequest::Catalog
+        | AgentRequest::LeaseStatus { .. }
+        | AgentRequest::SessionRevoke
+        | AgentRequest::RunBegin { .. }
+        | AgentRequest::RunClose { .. }
+        | AgentRequest::RunOpen { .. }
+        | AgentRequest::RequestApproval { .. }
+        | AgentRequest::WaitApproval { .. } => true,
+        AgentRequest::BrowserFill { .. }
+        | AgentRequest::ListOriginLogins { .. }
+        | AgentRequest::Reauth { .. }
+        | AgentRequest::ListVaultItems { .. }
+        | AgentRequest::InjectPrepare { .. }
+        | AgentRequest::CredentialHelper { .. }
+        | AgentRequest::CaptureList
+        | AgentRequest::CaptureDrop { .. }
+        | AgentRequest::CaptureSave { .. }
+        | AgentRequest::GenerateLogin { .. }
+        | AgentRequest::GenerateSecret { .. }
+        | AgentRequest::GenerateAlias { .. }
+        | AgentRequest::ListGenerateProviders => false,
+    }
+}
+
+fn scoped_static_rule(
+    state: &DaemonState,
+    scope: &ListenerScope,
+    cap_id: &latch_protocol::CapId,
+) -> Result<latch_policy::CatalogRule, String> {
+    let table = state
+        .cap_table
+        .lock()
+        .map_err(|_| "capability table unavailable".to_owned())?;
+    if table.is_dynamic_rule(cap_id) {
+        return Err(format!(
+            "dynamic capability `{cap_id}` is not served on scoped listeners"
+        ));
+    }
+    let rule = table
+        .get_rule(cap_id)
+        .filter(|_| scope.allows_cap(cap_id))
+        .ok_or_else(|| {
+            format!(
+                "capability `{cap_id}` is outside the `{}` listener scope",
+                scope.name
+            )
+        })?
+        .clone();
+    scope.permits_rule(&rule)?;
+    Ok(rule)
+}
+
+fn scoped_precheck(
+    state: &DaemonState,
+    scope: &ListenerScope,
+    request: &AgentRequest,
+) -> Result<(), String> {
+    match request {
+        AgentRequest::RunOpen {
+            vault_id,
+            cap_ids,
+            adhoc_routes,
+            mode,
+            env_refs,
+            capture_id,
+            item_id,
+            field,
+            ..
+        } => {
+            if !adhoc_routes.is_empty()
+                || !env_refs.is_empty()
+                || vault_id.is_some()
+                || capture_id.is_some()
+                || item_id.is_some()
+                || field.is_some()
+            {
+                return Err(
+                    "run_open on a scoped listener accepts only static capability ids".to_owned(),
+                );
+            }
+            if cap_ids.is_empty() {
+                return Err("run_open on a scoped listener requires cap_ids".to_owned());
+            }
+            for cap_id in cap_ids {
+                let rule = scoped_static_rule(state, scope, cap_id)?;
+                match rule.verb {
+                    CapVerb::Http => {
+                        let reverse_ready = state.config.read().is_ok_and(|cfg| {
+                            cfg.capabilities.iter().any(|cap| {
+                                cap.id == cap_id.as_str()
+                                    && cap.service_prefix.is_some()
+                                    && cap.base_url_env.is_some()
+                            })
+                        });
+                        if *mode == latch_protocol::HttpRunMode::ForwardProxy || !reverse_ready {
+                            return Err(format!(
+                                "capability `{cap_id}` requires the forward proxy, which scoped listeners do not serve"
+                            ));
+                        }
+                    }
+                    CapVerb::Exec => {}
+                    CapVerb::Ssh
+                    | CapVerb::Discover
+                    | CapVerb::BrowserFill
+                    | CapVerb::BrowserPasskey
+                    | CapVerb::BrowserCapture
+                    | CapVerb::BrowserSession
+                    | CapVerb::Generate
+                    | CapVerb::Reveal => {
+                        return Err(format!("capability `{cap_id}` cannot be opened as a run"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        AgentRequest::RequestApproval { cap_id, verb, .. } => {
+            let rule = scoped_static_rule(state, scope, cap_id)?;
+            if rule.verb != *verb || *verb == CapVerb::BrowserFill {
+                return Err(format!(
+                    "capability `{cap_id}` does not grant verb `{}`",
+                    verb.as_str()
+                ));
+            }
+            Ok(())
+        }
+        AgentRequest::Status
+        | AgentRequest::Catalog
+        | AgentRequest::LeaseStatus { .. }
+        | AgentRequest::SessionRevoke
+        | AgentRequest::RunBegin { .. }
+        | AgentRequest::RunClose { .. }
+        | AgentRequest::WaitApproval { .. } => Ok(()),
+        AgentRequest::BrowserFill { .. }
+        | AgentRequest::ListOriginLogins { .. }
+        | AgentRequest::Reauth { .. }
+        | AgentRequest::ListVaultItems { .. }
+        | AgentRequest::InjectPrepare { .. }
+        | AgentRequest::CredentialHelper { .. }
+        | AgentRequest::CaptureList
+        | AgentRequest::CaptureDrop { .. }
+        | AgentRequest::CaptureSave { .. }
+        | AgentRequest::GenerateLogin { .. }
+        | AgentRequest::GenerateSecret { .. }
+        | AgentRequest::GenerateAlias { .. }
+        | AgentRequest::ListGenerateProviders => {
+            Err("operation is not available on scoped listeners".to_owned())
+        }
+    }
+}
+
+fn forbidden_line(id: String, message: String) -> String {
+    encode_agent_response(&action_response(
+        id,
+        Err((DecisionCode::Forbidden, message)),
+    ))
+}
+
 async fn handle_agent_line(
     line: &str,
     peer: &PeerIdentity,
     state: &Arc<DaemonState>,
     control: &mut crate::state::access::Control<'_>,
+    scope: Option<&Arc<ListenerScope>>,
 ) -> String {
-    let env: AgentEnvelope = match decode_ndjson_line(line) {
+    let mut env: AgentEnvelope = match decode_ndjson_line(line) {
         Ok(e) => e,
         Err(e) => {
             let resp = AgentResponse {
@@ -190,8 +418,39 @@ async fn handle_agent_line(
         }
     };
 
+    match scope {
+        None if env.session_id.starts_with(LISTENER_SCOPE_PREFIX) => {
+            return forbidden_line(
+                env.id,
+                format!(
+                    "session ids beginning with `{LISTENER_SCOPE_PREFIX}` are reserved for scoped listeners"
+                ),
+            );
+        }
+        None => {}
+        Some(scope) => {
+            if !scoped_request_allowed(&env.request) {
+                return forbidden_line(
+                    env.id,
+                    format!(
+                        "operation is not available on scoped listener `{}`",
+                        scope.name
+                    ),
+                );
+            }
+            match scope.session(&env.session_id) {
+                Ok(qualified) => env.session_id = qualified,
+                Err(message) => return forbidden_line(env.id, message),
+            }
+            if let Err(message) = scoped_precheck(state, scope, &env.request) {
+                return forbidden_line(env.id, message);
+            }
+        }
+    }
+    let tainted = state.is_caller_tainted(peer)
+        || (scope.is_some() && state.is_session_tainted(&env.session_id));
     if env.v != 1
-        || (state.is_caller_tainted(peer)
+        || (tainted
             && !matches!(&env.request, AgentRequest::Status)
             && !matches!(&env.request, AgentRequest::RunClose { run_id } if control.owns(run_id, &env.session_id)))
     {
@@ -226,9 +485,10 @@ async fn handle_agent_line(
             });
             action_response(env.id, Ok(AgentResponsePayload::SessionRevoked { revoked }))
         }
-        AgentRequest::RunBegin { run_id } => {
-            action_response(env.id, control.begin(peer, &env.session_id, run_id))
-        }
+        AgentRequest::RunBegin { run_id } => action_response(
+            env.id,
+            control.begin(peer, &env.session_id, run_id, scope.is_some()),
+        ),
         AgentRequest::RunClose { run_id } => {
             action_response(env.id, control.close(&env.session_id, run_id))
         }
@@ -392,28 +652,47 @@ async fn handle_agent_line(
             request_id: None,
             message: None,
             payload: Some(AgentResponsePayload::Catalog {
-                entries: state.catalog(),
+                entries: state
+                    .catalog()
+                    .into_iter()
+                    .filter(|entry| scope.is_none_or(|scope| scope.allows_cap(&entry.id)))
+                    .collect(),
             }),
         },
         AgentRequest::Status => {
             let locked = state.is_locked();
-            let active_leases = state.active_leases().len();
-            let reverse_proxy_addr = state
-                .bound_reverse_addr
-                .read()
-                .ok()
-                .and_then(|g| g.map(|a| a.to_string()));
-            let forward_proxy_addr = state
-                .bound_forward_addr
-                .read()
-                .ok()
-                .and_then(|g| g.map(|a| a.to_string()));
-            let ssh_agent_socket = state.config.read().ok().and_then(|c| {
-                c.daemon
-                    .ssh_agent_socket
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-            });
+            let active_leases = visible_leases(state, scope).len();
+            let (reverse_proxy_addr, forward_proxy_addr, ssh_agent_socket, ca_cert_pem) =
+                match scope {
+                    Some(scope) => (
+                        scope.advertised_reverse_addr().map(|a| a.to_string()),
+                        None,
+                        scope
+                            .ssh_agent_socket
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
+                        None,
+                    ),
+                    None => (
+                        state
+                            .bound_reverse_addr
+                            .read()
+                            .ok()
+                            .and_then(|g| g.map(|a| a.to_string())),
+                        state
+                            .bound_forward_addr
+                            .read()
+                            .ok()
+                            .and_then(|g| g.map(|a| a.to_string())),
+                        state.config.read().ok().and_then(|c| {
+                            c.daemon
+                                .ssh_agent_socket
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                        }),
+                        Some(state.session_ca.ca_cert_pem().to_owned()),
+                    ),
+                };
             AgentResponse {
                 v: 1,
                 id: env.id,
@@ -427,7 +706,7 @@ async fn handle_agent_line(
                     reverse_proxy_addr,
                     forward_proxy_addr,
                     ssh_agent_socket,
-                    ca_cert_pem: Some(state.session_ca.ca_cert_pem().to_owned()),
+                    ca_cert_pem,
                 }),
             }
         }
@@ -545,7 +824,7 @@ async fn handle_agent_line(
                         request_id: None,
                         message: None,
                         payload: Some(AgentResponsePayload::LeaseGranted {
-                            lease,
+                            lease: present_lease(scope, lease),
                             lease_token: Some(lease_token),
                         }),
                     },
@@ -600,7 +879,13 @@ async fn handle_agent_line(
             request_id,
             timeout_secs,
         } => match state
-            .wait_for_approval(ApprovalPlane::Agent, peer.uid, &request_id, timeout_secs)
+            .wait_for_approval(
+                ApprovalPlane::Agent,
+                peer.uid,
+                scope.map(|scope| scope.name.as_str()),
+                &request_id,
+                timeout_secs,
+            )
             .await
         {
             PendingResolution::Approved { lease, lease_token } => AgentResponse {
@@ -609,7 +894,10 @@ async fn handle_agent_line(
                 code: DecisionCode::Ok,
                 request_id: Some(request_id),
                 message: None,
-                payload: Some(AgentResponsePayload::LeaseGranted { lease, lease_token }),
+                payload: Some(AgentResponsePayload::LeaseGranted {
+                    lease: present_lease(scope, lease),
+                    lease_token,
+                }),
             },
             PendingResolution::AdminApproved { .. } => AgentResponse {
                 v: 1,
@@ -637,10 +925,14 @@ async fn handle_agent_line(
             },
         },
         AgentRequest::LeaseStatus { lease_id } => {
-            let mut leases = state.active_leases();
+            let mut leases = visible_leases(state, scope);
             if let Some(lid) = lease_id {
                 leases.retain(|l| l.lease_id == lid);
             }
+            let leases = leases
+                .into_iter()
+                .map(|lease| present_lease(scope, lease))
+                .collect();
             AgentResponse {
                 v: 1,
                 id: env.id,
@@ -728,6 +1020,28 @@ async fn handle_agent_line(
     encode_agent_response(&resp)
 }
 
+fn visible_leases(
+    state: &DaemonState,
+    scope: Option<&Arc<ListenerScope>>,
+) -> Vec<latch_protocol::LeaseSummary> {
+    let mut leases = state.active_leases();
+    match scope {
+        Some(scope) => leases.retain(|lease| scope.visible_lease(lease)),
+        None => leases.retain(|lease| thread_in_listener_scope(&lease.thread_id, None)),
+    }
+    leases
+}
+
+fn present_lease(
+    scope: Option<&Arc<ListenerScope>>,
+    lease: latch_protocol::LeaseSummary,
+) -> latch_protocol::LeaseSummary {
+    match scope {
+        Some(scope) => scope.present_lease(lease),
+        None => lease,
+    }
+}
+
 fn action_response(
     id: String,
     result: Result<AgentResponsePayload, (DecisionCode, String)>,
@@ -794,11 +1108,45 @@ pub(crate) fn encode_browser_reply<T: serde::Serialize>(req_id: &str, response: 
     })
 }
 
+fn browser_request_identity(req: &BrowserRequest) -> (&str, Option<&str>) {
+    match req {
+        BrowserRequest::ListForOrigin(r) => (&r.id, Some(&r.session_id)),
+        BrowserRequest::ResolveFill(r) => (&r.id, Some(&r.session_id)),
+        BrowserRequest::SignPasskey(r) => (&r.id, Some(&r.session_id)),
+        BrowserRequest::CaptureCheck(r) => (&r.id, Some(&r.session_id)),
+        BrowserRequest::CaptureSecret(r) => (&r.id, Some(&r.session_id)),
+        BrowserRequest::ReadDomainCookies(latch_protocol::CookieReadRequest { id, .. })
+        | BrowserRequest::HostHello(latch_protocol::BrowserHostHelloRequest { id, .. })
+        | BrowserRequest::LoginReport(latch_protocol::BrowserLoginReportRequest { id, .. }) => {
+            (id, None)
+        }
+    }
+}
+
 pub(crate) async fn handle_browser_line(
     req: BrowserRequest,
     peer: &PeerIdentity,
     state: &Arc<DaemonState>,
 ) -> String {
+    if let (id, Some(session)) = browser_request_identity(&req)
+        && session.starts_with(LISTENER_SCOPE_PREFIX)
+    {
+        let id = id.to_owned();
+        return encode_browser_reply(
+            &id,
+            &FillFailureResponse {
+                v: 1,
+                id: id.clone(),
+                ok: false,
+                code: FillFailureCode::Forbidden,
+                request_id: None,
+                message: format!(
+                    "session ids beginning with `{LISTENER_SCOPE_PREFIX}` are reserved for scoped listeners"
+                ),
+                candidates: Vec::new(),
+            },
+        );
+    }
     match req {
         BrowserRequest::ListForOrigin(r) => match state.browser_list_for_origin(&r).await {
             Ok(resp) => encode_browser_reply(&r.id, &resp),
@@ -1303,7 +1651,19 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
         } if expected_action.requires_daemon_target() => err_admin(
             env.id,
             DecisionCode::Denied,
-            "use AdminRequest::VaultDelete for this action".into(),
+            match expected_action {
+                latch_protocol::DestructiveAction::PropagateSlice => {
+                    "use AdminRequest::PropagateSlice for this action".into()
+                }
+                latch_protocol::DestructiveAction::TrashVaultItem
+                | latch_protocol::DestructiveAction::PurgeVaultItem
+                | latch_protocol::DestructiveAction::DestroyProfile
+                | latch_protocol::DestructiveAction::PurgeBackups
+                | latch_protocol::DestructiveAction::PruneBackups
+                | latch_protocol::DestructiveAction::HandoverExport => {
+                    "use AdminRequest::VaultDelete for this action".into()
+                }
+            },
         ),
         AdminRequest::ConsumeAdminApproval {
             approval_token,
@@ -1366,6 +1726,119 @@ async fn handle_admin_line(line: &str, peer: &PeerIdentity, state: &Arc<DaemonSt
                         bytes_written,
                     },
                 )
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::SliceRequirements => match state.slice_requirements() {
+            Ok(payload) => {
+                ok_admin_payload(env.id, "fleet slice requirements", BTreeMap::new(), payload)
+            }
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::BeginSliceReceive { ttl_secs } => match state.begin_slice_receive(ttl_secs) {
+            Ok(payload) => ok_admin_payload(
+                env.id,
+                "fleet receive session prepared",
+                BTreeMap::new(),
+                payload,
+            ),
+            Err((code, msg)) => err_admin(env.id, code, msg),
+        },
+        AdminRequest::PropagateSlice {
+            target_host,
+            target_name,
+            remote_profile,
+            receive_id,
+            recipient_pubkey_b64,
+            cap_ids,
+            prune,
+            allow_shared_items,
+            output_path,
+            dry_run,
+            wait_secs,
+            request_id,
+            approval_token,
+        } => {
+            let req = crate::state::fleet::PropagateRequest {
+                target_host,
+                target_name,
+                remote_profile,
+                receive_id,
+                recipient_pubkey_b64,
+                cap_ids,
+                prune,
+                allow_shared_items,
+                output_path,
+                dry_run,
+                wait_secs,
+                request_id,
+                approval_token,
+            };
+            match state.propagate_slice(peer.uid, req).await {
+                Ok(AdminResponsePayload::PropagateSliceApprovalPending {
+                    request_id,
+                    receive_id,
+                    target,
+                    plan_digest,
+                    expires_at,
+                }) => {
+                    let mut details = BTreeMap::new();
+                    details.insert("request_id".to_owned(), serde_json::json!(request_id));
+                    details.insert("receive_id".to_owned(), serde_json::json!(receive_id));
+                    details.insert("expires_at".to_owned(), serde_json::json!(expires_at));
+                    details.insert("plan_digest".to_owned(), serde_json::json!(plan_digest));
+                    AdminResponse {
+                        v: 1,
+                        id: env.id,
+                        ok: true,
+                        code: DecisionCode::NeedsApproval,
+                        message: Some(state.approval_message(
+                            &request_id,
+                            &format!(
+                                "hardware approval required for `{}`",
+                                latch_protocol::DestructiveAction::PropagateSlice.cap_id_str()
+                            ),
+                        )),
+                        details,
+                        payload: Some(AdminResponsePayload::PropagateSliceApprovalPending {
+                            request_id,
+                            receive_id,
+                            target,
+                            plan_digest,
+                            expires_at,
+                        }),
+                    }
+                }
+                Ok(payload) => ok_admin_payload(
+                    env.id,
+                    if dry_run {
+                        "fleet propagation plan"
+                    } else {
+                        "fleet slice sealed"
+                    },
+                    BTreeMap::new(),
+                    payload,
+                ),
+                Err((code, msg)) => err_admin(env.id, code, msg),
+            }
+        }
+        AdminRequest::ImportSlice {
+            receive_id,
+            input_path,
+            prune,
+            allow_ephemeral_unseal,
+        } => match state
+            .import_slice(
+                peer.uid,
+                &receive_id,
+                Path::new(&input_path),
+                prune,
+                allow_ephemeral_unseal,
+            )
+            .await
+        {
+            Ok(payload) => {
+                ok_admin_payload(env.id, "fleet slice imported", BTreeMap::new(), payload)
             }
             Err((code, msg)) => err_admin(env.id, code, msg),
         },

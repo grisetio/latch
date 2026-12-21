@@ -929,6 +929,7 @@ pub enum DestructiveAction {
     HandoverExport,
     TrashVaultItem,
     PurgeVaultItem,
+    PropagateSlice,
 }
 
 impl DestructiveAction {
@@ -940,6 +941,7 @@ impl DestructiveAction {
             Self::HandoverExport => "latch.admin.handover_export",
             Self::TrashVaultItem => "latch.admin.vault_trash",
             Self::PurgeVaultItem => "latch.admin.vault_purge",
+            Self::PropagateSlice => "latch.admin.fleet_propagate",
         }
     }
 
@@ -951,23 +953,49 @@ impl DestructiveAction {
             Self::HandoverExport => "handover_export",
             Self::TrashVaultItem => "trash_vault_item",
             Self::PurgeVaultItem => "purge_vault_item",
+            Self::PropagateSlice => "propagate_slice",
         }
     }
 
     pub const fn requires_daemon_target(self) -> bool {
-        matches!(self, Self::TrashVaultItem | Self::PurgeVaultItem)
+        matches!(
+            self,
+            Self::TrashVaultItem | Self::PurgeVaultItem | Self::PropagateSlice
+        )
     }
 
     pub fn approval_methods(self) -> Vec<String> {
         match self {
             Self::TrashVaultItem => vec!["trash".to_owned()],
             Self::PurgeVaultItem => vec!["permanent_delete".to_owned()],
+            Self::PropagateSlice => vec!["PROPAGATE".to_owned()],
             Self::DestroyProfile
             | Self::PurgeBackups
             | Self::PruneBackups
             | Self::HandoverExport => Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceBindingInfo {
+    pub cap_id: CapId,
+    pub verb: CapVerb,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_item_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropagateSliceItemSummary {
+    pub vault_id: String,
+    pub item_id: String,
+    pub name: String,
+    pub capabilities: Vec<CapId>,
+    pub projected_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with_out_of_slice: Vec<CapId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1163,6 +1191,47 @@ pub enum AdminRequest {
         #[serde(default)]
         allow_classical_recipient: bool,
     },
+    SliceRequirements,
+    BeginSliceReceive {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    PropagateSlice {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receive_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient_pubkey_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cap_ids: Vec<CapId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prune: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_shared_items: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_token: Option<String>,
+    },
+    ImportSlice {
+        receive_id: String,
+        input_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prune: Option<bool>,
+        #[serde(default)]
+        allow_ephemeral_unseal: bool,
+    },
     Shutdown,
 }
 
@@ -1334,6 +1403,56 @@ impl fmt::Debug for AdminRequest {
                 .field("output_path", output_path)
                 .field("allow_classical_recipient", allow_classical_recipient)
                 .finish(),
+            Self::SliceRequirements => f.write_str("SliceRequirements"),
+            Self::BeginSliceReceive { ttl_secs } => f
+                .debug_struct("BeginSliceReceive")
+                .field("ttl_secs", ttl_secs)
+                .finish(),
+            Self::PropagateSlice {
+                target_host,
+                target_name,
+                remote_profile,
+                receive_id,
+                recipient_pubkey_b64,
+                cap_ids,
+                prune,
+                allow_shared_items,
+                output_path,
+                dry_run,
+                wait_secs,
+                request_id,
+                approval_token,
+            } => f
+                .debug_struct("PropagateSlice")
+                .field("target_host", target_host)
+                .field("target_name", target_name)
+                .field("remote_profile", remote_profile)
+                .field("receive_id", receive_id)
+                .field(
+                    "recipient_pubkey_len",
+                    &recipient_pubkey_b64.as_ref().map(String::len),
+                )
+                .field("cap_ids", cap_ids)
+                .field("prune", prune)
+                .field("allow_shared_items", allow_shared_items)
+                .field("output_path", output_path)
+                .field("dry_run", dry_run)
+                .field("wait_secs", wait_secs)
+                .field("request_id", request_id)
+                .field("has_approval_token", &approval_token.is_some())
+                .finish(),
+            Self::ImportSlice {
+                receive_id,
+                input_path,
+                prune,
+                allow_ephemeral_unseal,
+            } => f
+                .debug_struct("ImportSlice")
+                .field("receive_id", receive_id)
+                .field("input_path", input_path)
+                .field("prune", prune)
+                .field("allow_ephemeral_unseal", allow_ephemeral_unseal)
+                .finish(),
             Self::Shutdown => f.write_str("Shutdown"),
         }
     }
@@ -1381,6 +1500,61 @@ pub enum AdminResponsePayload {
         output_path: String,
         items_exported: usize,
         bytes_written: usize,
+    },
+    SliceRequirements {
+        host: String,
+        vault_backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unseal_mode: Option<String>,
+        locked: bool,
+        capabilities: Vec<CapId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bindings: Vec<SliceBindingInfo>,
+    },
+    SliceReceivePrepared {
+        host: String,
+        receive_id: String,
+        recipient_pubkey_b64: String,
+        recipient_fingerprint: String,
+        expires_at: i64,
+        vault_backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unseal_mode: Option<String>,
+        locked: bool,
+        capabilities: Vec<CapId>,
+    },
+    PropagateSliceDryRun {
+        target_host: String,
+        capabilities: Vec<CapId>,
+        items: Vec<PropagateSliceItemSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shared_warnings: Vec<String>,
+        plan_digest: String,
+        approval_target: String,
+    },
+    PropagateSliceApprovalPending {
+        request_id: String,
+        receive_id: String,
+        target: String,
+        plan_digest: String,
+        expires_at: i64,
+    },
+    PropagateSliceComplete {
+        target_host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_profile: Option<String>,
+        receive_id: String,
+        prune: bool,
+        capabilities: Vec<CapId>,
+        item_count: usize,
+        output_path: String,
+        plan_digest: String,
+    },
+    SliceImported {
+        imported: usize,
+        pruned: usize,
+        unsealed: bool,
+        active_capabilities: Vec<CapId>,
     },
 }
 
@@ -1455,6 +1629,105 @@ impl fmt::Debug for AdminResponsePayload {
                 .field("output_path", output_path)
                 .field("items_exported", items_exported)
                 .field("bytes_written", bytes_written)
+                .finish(),
+            Self::SliceRequirements {
+                host,
+                vault_backend,
+                unseal_mode,
+                locked,
+                capabilities,
+                bindings,
+            } => f
+                .debug_struct("SliceRequirements")
+                .field("host", host)
+                .field("vault_backend", vault_backend)
+                .field("unseal_mode", unseal_mode)
+                .field("locked", locked)
+                .field("capabilities", capabilities)
+                .field("bindings", bindings)
+                .finish(),
+            Self::SliceReceivePrepared {
+                host,
+                receive_id,
+                recipient_fingerprint,
+                expires_at,
+                vault_backend,
+                unseal_mode,
+                locked,
+                capabilities,
+                ..
+            } => f
+                .debug_struct("SliceReceivePrepared")
+                .field("host", host)
+                .field("receive_id", receive_id)
+                .field("recipient_fingerprint", recipient_fingerprint)
+                .field("expires_at", expires_at)
+                .field("vault_backend", vault_backend)
+                .field("unseal_mode", unseal_mode)
+                .field("locked", locked)
+                .field("capabilities", capabilities)
+                .finish(),
+            Self::PropagateSliceDryRun {
+                target_host,
+                capabilities,
+                items,
+                shared_warnings,
+                plan_digest,
+                approval_target,
+            } => f
+                .debug_struct("PropagateSliceDryRun")
+                .field("target_host", target_host)
+                .field("capabilities", capabilities)
+                .field("items", items)
+                .field("shared_warnings", shared_warnings)
+                .field("plan_digest", plan_digest)
+                .field("approval_target", approval_target)
+                .finish(),
+            Self::PropagateSliceApprovalPending {
+                request_id,
+                receive_id,
+                target,
+                plan_digest,
+                expires_at,
+            } => f
+                .debug_struct("PropagateSliceApprovalPending")
+                .field("request_id", request_id)
+                .field("receive_id", receive_id)
+                .field("target", target)
+                .field("plan_digest", plan_digest)
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::PropagateSliceComplete {
+                target_host,
+                remote_profile,
+                receive_id,
+                prune,
+                capabilities,
+                item_count,
+                output_path,
+                plan_digest,
+            } => f
+                .debug_struct("PropagateSliceComplete")
+                .field("target_host", target_host)
+                .field("remote_profile", remote_profile)
+                .field("receive_id", receive_id)
+                .field("prune", prune)
+                .field("capabilities", capabilities)
+                .field("item_count", item_count)
+                .field("output_path", output_path)
+                .field("plan_digest", plan_digest)
+                .finish(),
+            Self::SliceImported {
+                imported,
+                pruned,
+                unsealed,
+                active_capabilities,
+            } => f
+                .debug_struct("SliceImported")
+                .field("imported", imported)
+                .field("pruned", pruned)
+                .field("unsealed", unsealed)
+                .field("active_capabilities", active_capabilities)
                 .finish(),
         }
     }
@@ -2150,5 +2423,149 @@ mod tests {
         }
         let missing = r#"{"v":1,"id":"a-1","session_id":"sess-1","op":"inject_prepare","refs":[]}"#;
         assert!(decode_ndjson_line::<AgentEnvelope>(missing).is_err());
+    }
+
+    #[test]
+    fn fleet_admin_requests_and_payloads_roundtrip_and_redact() -> TestResult {
+        assert_eq!(
+            DestructiveAction::PropagateSlice.cap_id_str(),
+            "latch.admin.fleet_propagate"
+        );
+        assert_eq!(
+            DestructiveAction::PropagateSlice.as_str(),
+            "propagate_slice"
+        );
+        assert!(DestructiveAction::PropagateSlice.requires_daemon_target());
+        assert_eq!(
+            DestructiveAction::PropagateSlice.approval_methods(),
+            vec!["PROPAGATE".to_owned()]
+        );
+
+        let cap = CapId::new("github.read")?;
+        let requests = [
+            AdminRequest::SliceRequirements,
+            AdminRequest::BeginSliceReceive { ttl_secs: Some(90) },
+            AdminRequest::PropagateSlice {
+                target_host: Some("worker-01.lan".to_owned()),
+                target_name: Some("worker-01".to_owned()),
+                remote_profile: Some("personal".to_owned()),
+                receive_id: Some("rcv-1".to_owned()),
+                recipient_pubkey_b64: Some("AQID".to_owned()),
+                cap_ids: vec![cap.clone()],
+                prune: Some(true),
+                allow_shared_items: Some(false),
+                output_path: Some("/tmp/slice.latchfs1".to_owned()),
+                dry_run: false,
+                wait_secs: Some(60),
+                request_id: Some("r_1".to_owned()),
+                approval_token: Some("secret-approval-token".to_owned()),
+            },
+            AdminRequest::ImportSlice {
+                receive_id: "rcv-1".to_owned(),
+                input_path: "/tmp/slice.latchfs1".to_owned(),
+                prune: Some(true),
+                allow_ephemeral_unseal: true,
+            },
+        ];
+        for req in requests {
+            let env = AdminEnvelope {
+                v: 1,
+                id: "adm-fleet".to_owned(),
+                request: req,
+            };
+            let debug = format!("{env:?}");
+            assert!(!debug.contains("secret-approval-token"), "{debug}");
+            let line = encode_ndjson_line(&env)?;
+            assert_eq!(decode_ndjson_line::<AdminEnvelope>(&line)?, env);
+        }
+
+        let payloads = [
+            AdminResponsePayload::SliceRequirements {
+                host: "worker-01.lan".to_owned(),
+                vault_backend: "local".to_owned(),
+                unseal_mode: Some("ephemeral".to_owned()),
+                locked: true,
+                capabilities: vec![cap.clone()],
+                bindings: vec![SliceBindingInfo {
+                    cap_id: cap.clone(),
+                    verb: CapVerb::Http,
+                    vault_id: None,
+                    vault_item_id: Some("item-1".to_owned()),
+                }],
+            },
+            AdminResponsePayload::SliceReceivePrepared {
+                host: "worker-01.lan".to_owned(),
+                receive_id: "rcv-1".to_owned(),
+                recipient_pubkey_b64: "AQID".to_owned(),
+                recipient_fingerprint: "deadbeef".to_owned(),
+                expires_at: 1_765_670_400,
+                vault_backend: "local".to_owned(),
+                unseal_mode: Some("ephemeral".to_owned()),
+                locked: true,
+                capabilities: vec![cap.clone()],
+            },
+            AdminResponsePayload::PropagateSliceDryRun {
+                target_host: "worker-01.lan".to_owned(),
+                capabilities: vec![cap.clone()],
+                items: vec![PropagateSliceItemSummary {
+                    vault_id: "default".to_owned(),
+                    item_id: "item-1".to_owned(),
+                    name: "GitHub".to_owned(),
+                    capabilities: vec![cap.clone()],
+                    projected_fields: vec!["password".to_owned()],
+                    shared_with_out_of_slice: Vec::new(),
+                }],
+                shared_warnings: Vec::new(),
+                plan_digest: "0123456789abcdef".to_owned(),
+                approval_target: "fleet worker-01.lan: 1c/1i deadbeef [01234567]".to_owned(),
+            },
+            AdminResponsePayload::PropagateSliceApprovalPending {
+                request_id: "r_1".to_owned(),
+                receive_id: "rcv-1".to_owned(),
+                target: "fleet worker-01.lan: 1c/1i deadbeef [01234567]".to_owned(),
+                plan_digest: "0123456789abcdef".to_owned(),
+                expires_at: 1_765_670_400,
+            },
+            AdminResponsePayload::PropagateSliceComplete {
+                target_host: "worker-01.lan".to_owned(),
+                remote_profile: Some("worker".to_owned()),
+                receive_id: "rcv-1".to_owned(),
+                prune: true,
+                capabilities: vec![cap.clone()],
+                item_count: 1,
+                output_path: "/tmp/slice.latchfs1".to_owned(),
+                plan_digest: "0123456789abcdef".to_owned(),
+            },
+            AdminResponsePayload::PropagateSliceComplete {
+                target_host: "worker-01.lan".to_owned(),
+                remote_profile: None,
+                receive_id: "rcv-2".to_owned(),
+                prune: false,
+                capabilities: vec![cap.clone()],
+                item_count: 1,
+                output_path: "/tmp/slice-2.latchfs1".to_owned(),
+                plan_digest: "fedcba9876543210".to_owned(),
+            },
+            AdminResponsePayload::SliceImported {
+                imported: 1,
+                pruned: 0,
+                unsealed: true,
+                active_capabilities: vec![cap],
+            },
+        ];
+        for payload in payloads {
+            let resp = AdminResponse {
+                v: 1,
+                id: "adm-fleet".to_owned(),
+                ok: true,
+                code: DecisionCode::Ok,
+                message: None,
+                details: BTreeMap::new(),
+                payload: Some(payload),
+            };
+            let line = encode_ndjson_line(&resp)?;
+            assert_eq!(decode_ndjson_line::<AdminResponse>(&line)?, resp);
+        }
+        Ok(())
     }
 }

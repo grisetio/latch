@@ -3,20 +3,23 @@ mod browser;
 pub mod config;
 pub mod daemon;
 pub mod elevation;
+pub mod scope;
 pub mod sockets;
 pub mod state;
 
 pub use config::{
     AliasProviderConfig, AliasProviderKind, ApproverConfig, BackupConfig, BackupKeyMode,
     BackupTargetConfig, BitwardenConfig, CapabilityConfig, DaemonConfig, DaemonSection,
-    StarterApprover, StarterSpec, StarterUnseal, StarterVault, UnsealMode, VaultBackend,
-    VaultConfig, VaultProviderConfig, canonicalize_handover_output_path, default_runtime_dir,
-    format_handover_export_target, validate_age_recipient, validate_pq_age_recipient,
-    validate_profile_name, verify_age_pq_only_header,
+    FleetTargetConfig, ScopedListenerConfig, StarterApprover, StarterSpec, StarterUnseal,
+    StarterVault, UnsealMode, VaultBackend, VaultConfig, VaultProviderConfig,
+    canonicalize_handover_output_path, default_runtime_dir, format_handover_export_target,
+    validate_age_recipient, validate_pq_age_recipient, validate_profile_name,
+    validate_ssh_destination, verify_age_pq_only_header,
 };
 pub use daemon::{DaemonHandle, LatchDaemon};
 pub use elevation::{ElevationSocketMessage, ElevationSocketRequest, ElevationSocketResult};
 pub use latch_protocol::AuthScheme;
+pub use scope::{ListenerScope, ScopedSshBackend};
 pub use state::DaemonState;
 
 use thiserror::Error;

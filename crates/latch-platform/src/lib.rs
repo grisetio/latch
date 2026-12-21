@@ -5,6 +5,7 @@ pub mod peer_cred;
 pub mod process_tree;
 pub mod unsealer;
 
+pub const O_NOFOLLOW_FLAG: i32 = libc::O_NOFOLLOW;
 pub use fs_guard::verify_root_owned_dir;
 pub use hardening::{HardeningOptions, HardeningReport, SENSITIVE_ENV_VARS, harden_process};
 pub use paths::{

@@ -1,4 +1,5 @@
 pub mod bitwarden;
+pub mod fleet;
 pub mod generate;
 pub mod kdf;
 pub mod secret;

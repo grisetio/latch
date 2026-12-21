@@ -47,6 +47,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{Mutex, oneshot};
 
+#[path = "v2_e2e/fleet_propagation.rs"]
+mod fleet_propagation;
 #[path = "v2_e2e/generate_e2e.rs"]
 mod generate_e2e;
 #[path = "v2_e2e/vault_exec.rs"]
@@ -324,6 +326,8 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
@@ -485,6 +489,7 @@ async fn dynamic_vault_browser_fill_psl_signed_approval_and_auto_opt_in() -> Tes
         .wait_for_approval(
             ApprovalPlane::Agent,
             latch_platform::current_uid(),
+            None,
             &req_id,
             10,
         )
@@ -651,6 +656,8 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: vec![static_cap],
     };
     let daemon = LatchDaemon::start(
@@ -706,6 +713,7 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         .wait_for_approval(
             ApprovalPlane::Agent,
             latch_platform::current_uid(),
+            None,
             &req_id,
             10,
         )
@@ -768,7 +776,13 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
     for id in [&other_origin, &other_item, &other_session, &other_nonce] {
         let _ = daemon
             .state()
-            .wait_for_approval(ApprovalPlane::Agent, latch_platform::current_uid(), id, 10)
+            .wait_for_approval(
+                ApprovalPlane::Agent,
+                latch_platform::current_uid(),
+                None,
+                id,
+                10,
+            )
             .await;
     }
     assert_eq!(observed.lock().await.len(), 5);
@@ -804,6 +818,7 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         .wait_for_approval(
             ApprovalPlane::Agent,
             latch_platform::current_uid(),
+            None,
             &renewal,
             10,
         )
@@ -837,6 +852,7 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
         .wait_for_approval(
             ApprovalPlane::Agent,
             latch_platform::current_uid(),
+            None,
             &static_req,
             10,
         )
@@ -1036,6 +1052,8 @@ async fn bitwarden_on_demand_auto_sync_uses_user_key_without_storing_master_pass
         }),
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
@@ -1283,6 +1301,8 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let named_cfg = DaemonConfig {
@@ -1296,6 +1316,8 @@ async fn local_backend_crud_handover_manifest_and_approval_profile_host_name() -
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let spec = CapabilityApprovalSpec {
@@ -1503,6 +1525,8 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: vec![
             static_browser_cap(
                 "test.reddit.signed",
@@ -1855,6 +1879,7 @@ async fn s2_s4_s12_static_target_enforcement_uri_match_types_and_target_sanitiza
         .wait_for_approval(
             ApprovalPlane::Agent,
             latch_platform::current_uid(),
+            None,
             &req_id,
             10,
         )
@@ -1936,6 +1961,8 @@ exit 1
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let mk = VaultMasterKey::generate()?;
@@ -2337,6 +2364,8 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
         }),
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let daemon = LatchDaemon::start(
@@ -2455,6 +2484,8 @@ async fn s5_s7_s8_s9_s19_legacy_v1_migration_server_binding_and_bounded_sync_tim
         }),
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let slow_daemon = LatchDaemon::start(
@@ -2574,6 +2605,8 @@ async fn s15_secret_set_merges_omitted_fields_and_supports_replace() -> TestResu
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let daemon = LatchDaemon::start(
@@ -2711,6 +2744,8 @@ async fn s17_s18_secret_set_by_id_keeps_name_and_corrupt_v1_does_not_block_unloc
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let daemon = LatchDaemon::start(
@@ -2941,6 +2976,8 @@ async fn browser_daemon(
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities,
     };
     Ok(LatchDaemon::start(
@@ -3760,6 +3797,8 @@ async fn service_credentials_empty_items_and_exact_origin_precedence_in_browser_
         bitwarden: None,
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: vec![
             service_proxy_cap("cloudflare.dns.read", "item-cf-api", "api.cloudflare.com"),
             service_proxy_cap("cloudflare.dns.write", "item-cf-api", "api.cloudflare.com"),
@@ -4241,6 +4280,8 @@ async fn bitwarden_personal_logins_opt_in_sync_auto_sync_and_origin_matching() -
             }),
             backup: None,
             alias_providers: Vec::new(),
+            scoped_listeners: Vec::new(),
+            fleet_targets: Vec::new(),
             capabilities: Vec::new(),
         };
         (cfg, keys_dir)
@@ -4833,6 +4874,8 @@ async fn migrate_collections_to_personal_folder_is_user_key_only_idempotent_and_
         }),
         backup: None,
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
         capabilities: Vec::new(),
     };
     let unsealer = Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?));
@@ -6307,7 +6350,7 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
     set_default(ApprovalTier::Deny)?;
     assert!(matches!(
         state
-            .wait_for_approval(ApprovalPlane::Agent, 42, &pending, 1)
+            .wait_for_approval(ApprovalPlane::Agent, 42, None, &pending, 1)
             .await,
         latch_daemon::state::PendingResolution::Expired
     ));
@@ -6345,7 +6388,7 @@ async fn dynamic_fill_policy_defaults_overrides_passkeys_and_reconciliation() ->
     assert_eq!(active_tier()?, None);
     assert!(matches!(
         state
-            .wait_for_approval(ApprovalPlane::Agent, 42, &pending, 1)
+            .wait_for_approval(ApprovalPlane::Agent, 42, None, &pending, 1)
             .await,
         latch_daemon::state::PendingResolution::Expired
     ));

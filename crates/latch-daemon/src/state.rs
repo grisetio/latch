@@ -1,5 +1,6 @@
 pub(crate) mod access;
 mod bitwarden;
+pub(crate) mod fleet;
 mod oauth;
 mod passkey;
 mod storage;
@@ -19,6 +20,7 @@ use crate::elevation::{
     build_capability_approval_payload, fan_out, load_verified_enrolled_keys,
     verify_capability_approval_locally,
 };
+use crate::scope::ListenerScope;
 use access::{LiveInventory, Selected};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -39,7 +41,7 @@ use latch_policy::{
     BrowserFillBinding, CapTable, CaptureBinding, CatalogRule, GenerateBinding, HttpRouteBinding,
     LeaseRequest, LeaseToken, OriginMatch, OriginMatchKind, OriginMatcher, OriginPolicy,
     PasskeySignBinding, PolicyError, RevealBinding, SystemMonotonicClock, VaultExecBinding,
-    are_methods_attenuation, is_scope_attenuation,
+    are_methods_attenuation, is_scope_attenuation, listener_scope_of, thread_in_listener_scope,
 };
 use latch_protocol::{
     AgentResponsePayload, AliasProviderSummary, ApprovalResponse, ApprovalTier, AuthScheme,
@@ -92,6 +94,7 @@ use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 const SEALED_BW_CREDS_META_KEY: &str = "bitwarden_sync_creds_v1";
 const SEALED_BW_AUTO_SYNC_KEY: &str = "bitwarden_auto_sync_v2";
 const SEALED_OAUTH_META_PREFIX: &str = "oauth_tokens_v1:";
+pub(super) const SEALED_ACTIVE_SLICE_CAPS_KEY: &str = "fleet_active_slice_caps_v1";
 pub(crate) const DEFAULT_TIMED_APPROVAL_MAX_USES: u32 = 100;
 const DYNAMIC_BROWSER_FILL_MAX_USES: u32 = DEFAULT_TIMED_APPROVAL_MAX_USES;
 const CAPTURE_MIN_BYTES: usize = 8;
@@ -689,10 +692,16 @@ fn bound(mut req: LeaseRequest, binding: Option<Binding>) -> LeaseRequest {
     req
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum ApprovalSnapshot {
+    VaultDelete(vault_delete::Snapshot),
+    FleetPropagate(fleet::PropagateSnapshot),
+}
+
 pub struct PendingApproval {
     pub request_id: String,
     pub kind: PendingApprovalKind,
-    delete_snapshot: Option<vault_delete::Snapshot>,
+    approval_snapshot: Option<ApprovalSnapshot>,
     pub cap_id: CapId,
     pub verb: CapVerb,
     pub session_id: String,
@@ -703,6 +712,7 @@ pub struct PendingApproval {
     pub max_uses: Option<u32>,
     pub target_scope: Option<String>,
     pub methods: Vec<String>,
+    pub listener_scope: Option<String>,
     binding: Option<Binding>,
     pub resolution: PendingResolution,
     pub guidance: Option<String>,
@@ -733,7 +743,7 @@ struct HandoverBundle {
 
 struct AdminApprovalTokenRow {
     caller_uid: u32,
-    delete_snapshot: Option<vault_delete::Snapshot>,
+    approval_snapshot: Option<ApprovalSnapshot>,
     token_hash: [u8; 32],
     action: DestructiveAction,
     target: String,
@@ -769,6 +779,8 @@ pub struct DaemonState {
     pending_totp: Mutex<Vec<Weak<PendingTotp>>>,
     pending_fills: Mutex<HashMap<String, watch::Sender<()>>>,
     admin_approval_tokens: Mutex<Vec<AdminApprovalTokenRow>>,
+    fleet_receive_sessions: Mutex<HashMap<String, fleet::ReceiveSession>>,
+    active_slice_caps: Mutex<Option<std::collections::BTreeSet<CapId>>>,
     pub taint_table: Arc<latch_platform::TaintTable>,
     pub run_registry: Arc<latch_proxy::RunProxyRegistry>,
     pub(crate) browser_hosts: crate::browser::Hosts,
@@ -787,6 +799,8 @@ pub struct DaemonState {
     last_sync_unix: Mutex<Option<i64>>,
     last_auto_sync: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     pub shutdown_notify: Arc<Notify>,
+    pub listener_scopes: BTreeMap<String, Arc<ListenerScope>>,
+    tainted_sessions: Mutex<HashMap<String, String>>,
 }
 
 impl DaemonState {
@@ -803,7 +817,8 @@ impl DaemonState {
         if let Some(parent) = config.daemon.audit_head_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if let Some(parent) = config.daemon.vault_db_path.parent() {
+        let ephemeral = config.daemon.unseal_mode == Some(crate::config::UnsealMode::Ephemeral);
+        if !ephemeral && let Some(parent) = config.daemon.vault_db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
@@ -825,7 +840,19 @@ impl DaemonState {
             cap_table.register_rule(cap.to_catalog_rule()?);
         }
 
+        let listener_scopes = config
+            .scoped_listeners
+            .iter()
+            .map(|scope| {
+                (
+                    scope.name.clone(),
+                    Arc::new(ListenerScope::from_config(scope)),
+                )
+            })
+            .collect();
         let state = Arc::new(Self {
+            listener_scopes,
+            tainted_sessions: Mutex::default(),
             issued: Mutex::default(),
             route_scopes: Mutex::default(),
             access_generation: Default::default(),
@@ -844,6 +871,8 @@ impl DaemonState {
             pending_totp: Mutex::new(Vec::new()),
             pending_fills: Mutex::default(),
             admin_approval_tokens: Mutex::new(Vec::new()),
+            fleet_receive_sessions: Mutex::new(HashMap::new()),
+            active_slice_caps: Mutex::new(None),
             taint_table: Arc::default(),
             run_registry: Arc::default(),
             browser_hosts: Default::default(),
@@ -864,7 +893,7 @@ impl DaemonState {
             shutdown_notify: Arc::new(Notify::new()),
         });
 
-        if let Some(u) = &state.unsealer {
+        if !ephemeral && let Some(u) = &state.unsealer {
             let mk = u.unseal()?;
             state.unlock_with_master_key(mk)?;
         }
@@ -946,19 +975,51 @@ impl DaemonState {
         )
     }
 
+    pub(crate) fn taint_session(&self, run_id: &str, session: &str) {
+        self.tainted_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.to_owned(), session.to_owned());
+    }
+
+    pub(crate) fn untaint_run(&self, run_id: &str) {
+        self.tainted_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id);
+    }
+
+    pub fn is_session_tainted(&self, session: &str) -> bool {
+        self.tainted_sessions
+            .lock()
+            .map_or(true, |runs| runs.values().any(|s| s == session))
+    }
+
+    pub fn listener_scope(&self, name: &str) -> Option<&Arc<ListenerScope>> {
+        self.listener_scopes.get(name)
+    }
+
     pub fn is_locked(&self) -> bool {
         self.vault_store.lock().map(|g| g.is_none()).unwrap_or(true)
     }
 
-    pub fn unlock_with_master_key(&self, master_key: VaultMasterKey) -> Result<(), DaemonError> {
-        let db_path = self
-            .config
-            .read()
-            .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?
-            .daemon
-            .vault_db_path
-            .clone();
-        let store = VaultStore::open_file(&db_path, master_key)?;
+    fn load_persisted_active_slice_caps(
+        store: &VaultStore,
+    ) -> Result<Option<std::collections::BTreeSet<CapId>>, DaemonError> {
+        let Some(bytes) = store.get_sealed_meta(SEALED_ACTIVE_SLICE_CAPS_KEY)? else {
+            return Ok(None);
+        };
+        let caps: std::collections::BTreeSet<CapId> = serde_json::from_slice(bytes.as_slice())
+            .map_err(|e| {
+                DaemonError::Config(format!(
+                    "corrupt persisted fleet active slice metadata: {e}"
+                ))
+            })?;
+        Ok(Some(caps))
+    }
+
+    fn finish_unlock(&self, cfg: &DaemonConfig, store: VaultStore) -> Result<(), DaemonError> {
+        let persisted_slice_caps = Self::load_persisted_active_slice_caps(&store)?;
         self.reconcile_rotations(&store, None)?;
         {
             let mut guard = self
@@ -967,12 +1028,51 @@ impl DaemonState {
                 .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
             *guard = Some(Arc::new(Mutex::new(store)));
         }
+        let slice_changed = {
+            let mut active = self
+                .active_slice_caps
+                .lock()
+                .map_err(|_| DaemonError::Config("active slice lock poisoned".to_owned()))?;
+            let changed = *active != persisted_slice_caps;
+            *active = persisted_slice_caps;
+            changed
+        };
         self.inspect_legacy_bw_sync_creds_on_unlock()?;
-        self.rebuild_runtime_bindings()?;
+        if slice_changed {
+            let rules = self.effective_catalog_rules(cfg)?;
+            self.rebuild_bindings(cfg, Some(rules))?;
+        } else {
+            self.rebuild_bindings(cfg, None)?;
+        }
         Ok(())
     }
 
+    pub fn unlock_with_master_key(&self, master_key: VaultMasterKey) -> Result<(), DaemonError> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?
+            .clone();
+        if cfg.daemon.unseal_mode == Some(crate::config::UnsealMode::Ephemeral) {
+            return Err(DaemonError::Config(
+                "vault uses ephemeral unseal mode; unseal via `latch fleet propagate` instead of opening a disk vault".to_owned(),
+            ));
+        }
+        let store = VaultStore::open_file(&cfg.daemon.vault_db_path, master_key)?;
+        self.finish_unlock(&cfg, store)
+    }
+
     pub fn unlock_with_passphrase(&self, passphrase: &str) -> Result<(), DaemonError> {
+        let cfg = self
+            .config
+            .read()
+            .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?
+            .clone();
+        if cfg.daemon.unseal_mode == Some(crate::config::UnsealMode::Ephemeral) {
+            return Err(DaemonError::Config(
+                "vault uses ephemeral unseal mode; unseal via `latch fleet propagate` instead of unlocking a disk vault".to_owned(),
+            ));
+        }
         if let Some(unsealer) = &self.unsealer {
             return self.unlock_with_master_key(unsealer.unseal()?);
         }
@@ -981,11 +1081,6 @@ impl DaemonState {
                 "vault unlock passphrase must not be empty".to_owned(),
             ));
         }
-        let cfg = self
-            .config
-            .read()
-            .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?
-            .clone();
         if let Some(sealed_path) = &cfg.daemon.sealed_master_key_path
             && sealed_path.exists()
         {
@@ -999,17 +1094,7 @@ impl DaemonState {
             &cfg.daemon.vault_db_path,
             &SecretString::from(passphrase),
         )?;
-        self.reconcile_rotations(&store, None)?;
-        {
-            let mut guard = self
-                .vault_store
-                .lock()
-                .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
-            *guard = Some(Arc::new(Mutex::new(store)));
-        }
-        self.inspect_legacy_bw_sync_creds_on_unlock()?;
-        self.rebuild_runtime_bindings()?;
-        Ok(())
+        self.finish_unlock(&cfg, store)
     }
 
     fn inspect_legacy_bw_sync_creds_on_unlock(&self) -> Result<(), DaemonError> {
@@ -1082,6 +1167,12 @@ impl DaemonState {
         if let Ok(mut g) = self.vault_store.lock() {
             *g = None;
         }
+        if let Ok(mut sessions) = self.fleet_receive_sessions.lock() {
+            sessions.clear();
+        }
+        if let Ok(mut active) = self.active_slice_caps.lock() {
+            *active = None;
+        }
         self.invalidate_access(None);
         let wiped = self
             .cap_table
@@ -1099,7 +1190,7 @@ impl DaemonState {
                 self.cancel_totp(|_| true);
                 self.cancel_pending(|p| {
                     matches!(p.kind, PendingApprovalKind::CapabilityLease)
-                        || p.delete_snapshot.is_some()
+                        || p.approval_snapshot.is_some()
                 });
                 wiped
             })
@@ -1587,8 +1678,14 @@ impl DaemonState {
             };
             let resolution = match wait_timeout_secs {
                 Some(timeout) => {
-                    self.wait_for_approval(ApprovalPlane::Agent, uid, &request_id, timeout)
-                        .await
+                    self.wait_for_approval(
+                        ApprovalPlane::Agent,
+                        uid,
+                        listener_scope_of(session),
+                        &request_id,
+                        timeout,
+                    )
+                    .await
                 }
                 None => PendingResolution::Pending,
             };
@@ -2792,19 +2889,65 @@ impl DaemonState {
                 .map_err(|_| DaemonError::Config("config lock poisoned".to_owned()))?;
             let next = fresh.as_ref().unwrap_or(&cfg);
             next.validate()?;
-            let rules = next
-                .capabilities
-                .iter()
-                .map(CapabilityConfig::to_catalog_rule)
-                .collect::<Result<Vec<_>, _>>()?;
+            if cfg.scoped_listeners.len() != next.scoped_listeners.len()
+                || !cfg.scoped_listeners.iter().all(|current| {
+                    next.scoped_listener(&current.name)
+                        .is_some_and(|candidate| current.same_bindings(candidate))
+                })
+            {
+                return Err(DaemonError::Config(
+                    "scoped listener names and socket/proxy bindings cannot change on reload; restart latchd".to_owned(),
+                ));
+            }
+            if cfg.daemon.unseal_mode != next.daemon.unseal_mode {
+                return Err(DaemonError::Config(
+                    "daemon.unseal_mode cannot be changed across policy reload".to_owned(),
+                ));
+            }
+            let rules = self.effective_catalog_rules(next)?;
             let count = rules.len();
             self.rebuild_bindings(next, Some(rules))?;
+            for scoped in &next.scoped_listeners {
+                if let Some(scope) = self.listener_scopes.get(&scoped.name) {
+                    let removed = scope.apply(scoped);
+                    self.revoke_scope_caps(&scope.name, &removed);
+                    self.revoke_scope_disallowed_uids(scope, next);
+                }
+            }
             if let Some(fresh) = fresh {
                 *cfg = fresh;
             }
             count
         };
         Ok(count)
+    }
+
+    fn revoke_scope_caps(&self, name: &str, removed: &std::collections::BTreeSet<CapId>) -> usize {
+        if removed.is_empty() {
+            return 0;
+        }
+        let revoked = self
+            .cap_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_scope_leases_for_caps(name, |id| removed.contains(id));
+        self.cancel_pending(|p| {
+            p.listener_scope.as_deref() == Some(name) && removed.contains(&p.cap_id)
+        });
+        revoked
+    }
+
+    fn revoke_scope_disallowed_uids(&self, scope: &ListenerScope, cfg: &DaemonConfig) -> usize {
+        let revoked = self
+            .cap_table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoke_scope_leases_for_uids(&scope.name, |uid| !scope.uid_allowed(uid, cfg));
+        self.cancel_pending(|p| {
+            p.listener_scope.as_deref() == Some(scope.name.as_str())
+                && !scope.uid_allowed(p.caller_uid, cfg)
+        });
+        revoked
     }
 
     pub fn mark_capability_onboarded(&self, cap_id: &CapId) -> Result<(), DaemonError> {
@@ -2821,6 +2964,56 @@ impl DaemonState {
         }
         self.rebuild_runtime_bindings()?;
         Ok(())
+    }
+
+    pub(super) fn effective_catalog_rules(
+        &self,
+        cfg: &DaemonConfig,
+    ) -> Result<Vec<CatalogRule>, DaemonError> {
+        let allowed = self
+            .active_slice_caps
+            .lock()
+            .map_err(|_| DaemonError::Config("active slice lock poisoned".to_owned()))?
+            .clone();
+        let Some(allowed) = allowed else {
+            return cfg
+                .capabilities
+                .iter()
+                .map(CapabilityConfig::to_catalog_rule)
+                .collect();
+        };
+        let present_keys: HashSet<(String, String)> = {
+            let slot = self
+                .vault_store
+                .lock()
+                .map_err(|_| DaemonError::Config("vault lock poisoned".to_owned()))?;
+            let store = slot.as_ref().and_then(|store| store.lock().ok());
+            if let Some(db) = store.as_deref() {
+                db.list_neutral_metadata(None)?
+                    .into_iter()
+                    .map(|m| (m.vault_id, m.item_id))
+                    .collect()
+            } else {
+                HashSet::new()
+            }
+        };
+        let mut rules = Vec::new();
+        for cap in &cfg.capabilities {
+            let rule = cap.to_catalog_rule()?;
+            if !allowed.contains(&rule.id) {
+                continue;
+            }
+            let Some(item_id) = cap.vault_item_id.as_deref() else {
+                continue;
+            };
+            let store_vault = binding_vault(cfg, cap.vault_id.as_deref());
+            if fleet::is_fleet_eligible_capability(cfg, cap)
+                && present_keys.contains(&(store_vault.to_owned(), item_id.to_owned()))
+            {
+                rules.push(rule);
+            }
+        }
+        Ok(rules)
     }
 
     pub fn rebuild_runtime_bindings(&self) -> Result<(), DaemonError> {
@@ -2890,10 +3083,21 @@ impl DaemonState {
         };
         let mut ssh_keys: Vec<Arc<ManagedSshKey>> = Vec::new();
 
+        let allowed_slice_caps = self
+            .active_slice_caps
+            .lock()
+            .map_err(|_| DaemonError::Config("active slice lock poisoned".to_owned()))?
+            .clone();
+
         for cap in &cfg.capabilities {
             let Ok(cap_id) = CapId::new(cap.id.clone()) else {
                 continue;
             };
+            if let Some(allowed) = &allowed_slice_caps
+                && !allowed.contains(&cap_id)
+            {
+                continue;
+            }
             let selected = cap
                 .vault_item_id
                 .as_deref()
@@ -2940,12 +3144,7 @@ impl DaemonState {
                     let allowed_host_key_blobs: Vec<Vec<u8>> = cap
                         .ssh_allowed_host_keys_b64
                         .iter()
-                        .filter_map(|b| {
-                            STANDARD
-                                .decode(b)
-                                .ok()
-                                .or_else(|| URL_SAFE_NO_PAD.decode(b).ok())
-                        })
+                        .filter_map(|b| crate::config::decode_ssh_host_key(b))
                         .collect();
                     let managed = ManagedSshKey::new(
                         Arc::new(ssh_key),
@@ -3277,10 +3476,11 @@ impl DaemonState {
         {
             return Err(PolicyError::Denied(cap_id));
         }
+        let listener_scope = listener_scope_of(session_id).map(str::to_owned);
         let (rule, cooldown) = {
             let table = self.cap_table.lock().map_err(|_| PolicyError::Rng)?;
             let rule = table.check_rule(&cap_id, verb)?.clone();
-            let cd = table.check_approval_prompt(caller_uid, &cap_id);
+            let cd = table.check_approval_prompt(caller_uid, listener_scope.as_deref(), &cap_id);
             (rule, cd)
         };
 
@@ -3439,7 +3639,7 @@ impl DaemonState {
                 .map_err(|_| PolicyError::Rng)?;
             prune_expired_pending(&mut pending);
             if let ApprovalPromptCheck::SilentCooldown { remaining_secs } =
-                table.check_approval_prompt(caller_uid, &cap_id)
+                table.check_approval_prompt(caller_uid, listener_scope.as_deref(), &cap_id)
             {
                 return Ok(RequestOutcome::Cooldown { remaining_secs });
             }
@@ -3462,7 +3662,7 @@ impl DaemonState {
                 PendingApproval {
                     request_id: request_id.clone(),
                     kind: PendingApprovalKind::CapabilityLease,
-                    delete_snapshot: None,
+                    approval_snapshot: None,
                     cap_id: cap_id.clone(),
                     verb,
                     session_id: session_id.to_owned(),
@@ -3473,6 +3673,7 @@ impl DaemonState {
                     max_uses: Some(positive_max_uses),
                     target_scope: effective_target,
                     methods: effective_methods,
+                    listener_scope,
                     binding,
                     resolution: PendingResolution::Pending,
                     guidance: None,
@@ -3596,7 +3797,7 @@ impl DaemonState {
                 tokens.retain(|t| !t.consumed && t.expires_at_unix > now);
                 tokens.push(AdminApprovalTokenRow {
                     caller_uid,
-                    delete_snapshot: entry.delete_snapshot.clone(),
+                    approval_snapshot: entry.approval_snapshot.clone(),
                     token_hash,
                     action,
                     target: target.clone(),
@@ -3740,7 +3941,7 @@ impl DaemonState {
             }) else {
                 return false;
             };
-            table.record_denial(p.caller_uid, &p.cap_id);
+            table.record_denial(p.caller_uid, p.listener_scope.as_deref(), &p.cap_id);
             p.resolve(PendingResolution::Denied(reason.to_owned()));
             (p.session_id.clone(), p.cap_id.clone(), p.caller_uid)
         };
@@ -3803,6 +4004,7 @@ impl DaemonState {
         &self,
         plane: ApprovalPlane,
         caller_uid: u32,
+        listener_scope: Option<&str>,
         request_id: &str,
         timeout_secs: u64,
     ) -> PendingResolution {
@@ -3823,7 +4025,10 @@ impl DaemonState {
                     PendingApprovalKind::CapabilityLease => ApprovalPlane::Agent,
                     PendingApprovalKind::AdminAction { .. } => ApprovalPlane::Admin,
                 };
-                if owner != plane || p.caller_uid != caller_uid {
+                if owner != plane
+                    || p.caller_uid != caller_uid
+                    || p.listener_scope.as_deref() != listener_scope
+                {
                     return PendingResolution::Denied(
                         "approval belongs to another caller or socket".into(),
                     );
@@ -3914,7 +4119,14 @@ impl DaemonState {
                             .ok_or_else(|| PolicyError::NeedsApproval(cap_id.clone()))?;
                         let tok =
                             LeaseToken::from_b64url(raw_tok).ok_or(PolicyError::InvalidToken)?;
-                        let auth = table.authorize_use(&tok, cap_id, CapVerb::Exec, None, None)?;
+                        let auth = table.authorize_use(
+                            &tok,
+                            cap_id,
+                            CapVerb::Exec,
+                            None,
+                            None,
+                            listener_scope_of(session_id),
+                        )?;
                         if auth.caller_uid != caller_uid || auth.session_id != session_id {
                             return Err(PolicyError::Denied(cap_id.clone()));
                         }
@@ -4157,6 +4369,7 @@ impl DaemonState {
                             self.wait_for_approval(
                                 ApprovalPlane::Agent,
                                 op.uid,
+                                listener_scope_of(op.session),
                                 &request_id,
                                 timeout,
                             )
@@ -5105,6 +5318,7 @@ impl DaemonState {
                             self.wait_for_approval(
                                 ApprovalPlane::Agent,
                                 req.caller_uid,
+                                listener_scope_of(req.session_id),
                                 &request_id,
                                 secs,
                             )
@@ -5565,9 +5779,20 @@ impl DaemonState {
         target: String,
     ) -> Result<(String, i64), (DecisionCode, String)> {
         if action.requires_daemon_target() {
-            return Err(capture_denied(
-                "use AdminRequest::VaultDelete for this action",
-            ));
+            let msg = match action {
+                DestructiveAction::PropagateSlice => {
+                    "use AdminRequest::PropagateSlice for this action"
+                }
+                DestructiveAction::TrashVaultItem
+                | DestructiveAction::PurgeVaultItem
+                | DestructiveAction::DestroyProfile
+                | DestructiveAction::PurgeBackups
+                | DestructiveAction::PruneBackups
+                | DestructiveAction::HandoverExport => {
+                    "use AdminRequest::VaultDelete for this action"
+                }
+            };
+            return Err(capture_denied(msg));
         }
         self.begin_admin_approval(caller_uid, action, target, None)
     }
@@ -5577,7 +5802,7 @@ impl DaemonState {
         caller_uid: u32,
         action: DestructiveAction,
         target: String,
-        delete_snapshot: Option<vault_delete::Snapshot>,
+        approval_snapshot: Option<ApprovalSnapshot>,
     ) -> CaptureResult<(String, i64)> {
         if target.trim().is_empty() {
             return Err((
@@ -5639,7 +5864,7 @@ impl DaemonState {
                 )
             })?;
             if let ApprovalPromptCheck::SilentCooldown { .. } =
-                table.check_approval_prompt(caller_uid, &cap_id)
+                table.check_approval_prompt(caller_uid, None, &cap_id)
             {
                 return Err((DecisionCode::Denied, "admin approval cooldown".to_owned()));
             }
@@ -5652,7 +5877,7 @@ impl DaemonState {
                 request_id.clone(),
                 PendingApproval {
                     request_id: request_id.clone(),
-                    delete_snapshot,
+                    approval_snapshot,
                     kind: PendingApprovalKind::AdminAction {
                         action,
                         target: target.clone(),
@@ -5667,6 +5892,7 @@ impl DaemonState {
                     max_uses: Some(1),
                     target_scope: Some(target.clone()),
                     methods: action.approval_methods(),
+                    listener_scope: None,
                     binding: None,
                     resolution: PendingResolution::Pending,
                     guidance: None,
@@ -5703,7 +5929,13 @@ impl DaemonState {
         timeout_secs: u64,
     ) -> Result<(String, String), (DecisionCode, String)> {
         match self
-            .wait_for_approval(ApprovalPlane::Admin, caller_uid, request_id, timeout_secs)
+            .wait_for_approval(
+                ApprovalPlane::Admin,
+                caller_uid,
+                None,
+                request_id,
+                timeout_secs,
+            )
             .await
         {
             PendingResolution::AdminApproved {
@@ -5751,7 +5983,7 @@ impl DaemonState {
         approval_token: &str,
         expected_action: DestructiveAction,
         expected_target: &str,
-        snapshot: Option<&vault_delete::Snapshot>,
+        snapshot: Option<&ApprovalSnapshot>,
     ) -> CaptureResult<String> {
         if approval_token.is_empty() {
             return Err((
@@ -5804,7 +6036,7 @@ impl DaemonState {
             if row.caller_uid != caller_uid
                 || row.action != expected_action
                 || row.target != expected_target
-                || row.delete_snapshot.as_ref() != snapshot
+                || row.approval_snapshot.as_ref() != snapshot
             {
                 return Err((
                     DecisionCode::Denied,
@@ -6892,7 +7124,13 @@ impl DaemonState {
             return Ok(false);
         };
         match self
-            .wait_for_approval(ApprovalPlane::Agent, caller.uid, request_id, timeout)
+            .wait_for_approval(
+                ApprovalPlane::Agent,
+                caller.uid,
+                listener_scope_of(caller.session),
+                request_id,
+                timeout,
+            )
             .await
         {
             PendingResolution::Approved {
@@ -7447,6 +7685,20 @@ impl ProxyAuthorizer for DaemonState {
                 message: Some("cap table lock poisoned".to_owned()),
             };
         };
+        if let Some(name) = ctx.listener_scope.as_deref()
+            && !self
+                .listener_scope(name)
+                .is_some_and(|scope| scope.allows_cap(&ctx.cap_id))
+        {
+            return AuthDecision {
+                allowed: false,
+                decision: DecisionCode::Forbidden,
+                lease_id: None,
+                caller_uid: None,
+                session_id: None,
+                message: Some("capability outside this listener's scope".to_owned()),
+            };
+        }
         let result = if ctx.cap_id.as_str().starts_with("latch.route.") {
             self.authorize_route(&mut table, ctx, raw_token)
         } else {
@@ -7456,6 +7708,7 @@ impl ProxyAuthorizer for DaemonState {
                 ctx.verb,
                 Some(&ctx.method),
                 Some(&ctx.canonical_url),
+                ctx.listener_scope.as_deref(),
             )
         };
         match result {
@@ -7490,6 +7743,89 @@ impl ProxyAuthorizer for DaemonState {
             method: Some(ctx.method.clone()),
             path_template: Some(ctx.path.clone()),
             header_slot: ctx.header_slot.clone(),
+            decision,
+            lease_id,
+            approving_key_id: None,
+        });
+    }
+}
+
+impl DaemonState {
+    pub(crate) fn authorize_ssh_sign(
+        &self,
+        peer: &PeerIdentity,
+        cap_id: &CapId,
+        scope: Option<&ListenerScope>,
+    ) -> SshSignDecision {
+        let deny = |decision| SshSignDecision {
+            allowed: false,
+            decision,
+            lease_id: None,
+        };
+        if self.is_locked() {
+            return deny(DecisionCode::BrokerDown);
+        }
+        let Ok(mut table) = self.cap_table.lock() else {
+            return deny(DecisionCode::BrokerDown);
+        };
+        let rule = match table.check_rule(cap_id, CapVerb::Ssh) {
+            Ok(r) => r.clone(),
+            Err(e) => return deny(e.decision_code()),
+        };
+        if let Some(scope) = scope
+            && scope.permits_rule(&rule).is_err()
+        {
+            return deny(DecisionCode::Forbidden);
+        }
+        match rule.approval_tier {
+            ApprovalTier::Auto => SshSignDecision {
+                allowed: true,
+                decision: DecisionCode::Ok,
+                lease_id: None,
+            },
+            ApprovalTier::SignedApproval => {
+                match table.authorize_ssh_capability(
+                    peer.uid,
+                    cap_id,
+                    scope.map(|scope| scope.name.as_str()),
+                ) {
+                    Ok(auth) => SshSignDecision {
+                        allowed: true,
+                        decision: DecisionCode::Ok,
+                        lease_id: Some(auth.summary.lease_id),
+                    },
+                    Err(e) => deny(e.decision_code()),
+                }
+            }
+            ApprovalTier::Deny => deny(DecisionCode::Denied),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SSH audit records carry the full signing context"
+    )]
+    pub(crate) fn record_ssh_audit(
+        &self,
+        peer: &PeerIdentity,
+        thread_id: &str,
+        cap_id: &CapId,
+        is_sshsig: bool,
+        host_key_fp: Option<&str>,
+        decision: DecisionCode,
+        lease_id: Option<String>,
+    ) {
+        self.append_audit(AuditEvent {
+            seq: 0,
+            timestamp_unix: Utc::now().timestamp(),
+            thread_id: thread_id.to_owned(),
+            caller_uid: peer.uid,
+            session_id: format!("pid-{}", peer.pid.unwrap_or(0)),
+            cap_id: cap_id.as_str().to_owned(),
+            dest_host: host_key_fp.map(str::to_owned),
+            method: Some(if is_sshsig { "sshsig" } else { "ssh_sign" }.to_owned()),
+            path_template: None,
+            header_slot: None,
             decision,
             lease_id,
             approving_key_id: None,
@@ -7534,56 +7870,7 @@ impl SshAgentBackend for DaemonState {
                 lease_id: None,
             };
         }
-        if self.is_locked() {
-            return SshSignDecision {
-                allowed: false,
-                decision: DecisionCode::BrokerDown,
-                lease_id: None,
-            };
-        }
-        let Ok(mut table) = self.cap_table.lock() else {
-            return SshSignDecision {
-                allowed: false,
-                decision: DecisionCode::BrokerDown,
-                lease_id: None,
-            };
-        };
-        let rule = match table.check_rule(cap_id, CapVerb::Ssh) {
-            Ok(r) => r.clone(),
-            Err(e) => {
-                return SshSignDecision {
-                    allowed: false,
-                    decision: e.decision_code(),
-                    lease_id: None,
-                };
-            }
-        };
-        match rule.approval_tier {
-            ApprovalTier::Auto => SshSignDecision {
-                allowed: true,
-                decision: DecisionCode::Ok,
-                lease_id: None,
-            },
-            ApprovalTier::SignedApproval => {
-                match table.authorize_ssh_capability(peer.uid, cap_id) {
-                    Ok(auth) => SshSignDecision {
-                        allowed: true,
-                        decision: DecisionCode::Ok,
-                        lease_id: Some(auth.summary.lease_id),
-                    },
-                    Err(e) => SshSignDecision {
-                        allowed: false,
-                        decision: e.decision_code(),
-                        lease_id: None,
-                    },
-                }
-            }
-            ApprovalTier::Deny => SshSignDecision {
-                allowed: false,
-                decision: DecisionCode::Denied,
-                lease_id: None,
-            },
-        }
+        self.authorize_ssh_sign(peer, cap_id, None)
     }
 
     fn record_sign_audit(
@@ -7595,45 +7882,114 @@ impl SshAgentBackend for DaemonState {
         decision: DecisionCode,
         lease_id: Option<String>,
     ) {
-        self.append_audit(AuditEvent {
-            seq: 0,
-            timestamp_unix: Utc::now().timestamp(),
-            thread_id: "ssh-agent".to_owned(),
-            caller_uid: peer.uid,
-            session_id: format!("pid-{}", peer.pid.unwrap_or(0)),
-            cap_id: cap_id.as_str().to_owned(),
-            dest_host: host_key_fp.map(str::to_owned),
-            method: Some(if is_sshsig { "sshsig" } else { "ssh_sign" }.to_owned()),
-            path_template: None,
-            header_slot: None,
+        self.record_ssh_audit(
+            peer,
+            "ssh-agent",
+            cap_id,
+            is_sshsig,
+            host_key_fp,
             decision,
             lease_id,
-            approving_key_id: None,
-        });
+        );
     }
 }
 
-fn extract_secret_value(item: &VaultItem, field_name: Option<&str>) -> Option<String> {
-    if let Some(name) = field_name {
-        if name == "notes" {
-            return item.notes.clone();
-        }
-        if name == "username" {
-            return item.login.as_ref().and_then(|l| l.username.clone());
-        }
-        if name == "password" {
-            return item.login.as_ref().and_then(|l| l.password.clone());
-        }
-        return item
-            .fields
+pub(super) trait SecretFieldSource {
+    fn login_username(&self) -> Option<&str>;
+    fn login_password(&self) -> Option<&str>;
+    fn login_totp(&self) -> Option<&str>;
+    fn item_notes(&self) -> Option<&str>;
+    fn custom_field(&self, name: &str) -> Option<&str>;
+}
+
+impl SecretFieldSource for VaultItem {
+    fn login_username(&self) -> Option<&str> {
+        self.login.as_ref().and_then(|l| l.username.as_deref())
+    }
+
+    fn login_password(&self) -> Option<&str> {
+        self.login.as_ref().and_then(|l| l.password.as_deref())
+    }
+
+    fn login_totp(&self) -> Option<&str> {
+        self.login.as_ref().and_then(|l| l.totp.as_deref())
+    }
+
+    fn item_notes(&self) -> Option<&str> {
+        self.notes.as_deref()
+    }
+
+    fn custom_field(&self, name: &str) -> Option<&str> {
+        self.fields
             .iter()
             .find(|f| f.name == name)
-            .map(|f| f.value.clone());
+            .map(|f| f.value.as_str())
     }
-    item.login
-        .as_ref()
-        .and_then(|l| l.password.clone())
-        .or_else(|| item.notes.clone())
+}
+
+impl SecretFieldSource for latch_vault::NeutralItem {
+    fn login_username(&self) -> Option<&str> {
+        self.login.as_ref().and_then(|l| l.username.as_deref())
+    }
+
+    fn login_password(&self) -> Option<&str> {
+        self.login
+            .as_ref()
+            .and_then(|l| l.password.as_ref().map(SecretString::as_str))
+    }
+
+    fn login_totp(&self) -> Option<&str> {
+        self.login
+            .as_ref()
+            .and_then(|l| l.totp.as_ref().map(SecretString::as_str))
+    }
+
+    fn item_notes(&self) -> Option<&str> {
+        self.notes.as_ref().map(SecretString::as_str)
+    }
+
+    fn custom_field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.value.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SelectedSecretField<'a> {
+    Username,
+    Password,
+    Notes,
+    Custom(&'a str),
+}
+
+pub(super) fn select_secret_field<'a, T: SecretFieldSource>(
+    item: &'a T,
+    field_name: Option<&'a str>,
+) -> Option<(SelectedSecretField<'a>, &'a str)> {
+    if let Some(name) = field_name {
+        return match name {
+            "notes" => item.item_notes().map(|v| (SelectedSecretField::Notes, v)),
+            "username" => item
+                .login_username()
+                .map(|v| (SelectedSecretField::Username, v)),
+            "password" => item
+                .login_password()
+                .map(|v| (SelectedSecretField::Password, v)),
+            custom => item
+                .custom_field(custom)
+                .map(|v| (SelectedSecretField::Custom(custom), v)),
+        };
+    }
+    if let Some(password) = item.login_password() {
+        return Some((SelectedSecretField::Password, password));
+    }
+    item.item_notes().map(|v| (SelectedSecretField::Notes, v))
+}
+
+fn extract_secret_value(item: &VaultItem, field_name: Option<&str>) -> Option<String> {
+    select_secret_field(item, field_name).map(|(_, value)| value.to_owned())
 }
 
 fn basic_credential(primary: &str, password: Option<&str>) -> SecretString {

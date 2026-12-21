@@ -375,13 +375,35 @@ struct LeaseRow {
     revoked: bool,
 }
 
+pub const LISTENER_SCOPE_PREFIX: &str = "scope:";
+
+pub fn scoped_thread_id(listener_scope: &str, session_id: &str) -> String {
+    format!("{LISTENER_SCOPE_PREFIX}{listener_scope}:{session_id}")
+}
+
+pub fn listener_scope_of(thread_id: &str) -> Option<&str> {
+    thread_id
+        .strip_prefix(LISTENER_SCOPE_PREFIX)?
+        .split_once(':')
+        .map(|(name, _)| name)
+}
+
+pub fn thread_in_listener_scope(thread_id: &str, listener_scope: Option<&str>) -> bool {
+    match listener_scope {
+        None => !thread_id.starts_with(LISTENER_SCOPE_PREFIX),
+        Some(name) => !name.is_empty() && listener_scope_of(thread_id) == Some(name),
+    }
+}
+
+type CooldownKey = (u32, Option<String>, CapId);
+
 pub struct CapTable<C: MonotonicClock = SystemMonotonicClock> {
     clock: C,
     static_rules: BTreeMap<CapId, CatalogRule>,
     dynamic_rules: BTreeMap<CapId, CatalogRule>,
     leases: Vec<LeaseRow>,
     next_lease_seq: u64,
-    denial_cooldowns_nanos: HashMap<(u32, CapId), u64>,
+    denial_cooldowns_nanos: HashMap<CooldownKey, u64>,
     approval_counts: HashMap<(String, CapId), u32>,
 }
 
@@ -507,21 +529,33 @@ impl<C: MonotonicClock> CapTable<C> {
         Ok(rule)
     }
 
-    pub fn record_denial(&mut self, caller_uid: u32, cap_id: &CapId) {
+    pub fn record_denial(&mut self, caller_uid: u32, listener_scope: Option<&str>, cap_id: &CapId) {
         let until = self
             .clock
             .now_nanos()
             .saturating_add(Duration::from_secs(DENIAL_COOLDOWN_SECS).as_nanos() as u64);
-        self.denial_cooldowns_nanos
-            .insert((caller_uid, cap_id.clone()), until);
+        self.denial_cooldowns_nanos.insert(
+            (
+                caller_uid,
+                listener_scope.map(str::to_owned),
+                cap_id.clone(),
+            ),
+            until,
+        );
     }
 
-    pub fn check_approval_prompt(&self, caller_uid: u32, cap_id: &CapId) -> ApprovalPromptCheck {
+    pub fn check_approval_prompt(
+        &self,
+        caller_uid: u32,
+        listener_scope: Option<&str>,
+        cap_id: &CapId,
+    ) -> ApprovalPromptCheck {
         let now = self.clock.now_nanos();
-        if let Some(&until) = self
-            .denial_cooldowns_nanos
-            .get(&(caller_uid, cap_id.clone()))
-            && now < until
+        if let Some(&until) = self.denial_cooldowns_nanos.get(&(
+            caller_uid,
+            listener_scope.map(str::to_owned),
+            cap_id.clone(),
+        )) && now < until
         {
             let rem_nanos = until.saturating_sub(now);
             let remaining_secs = rem_nanos.div_ceil(1_000_000_000);
@@ -751,9 +785,17 @@ impl<C: MonotonicClock> CapTable<C> {
         required_verb: CapVerb,
         method: Option<&str>,
         target_url: Option<&str>,
+        listener_scope: Option<&str>,
     ) -> Result<AuthorizedLease, PolicyError> {
         let now = self.clock.now_nanos();
         let idx = self.find_lease_index_ct(token)?;
+        if !self
+            .leases
+            .get(idx)
+            .is_some_and(|row| thread_in_listener_scope(&row.thread_id, listener_scope))
+        {
+            return Err(PolicyError::ListenerScopeMismatch);
+        }
 
         let row_cap_id = self
             .leases
@@ -1207,6 +1249,7 @@ impl<C: MonotonicClock> CapTable<C> {
         &mut self,
         caller_uid: u32,
         cap_id: &CapId,
+        listener_scope: Option<&str>,
     ) -> Result<AuthorizedLease, PolicyError> {
         let now = self.clock.now_nanos();
         self.check_rule(cap_id, CapVerb::Ssh)?;
@@ -1216,7 +1259,11 @@ impl<C: MonotonicClock> CapTable<C> {
         let mut saw_exhausted: Option<String> = None;
 
         for row in self.leases.iter_mut().rev() {
-            if row.cap_id != *cap_id || row.verb != CapVerb::Ssh || row.caller_uid != caller_uid {
+            if row.cap_id != *cap_id
+                || row.verb != CapVerb::Ssh
+                || row.caller_uid != caller_uid
+                || !thread_in_listener_scope(&row.thread_id, listener_scope)
+            {
                 continue;
             }
             if row.binding.is_some() {
@@ -1276,6 +1323,38 @@ impl<C: MonotonicClock> CapTable<C> {
             .leases
             .iter()
             .filter(|r| pred(&r.cap_id))
+            .map(|r| r.lease_id.clone())
+            .collect();
+        self.cascade_revoke(&mut to_revoke)
+    }
+
+    pub fn revoke_scope_leases_for_caps<F: FnMut(&CapId) -> bool>(
+        &mut self,
+        listener_scope: &str,
+        mut pred: F,
+    ) -> usize {
+        let mut to_revoke: HashSet<String> = self
+            .leases
+            .iter()
+            .filter(|r| {
+                thread_in_listener_scope(&r.thread_id, Some(listener_scope)) && pred(&r.cap_id)
+            })
+            .map(|r| r.lease_id.clone())
+            .collect();
+        self.cascade_revoke(&mut to_revoke)
+    }
+
+    pub fn revoke_scope_leases_for_uids<F: FnMut(u32) -> bool>(
+        &mut self,
+        listener_scope: &str,
+        mut pred: F,
+    ) -> usize {
+        let mut to_revoke: HashSet<String> = self
+            .leases
+            .iter()
+            .filter(|r| {
+                thread_in_listener_scope(&r.thread_id, Some(listener_scope)) && pred(r.caller_uid)
+            })
             .map(|r| r.lease_id.clone())
             .collect();
         self.cascade_revoke(&mut to_revoke)
@@ -1602,6 +1681,7 @@ mod tests {
                 CapVerb::Http,
                 Some("POST"),
                 Some("https://api.cloudflare.com/client/v4/zones/z1"),
+                None
             ),
             Err(PolicyError::MethodNotAllowed(_))
         ));
@@ -1613,6 +1693,7 @@ mod tests {
                 CapVerb::Http,
                 Some("GET"),
                 Some("https://api.cloudflare.com/client/v4/user/tokens"),
+                None
             ),
             Err(PolicyError::ScopeMismatch { .. })
         ));
@@ -1623,7 +1704,7 @@ mod tests {
         ));
 
         assert!(matches!(
-            table.authorize_use(&grant.token, &cap_id, CapVerb::Reveal, None, None),
+            table.authorize_use(&grant.token, &cap_id, CapVerb::Reveal, None, None, None),
             Err(PolicyError::VerbMismatch { .. })
         ));
 
@@ -1633,6 +1714,7 @@ mod tests {
             CapVerb::Http,
             Some("GET"),
             Some("https://api.cloudflare.com/client/v4/zones/z1"),
+            None,
         )?;
         assert_eq!(u1.summary.remaining_uses, Some(1));
         assert_eq!(u1.caller_uid, 502);
@@ -1642,6 +1724,7 @@ mod tests {
             CapVerb::Http,
             Some("GET"),
             Some("https://api.cloudflare.com/client/v4/zones/z1"),
+            None,
         )?;
         assert_eq!(u2.summary.remaining_uses, Some(0));
         assert!(matches!(
@@ -1651,6 +1734,7 @@ mod tests {
                 CapVerb::Http,
                 Some("GET"),
                 Some("https://api.cloudflare.com/client/v4/zones/z1"),
+                None
             ),
             Err(PolicyError::UsesExhausted(_))
         ));
@@ -1677,12 +1761,12 @@ mod tests {
         clock.advance_secs(29);
         assert!(
             table
-                .authorize_use(&grant2.token, &cap_id, CapVerb::Http, None, None)
+                .authorize_use(&grant2.token, &cap_id, CapVerb::Http, None, None, None)
                 .is_ok()
         );
         clock.advance_secs(1);
         assert!(matches!(
-            table.authorize_use(&grant2.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&grant2.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::LeaseExpired(_))
         ));
         Ok(())
@@ -1783,15 +1867,15 @@ mod tests {
         let revoked_count = table.revoke_thread("thread-parent");
         assert_eq!(revoked_count, 3);
         assert!(matches!(
-            table.authorize_use(&parent.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&parent.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
         assert!(matches!(
-            table.authorize_use(&child.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&child.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
         assert!(matches!(
-            table.authorize_use(&grandchild.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&grandchild.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
 
@@ -1818,7 +1902,7 @@ mod tests {
         assert!(table.wipe_on_lock() >= 1);
         assert!(table.active_leases().is_empty());
         assert!(matches!(
-            table.authorize_use(&fresh.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&fresh.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::InvalidToken)
         ));
         Ok(())
@@ -1869,8 +1953,8 @@ mod tests {
             None,
             Some("thread-gc".to_owned()),
         )?;
-        let _ = table.authorize_use(&child.token, &cap_id, CapVerb::Http, None, None)?;
-        let _ = table.authorize_use(&child.token, &cap_id, CapVerb::Http, None, None)?;
+        let _ = table.authorize_use(&child.token, &cap_id, CapVerb::Http, None, None, None)?;
+        let _ = table.authorize_use(&child.token, &cap_id, CapVerb::Http, None, None, None)?;
         let _unrelated = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -1892,7 +1976,7 @@ mod tests {
         })?;
         assert!(table.revoke_thread("thread-parent") >= 2);
         assert!(matches!(
-            table.authorize_use(&grandchild.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&grandchild.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
 
@@ -1922,8 +2006,8 @@ mod tests {
             None,
             Some("thread-child-2".to_owned()),
         )?;
-        let _ = table.authorize_use(&root.token, &cap_id, CapVerb::Http, None, None)?;
-        let _ = table.authorize_use(&root.token, &cap_id, CapVerb::Http, None, None)?;
+        let _ = table.authorize_use(&root.token, &cap_id, CapVerb::Http, None, None, None)?;
+        let _ = table.authorize_use(&root.token, &cap_id, CapVerb::Http, None, None, None)?;
         let _unrelated2 = table.mint_lease(LeaseRequest {
             cap_id: cap_id.clone(),
             verb: CapVerb::Http,
@@ -1945,7 +2029,7 @@ mod tests {
         })?;
         assert!(table.revoke_thread("thread-parent-2") >= 1);
         assert!(matches!(
-            table.authorize_use(&child2.token, &cap_id, CapVerb::Http, None, None),
+            table.authorize_use(&child2.token, &cap_id, CapVerb::Http, None, None, None),
             Err(PolicyError::LeaseRevoked(_))
         ));
         Ok(())
@@ -1971,26 +2055,26 @@ mod tests {
         assert!(table.check_rule(&cap, CapVerb::Http).is_ok());
 
         assert_eq!(
-            table.check_approval_prompt(502, &cap),
+            table.check_approval_prompt(502, None, &cap),
             ApprovalPromptCheck::Allowed
         );
-        table.record_denial(502, &cap);
+        table.record_denial(502, None, &cap);
         assert!(matches!(
-            table.check_approval_prompt(502, &cap),
+            table.check_approval_prompt(502, None, &cap),
             ApprovalPromptCheck::SilentCooldown { remaining_secs: 60 }
         ));
         assert_eq!(
-            table.check_approval_prompt(503, &cap),
+            table.check_approval_prompt(503, None, &cap),
             ApprovalPromptCheck::Allowed
         );
         clock.advance_secs(59);
         assert!(matches!(
-            table.check_approval_prompt(502, &cap),
+            table.check_approval_prompt(502, None, &cap),
             ApprovalPromptCheck::SilentCooldown { remaining_secs: 1 }
         ));
         clock.advance_secs(1);
         assert_eq!(
-            table.check_approval_prompt(502, &cap),
+            table.check_approval_prompt(502, None, &cap),
             ApprovalPromptCheck::Allowed
         );
 
@@ -2328,6 +2412,7 @@ mod tests {
                     CapVerb::Http,
                     Some("GET"),
                     Some("https://api.cloudflare.com/client/v4/zones/z1"),
+                    None
                 )
                 .is_ok()
         );
@@ -2499,7 +2584,14 @@ mod tests {
             Err(PolicyError::InvalidAttenuation(_))
         ));
         assert!(matches!(
-            table.authorize_use(&grant.token, &cap, CapVerb::BrowserPasskey, None, None),
+            table.authorize_use(
+                &grant.token,
+                &cap,
+                CapVerb::BrowserPasskey,
+                None,
+                None,
+                None
+            ),
             Err(PolicyError::ScopeMismatch { .. })
         ));
         assert!(matches!(
@@ -3028,7 +3120,14 @@ mod tests {
         ));
         assert!(
             table
-                .authorize_use(&regular_grant.token, &exec_cap, CapVerb::Exec, None, None)
+                .authorize_use(
+                    &regular_grant.token,
+                    &exec_cap,
+                    CapVerb::Exec,
+                    None,
+                    None,
+                    None
+                )
                 .is_ok()
         );
 
@@ -3052,7 +3151,14 @@ mod tests {
             approved_by_key_id: Some("key-1".to_owned()),
         })?;
         assert!(matches!(
-            table.authorize_use(&capture_grant.token, &exec_cap, CapVerb::Exec, None, None,),
+            table.authorize_use(
+                &capture_grant.token,
+                &exec_cap,
+                CapVerb::Exec,
+                None,
+                None,
+                None
+            ),
             Err(PolicyError::ScopeMismatch { .. })
         ));
         assert!(matches!(
@@ -3092,6 +3198,7 @@ mod tests {
                 &fill_grant.token,
                 &fill_cap,
                 CapVerb::BrowserFill,
+                None,
                 None,
                 None
             ),
@@ -3163,6 +3270,7 @@ mod tests {
                 &capture_on_fill.token,
                 &fill_cap,
                 CapVerb::BrowserFill,
+                None,
                 None,
                 None
             ),
@@ -3325,7 +3433,7 @@ mod tests {
         );
         assert!(
             table
-                .authorize_use(&regular_grant.token, &cap, CapVerb::Exec, None, None)
+                .authorize_use(&regular_grant.token, &cap, CapVerb::Exec, None, None, None)
                 .is_ok()
         );
         Ok(())
@@ -3700,7 +3808,14 @@ mod tests {
         })?;
         let gen_exec_tok = gen_exec_grant.token.to_b64url();
         assert!(matches!(
-            table.authorize_use(&gen_exec_grant.token, &exec_cap, CapVerb::Exec, None, None,),
+            table.authorize_use(
+                &gen_exec_grant.token,
+                &exec_cap,
+                CapVerb::Exec,
+                None,
+                None,
+                None
+            ),
             Err(PolicyError::ScopeMismatch { .. })
         ));
         assert!(matches!(
@@ -3790,7 +3905,7 @@ mod tests {
             approved_by_key_id: Some("key-1".to_owned()),
         })?;
         assert!(matches!(
-            table.authorize_ssh_capability(502, &ssh_cap),
+            table.authorize_ssh_capability(502, &ssh_cap, None),
             Err(PolicyError::NeedsApproval(_))
         ));
         assert_eq!(
@@ -3836,7 +3951,14 @@ mod tests {
         ));
         assert!(
             table
-                .authorize_use(&regular_grant.token, &exec_cap, CapVerb::Exec, None, None,)
+                .authorize_use(
+                    &regular_grant.token,
+                    &exec_cap,
+                    CapVerb::Exec,
+                    None,
+                    None,
+                    None
+                )
                 .is_ok()
         );
 
@@ -4125,7 +4247,7 @@ mod tests {
         )?;
         let child_tok = child.token.to_b64url();
         assert!(matches!(
-            table.authorize_use(&child.token, &cap, CapVerb::Exec, None, None),
+            table.authorize_use(&child.token, &cap, CapVerb::Exec, None, None, None),
             Err(PolicyError::ScopeMismatch { .. })
         ));
         assert!(matches!(
@@ -4274,7 +4396,14 @@ mod tests {
         )?;
         let vault_tok = vault_grant.token.to_b64url();
         assert!(matches!(
-            table.authorize_use(&vault_grant.token, &exec_cap, CapVerb::Exec, None, None),
+            table.authorize_use(
+                &vault_grant.token,
+                &exec_cap,
+                CapVerb::Exec,
+                None,
+                None,
+                None
+            ),
             Err(PolicyError::ScopeMismatch { .. })
         ));
         assert!(matches!(
@@ -4335,7 +4464,7 @@ mod tests {
             Some(LeaseBinding::VaultExec(vault_binding.clone())),
         )?;
         assert!(matches!(
-            table.authorize_ssh_capability(502, &ssh_cap),
+            table.authorize_ssh_capability(502, &ssh_cap, None),
             Err(PolicyError::NeedsApproval(_))
         ));
         assert!(
@@ -4391,6 +4520,142 @@ mod tests {
                 .authorize_session_capability("sess-reg", &exec_cap, CapVerb::Exec, None, None)
                 .is_ok()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn listener_scope_namespace_helpers_are_exact() {
+        assert_eq!(scoped_thread_id("vm-1", "s"), "scope:vm-1:s");
+        assert_eq!(listener_scope_of("scope:vm-1:s"), Some("vm-1"));
+        assert_eq!(listener_scope_of("scope:vm-1"), None);
+        assert_eq!(listener_scope_of("plain"), None);
+        assert!(thread_in_listener_scope("plain", None));
+        assert!(!thread_in_listener_scope("scope:vm-1:s", None));
+        assert!(!thread_in_listener_scope("scope:broken", None));
+        assert!(thread_in_listener_scope("scope:vm-1:s", Some("vm-1")));
+        assert!(thread_in_listener_scope(
+            "scope:vm-1:scope:vm-2:s",
+            Some("vm-1")
+        ));
+        assert!(!thread_in_listener_scope("scope:vm-10:s", Some("vm-1")));
+        assert!(!thread_in_listener_scope("scope:vm-1:s", Some("vm-2")));
+        assert!(!thread_in_listener_scope("plain", Some("vm-1")));
+        assert!(!thread_in_listener_scope("scope::s", Some("")));
+    }
+
+    #[test]
+    fn authorize_use_rejects_foreign_listener_scope_before_debit() -> TestResult {
+        let mut table = CapTable::with_clock(FakeMonotonicClock::new());
+        let cap = CapId::new("cf.dns.write")?;
+        table.register_rule(sample_rule(
+            "cf.dns.write",
+            CapVerb::Http,
+            PendingState::Active,
+            ApprovalTier::Auto,
+        )?);
+        let mut primary_req = bare_request(&cap, CapVerb::Http, "p");
+        primary_req.max_uses = Some(2);
+        let primary = table.mint_lease(primary_req)?;
+        let mut scoped_req = bare_request(&cap, CapVerb::Http, &scoped_thread_id("vm-1", "p"));
+        scoped_req.max_uses = Some(2);
+        let scoped = table.mint_lease(scoped_req)?;
+        let uses = |table: &CapTable<FakeMonotonicClock>, id: &str| {
+            table
+                .active_leases()
+                .into_iter()
+                .find(|l| l.lease_id == id)
+                .and_then(|l| l.remaining_uses)
+        };
+        for (token, scope) in [
+            (&primary.token, Some("vm-1")),
+            (&scoped.token, None),
+            (&scoped.token, Some("vm-2")),
+        ] {
+            assert!(matches!(
+                table.authorize_use(token, &cap, CapVerb::Http, None, None, scope),
+                Err(PolicyError::ListenerScopeMismatch)
+            ));
+        }
+        assert_eq!(uses(&table, &primary.lease_id), Some(2));
+        assert_eq!(uses(&table, &scoped.lease_id), Some(2));
+        assert_eq!(
+            PolicyError::ListenerScopeMismatch.decision_code(),
+            latch_protocol::DecisionCode::Forbidden
+        );
+        table.authorize_use(&primary.token, &cap, CapVerb::Http, None, None, None)?;
+        table.authorize_use(&scoped.token, &cap, CapVerb::Http, None, None, Some("vm-1"))?;
+        assert_eq!(uses(&table, &primary.lease_id), Some(1));
+        assert_eq!(uses(&table, &scoped.lease_id), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn ssh_leases_cooldowns_and_revocation_respect_listener_scope() -> TestResult {
+        let mut table = CapTable::with_clock(FakeMonotonicClock::new());
+        let ssh = CapId::new("ssh.login")?;
+        let http = CapId::new("api.read")?;
+        table.register_rule(sample_rule(
+            "ssh.login",
+            CapVerb::Ssh,
+            PendingState::Active,
+            ApprovalTier::SignedApproval,
+        )?);
+        table.register_rule(sample_rule(
+            "api.read",
+            CapVerb::Http,
+            PendingState::Active,
+            ApprovalTier::Auto,
+        )?);
+        let primary = table.mint_lease(bare_request(&ssh, CapVerb::Ssh, "p"))?;
+        assert!(matches!(
+            table.authorize_ssh_capability(502, &ssh, Some("vm-1")),
+            Err(PolicyError::NeedsApproval(_))
+        ));
+        let scoped = table.mint_lease(bare_request(&ssh, CapVerb::Ssh, "scope:vm-1:p"))?;
+        assert_eq!(
+            table
+                .authorize_ssh_capability(502, &ssh, Some("vm-1"))?
+                .summary
+                .lease_id,
+            scoped.lease_id
+        );
+        assert_eq!(
+            table
+                .authorize_ssh_capability(502, &ssh, None)?
+                .summary
+                .lease_id,
+            primary.lease_id
+        );
+
+        table.record_denial(502, Some("vm-1"), &http);
+        assert!(matches!(
+            table.check_approval_prompt(502, Some("vm-1"), &http),
+            ApprovalPromptCheck::SilentCooldown { .. }
+        ));
+        assert_eq!(
+            table.check_approval_prompt(502, None, &http),
+            ApprovalPromptCheck::Allowed
+        );
+        assert_eq!(
+            table.check_approval_prompt(502, Some("vm-2"), &http),
+            ApprovalPromptCheck::Allowed
+        );
+
+        let scoped_http = table.mint_lease(bare_request(&http, CapVerb::Http, "scope:vm-1:q"))?;
+        let other_http = table.mint_lease(bare_request(&http, CapVerb::Http, "scope:vm-2:q"))?;
+        let primary_http = table.mint_lease(bare_request(&http, CapVerb::Http, "q"))?;
+        assert_eq!(
+            table.revoke_scope_leases_for_caps("vm-1", |id| id == &http),
+            1
+        );
+        let active: Vec<String> = table
+            .active_leases()
+            .into_iter()
+            .map(|l| l.lease_id)
+            .collect();
+        assert!(!active.contains(&scoped_http.lease_id));
+        assert!(active.contains(&other_http.lease_id));
+        assert!(active.contains(&primary_http.lease_id));
         Ok(())
     }
 }

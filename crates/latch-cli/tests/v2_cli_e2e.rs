@@ -818,6 +818,8 @@ async fn multi_target_backup_profile_lifecycle_sops_and_hardware_gated_destructi
         backup: None,
         capabilities: Vec::new(),
         alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
     };
     let personal_daemon = LatchDaemon::start(
         personal_cfg,
@@ -2516,4 +2518,521 @@ mod vault_delete {
         daemon.shutdown().await;
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn cli_fleet_propagate_resumes_with_request_id_and_approval_token_without_repreparing()
+-> TestResult {
+    use latch_bitwarden::{DecryptedLogin, VaultItem};
+    use latch_crypto::store::VaultMasterKey;
+    use latch_daemon::{CapabilityConfig, DaemonSection, UnsealMode, VaultBackend, VaultConfig};
+    use latch_platform::MemoryUnsealer;
+    use latch_protocol::{
+        AdminEnvelope, AdminRequest, AdminResponse, AdminResponsePayload, ApprovalResponse,
+        ApprovalTier, AuthScheme, CapId, CapVerb, DecisionCode, PendingState,
+    };
+
+    let make_exec_cap = |id: &str, item_id: &str, env_var: &str| CapabilityConfig {
+        id: id.to_owned(),
+        verb: CapVerb::Exec,
+        description: format!("Exec capability {id}"),
+        target: None,
+        methods: vec!["GET".to_owned()],
+        approval_tier: ApprovalTier::Auto,
+        state: PendingState::Active,
+        default_ttl_secs: 300,
+        default_max_uses: None,
+        vault_item_id: Some(item_id.to_owned()),
+        vault_id: None,
+        vault_field: None,
+        service_prefix: None,
+        forward_mitm: false,
+        scheme: "https".to_owned(),
+        host: None,
+        port: None,
+        path_glob: "/**".to_owned(),
+        slot_header: "Authorization".to_owned(),
+        slot_body_field: None,
+        allow_credential_minting: false,
+        oauth_capture: false,
+        oauth_token_url: None,
+        oauth_scope: None,
+        oauth_audience: None,
+        oauth_client_id: None,
+        block_redirects: false,
+        allow_private_ip: false,
+        max_request_body_bytes: None,
+        auth_scheme: AuthScheme::None,
+        base_url_env: None,
+        placeholder_prefix: None,
+        placeholder: None,
+        header_prefix: None,
+        oci_key_id: None,
+        aws_region: None,
+        aws_service: None,
+        aws_allowed_regions: Vec::new(),
+        aws_endpoint_override: None,
+        github_app_id: None,
+        github_installation_id: None,
+        github_api_base: None,
+        tailscale_api_base: None,
+        env_var: Some(env_var.to_owned()),
+        ssh_allow_sshsig: false,
+        ssh_allow_login: true,
+        ssh_require_session_bind: true,
+        ssh_allowed_host_keys_b64: Vec::new(),
+        ssh_allow_forwarding: false,
+        browser_fillable: false,
+        cookie_domain: None,
+        allowed_cookie_names: Vec::new(),
+        upstream_base_path: String::new(),
+    };
+
+    let send_admin = |sock: &Path, request: AdminRequest| {
+        let sock = sock.to_path_buf();
+        async move {
+            let mut stream = tokio::net::UnixStream::connect(&sock).await?;
+            let line = encode_ndjson_line(&AdminEnvelope {
+                v: 1,
+                id: "cli-fleet-test".to_owned(),
+                request,
+            })?;
+            stream.write_all(line.as_bytes()).await?;
+            stream.flush().await?;
+            let mut reader = BufReader::new(stream);
+            let mut reply = String::new();
+            reader.read_line(&mut reply).await?;
+            let resp: AdminResponse = decode_ndjson_line(&reply)?;
+            Ok::<_, Box<dyn std::error::Error>>(resp)
+        }
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let shim_dir = tmp.path().join("shims");
+    std::fs::create_dir_all(&shim_dir)?;
+    let ssh_log = tmp.path().join("ssh-calls.log");
+    write_executable(
+        &shim_dir.join("ssh"),
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    break
+  fi
+  shift
+done
+host="$1"
+shift
+cmd="$1"
+printf '%s\n' "$cmd" >> "$FAKE_SSH_LOG"
+exec /bin/sh -c "$cmd"
+"#,
+    )?;
+
+    let src_dir = tmp.path().join("src");
+    let src_keys = src_dir.join("keys");
+    std::fs::create_dir_all(&src_keys)?;
+    let sk = SigningKey::random(&mut OsRng);
+    let spki = sk.verifying_key().to_public_key_der()?;
+    let kid = key_id(spki.as_bytes());
+    let key_file = KeyFile {
+        version: 1,
+        key_id: kid.clone(),
+        label: "fleet-cli-test".to_owned(),
+        alg: "es256".to_owned(),
+        public_key: b64::encode(spki.as_bytes()),
+        security_level: "strongbox".to_owned(),
+        enrolled_at: "2026-12-20T00:00:00Z".to_owned(),
+        attestation_summary: None,
+        webauthn: None,
+        synced: false,
+        aaguid: None,
+    };
+    std::fs::write(
+        src_keys.join(format!("{kid}.json")),
+        serde_json::to_vec_pretty(&key_file)?,
+    )?;
+
+    let make_daemon_section =
+        |dir: &Path, keys_dir: PathBuf, hostname: &str, unseal_mode: Option<UnsealMode>| {
+            Ok::<_, Box<dyn std::error::Error>>(DaemonSection {
+                agent_socket: dir.join("agent.sock"),
+                browser_socket: None,
+                admin_socket: dir.join("admin.sock"),
+                ssh_agent_socket: None,
+                reverse_proxy_addr: Some("127.0.0.1:0".parse()?),
+                forward_proxy_addr: Some("127.0.0.1:0".parse()?),
+                vault_db_path: dir.join("vault.sqlite"),
+                audit_log_path: dir.join("audit.jsonl"),
+                audit_head_path: dir.join("audit.head"),
+                keys_dirs: vec![keys_dir],
+                backup_dir: None,
+                user: "alice".to_owned(),
+                hostname: hostname.to_owned(),
+                machine_id: b64::encode(&[0x55u8; 32]),
+                browser_cookie_socket: None,
+                allow_synced_passkeys: false,
+                allow_loopback_http: false,
+                blocked_env_prefixes: latch_daemon::config::default_blocked_env_prefixes(),
+                default_adhoc_route_tier: ApprovalTier::SignedApproval,
+                default_inject_file_tier: ApprovalTier::SignedApproval,
+                default_credential_helper_tier: ApprovalTier::SignedApproval,
+                allow_non_root_keys_dir: true,
+                allow_debugger_attach: true,
+                allow_loopback_proxy_targets: true,
+                strict_forward_proxy: true,
+                global_oauth_capture_guard: false,
+                allowlisted_tunnel_hosts: Vec::new(),
+                agent_allowed_uids: Vec::new(),
+                ssh_allowed_uids: Vec::new(),
+                browser_allowed_uids: Vec::new(),
+                admin_allowed_uids: Vec::new(),
+                agent_socket_group: None,
+                agent_socket_mode: Some(0o600),
+                ssh_socket_mode: Some(0o600),
+                unseal_mode,
+                age_se_identity_path: None,
+                sealed_master_key_path: None,
+                age_bin: None,
+                profile: Some("personal".to_owned()),
+                allow_vault_browser_fill: false,
+                default_browser_fill_tier: ApprovalTier::SignedApproval,
+                default_vault_exec_tier: ApprovalTier::SignedApproval,
+                capture_exec_approval_tier: ApprovalTier::Auto,
+                capture_save_approval_tier: ApprovalTier::Auto,
+                generate_login_approval_tier: ApprovalTier::Auto,
+                generate_alias_approval_tier: ApprovalTier::Auto,
+                auto_sync_interval_secs: None,
+            })
+        };
+
+    let src_cfg = DaemonConfig {
+        config_version: 2,
+        approvers: Vec::new(),
+        vaults: Vec::new(),
+        daemon: make_daemon_section(&src_dir, src_keys, "macbook.lan", None)?,
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: vec![make_exec_cap("deploy.exec", "item-exec", "DEPLOY_TOK")],
+        alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: vec![latch_daemon::FleetTargetConfig {
+            name: "worker-01.lan".to_owned(),
+            ssh_host: "worker-01.lan".to_owned(),
+            capabilities: vec![CapId::new("deploy.exec")?],
+            remote_profile: Some("personal".to_owned()),
+            remote_admin_socket: None,
+            remote_latch_bin: None,
+            prune: true,
+            allow_shared_items: false,
+        }],
+    };
+    let xdg_cfg = tmp.path().join("xdg-cfg");
+    std::fs::create_dir_all(xdg_cfg.join("latch"))?;
+    std::fs::write(xdg_cfg.join("latch/latch.toml"), toml::to_string(&src_cfg)?)?;
+    let src_daemon = LatchDaemon::start(
+        src_cfg,
+        None,
+        Some(Arc::new(MemoryUnsealer::new(VaultMasterKey::generate()?))),
+        Vec::new(),
+    )
+    .await?;
+    src_daemon.state().store_vault_item(&VaultItem {
+        id: "item-exec".to_owned(),
+        cipher_type: 1,
+        revision_date: "2026-12-20T00:00:00Z".to_owned(),
+        organization_id: None,
+        folder_id: None,
+        collection_ids: Vec::new(),
+        browser_fillable: false,
+        name: "Deploy".to_owned(),
+        notes: None,
+        login: Some(DecryptedLogin {
+            username: None,
+            password: Some("cli-resume-secret".to_owned()),
+            totp: None,
+            uris: Vec::new(),
+            passkeys: Vec::new(),
+        }),
+        fields: Vec::new(),
+    })?;
+
+    let dst_dir = tmp.path().join("dst");
+    let dst_keys = dst_dir.join("keys");
+    std::fs::create_dir_all(&dst_keys)?;
+    let mut dst_sec = make_daemon_section(
+        &dst_dir,
+        dst_keys,
+        "worker-01.lan",
+        Some(UnsealMode::Ephemeral),
+    )?;
+    dst_sec.vault_db_path = dst_dir.join("never-created/vault.sqlite");
+    let dst_cfg = DaemonConfig {
+        config_version: 2,
+        approvers: Vec::new(),
+        vaults: Vec::new(),
+        daemon: dst_sec,
+        vault: Some(VaultConfig {
+            backend: VaultBackend::Local,
+        }),
+        bitwarden: None,
+        backup: None,
+        capabilities: vec![make_exec_cap("deploy.exec", "item-exec", "DEPLOY_TOK")],
+        alias_providers: Vec::new(),
+        scoped_listeners: Vec::new(),
+        fleet_targets: Vec::new(),
+    };
+    let dst_daemon = LatchDaemon::start(dst_cfg, None, None, Vec::new()).await?;
+
+    let latch_bin = env!("CARGO_BIN_EXE_latch");
+    let path_env = format!(
+        "{}:{}",
+        shim_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_cli = |args: Vec<String>| {
+        let path_env = path_env.clone();
+        let ssh_log = ssh_log.clone();
+        let xdg_cfg = xdg_cfg.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                Command::new(latch_bin)
+                    .args(&args)
+                    .env("PATH", path_env)
+                    .env("FAKE_SSH_LOG", ssh_log)
+                    .env("XDG_CONFIG_HOME", xdg_cfg)
+                    .output()
+            })
+            .await?
+        }
+    };
+
+    let src_sock = src_daemon.admin_socket_path().display().to_string();
+    let dst_sock = dst_daemon.admin_socket_path().display().to_string();
+
+    let out1 = run_cli(vec![
+        "--admin-socket".to_owned(),
+        src_sock.clone(),
+        "--json".to_owned(),
+        "fleet".to_owned(),
+        "propagate".to_owned(),
+        "worker-01.lan".to_owned(),
+        "--cap".to_owned(),
+        "deploy.exec".to_owned(),
+        "--remote-profile".to_owned(),
+        "worker".to_owned(),
+        "--remote-admin-socket".to_owned(),
+        dst_sock.clone(),
+        "--remote-latch-bin".to_owned(),
+        latch_bin.to_owned(),
+        "--wait".to_owned(),
+        "0".to_owned(),
+    ])
+    .await?;
+    assert_eq!(
+        out1.status.code(),
+        Some(4),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let pend1: AdminResponse = serde_json::from_slice(&out1.stdout)?;
+    assert_eq!(pend1.code, DecisionCode::NeedsApproval);
+    let Some(AdminResponsePayload::PropagateSliceApprovalPending {
+        request_id: req1,
+        receive_id: rcv1,
+        ..
+    }) = pend1.payload
+    else {
+        return Err(format!("expected PropagateSliceApprovalPending, got {pend1:?}").into());
+    };
+
+    let payload1 = send_admin(
+        src_daemon.admin_socket_path(),
+        AdminRequest::GetPendingApproval {
+            request_id: req1.clone(),
+        },
+    )
+    .await?;
+    let Some(AdminResponsePayload::PendingApprovalPayload { payload_b64url, .. }) =
+        payload1.payload
+    else {
+        return Err("expected PendingApprovalPayload".into());
+    };
+    let canonical = b64::decode(&payload_b64url).ok_or("invalid b64url")?;
+    let sig: DerSignature = sk.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &canonical));
+    let delivered1 = send_admin(
+        src_daemon.admin_socket_path(),
+        AdminRequest::DeliverApproval {
+            request_id: req1.clone(),
+            payload_b64url,
+            response: ApprovalResponse {
+                key_id: kid.clone(),
+                alg: "es256-der".to_owned(),
+                signature: b64::encode(sig.as_bytes()),
+                webauthn: None,
+            },
+        },
+    )
+    .await?;
+    assert!(delivered1.ok);
+
+    let resume1 = run_cli(vec![
+        "--admin-socket".to_owned(),
+        src_sock.clone(),
+        "--json".to_owned(),
+        "fleet".to_owned(),
+        "propagate".to_owned(),
+        "worker-01.lan".to_owned(),
+        "--remote-admin-socket".to_owned(),
+        dst_sock.clone(),
+        "--remote-latch-bin".to_owned(),
+        latch_bin.to_owned(),
+        "--request-id".to_owned(),
+        req1,
+    ])
+    .await?;
+    assert_eq!(
+        resume1.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&resume1.stdout),
+        String::from_utf8_lossy(&resume1.stderr)
+    );
+    assert!(!dst_daemon.state().is_locked());
+    let log_after_req = std::fs::read_to_string(&ssh_log)?;
+    let prepare_count_1 = log_after_req
+        .lines()
+        .filter(|line| line.contains("prepare-receive"))
+        .count();
+    assert_eq!(prepare_count_1, 1, "ssh log:\n{log_after_req}");
+    assert!(
+        log_after_req.lines().any(|line| {
+            line.contains("receive")
+                && line.contains(&rcv1)
+                && line.contains("--prune")
+                && line.contains("'--profile' 'worker'")
+        }),
+        "ssh log:\n{log_after_req}"
+    );
+
+    let out2 = run_cli(vec![
+        "--admin-socket".to_owned(),
+        src_sock.clone(),
+        "--json".to_owned(),
+        "fleet".to_owned(),
+        "propagate".to_owned(),
+        "worker-01.lan".to_owned(),
+        "--cap".to_owned(),
+        "deploy.exec".to_owned(),
+        "--no-prune".to_owned(),
+        "--remote-admin-socket".to_owned(),
+        dst_sock.clone(),
+        "--remote-latch-bin".to_owned(),
+        latch_bin.to_owned(),
+        "--wait".to_owned(),
+        "0".to_owned(),
+    ])
+    .await?;
+    assert_eq!(out2.status.code(), Some(4));
+    let pend2: AdminResponse = serde_json::from_slice(&out2.stdout)?;
+    let Some(AdminResponsePayload::PropagateSliceApprovalPending {
+        request_id: req2,
+        receive_id: rcv2,
+        ..
+    }) = pend2.payload
+    else {
+        return Err(format!("expected second pending, got {pend2:?}").into());
+    };
+
+    let payload2 = send_admin(
+        src_daemon.admin_socket_path(),
+        AdminRequest::GetPendingApproval {
+            request_id: req2.clone(),
+        },
+    )
+    .await?;
+    let Some(AdminResponsePayload::PendingApprovalPayload {
+        payload_b64url: p2_b64,
+        ..
+    }) = payload2.payload
+    else {
+        return Err("expected second PendingApprovalPayload".into());
+    };
+    let canonical2 = b64::decode(&p2_b64).ok_or("invalid b64url")?;
+    let sig2: DerSignature = sk.sign(&signed_message(LATCH_CAPABILITY_CONTEXT, &canonical2));
+    let delivered2 = send_admin(
+        src_daemon.admin_socket_path(),
+        AdminRequest::DeliverApproval {
+            request_id: req2.clone(),
+            payload_b64url: p2_b64,
+            response: ApprovalResponse {
+                key_id: kid,
+                alg: "es256-der".to_owned(),
+                signature: b64::encode(sig2.as_bytes()),
+                webauthn: None,
+            },
+        },
+    )
+    .await?;
+    assert!(delivered2.ok);
+    let granted2 = send_admin(
+        src_daemon.admin_socket_path(),
+        AdminRequest::WaitAdminApproval {
+            request_id: req2,
+            timeout_secs: 5,
+        },
+    )
+    .await?;
+    let Some(AdminResponsePayload::AdminApprovalGranted { approval_token, .. }) = granted2.payload
+    else {
+        return Err(format!("expected AdminApprovalGranted, got {granted2:?}").into());
+    };
+
+    let resume2 = run_cli(vec![
+        "--admin-socket".to_owned(),
+        src_sock,
+        "--json".to_owned(),
+        "fleet".to_owned(),
+        "propagate".to_owned(),
+        "worker-01.lan".to_owned(),
+        "--remote-admin-socket".to_owned(),
+        dst_sock,
+        "--remote-latch-bin".to_owned(),
+        latch_bin.to_owned(),
+        "--approval-token".to_owned(),
+        approval_token,
+    ])
+    .await?;
+    assert_eq!(
+        resume2.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&resume2.stdout),
+        String::from_utf8_lossy(&resume2.stderr)
+    );
+    let summary2: serde_json::Value = serde_json::from_slice(&resume2.stdout)?;
+    assert_eq!(
+        summary2["active_capabilities"],
+        serde_json::json!([CapId::new("deploy.exec")?.as_str()])
+    );
+    let log_after_tok = std::fs::read_to_string(&ssh_log)?;
+    let prepare_count_2 = log_after_tok
+        .lines()
+        .filter(|line| line.contains("prepare-receive"))
+        .count();
+    assert_eq!(prepare_count_2, 2, "ssh log:\n{log_after_tok}");
+    assert!(
+        log_after_tok.lines().any(|line| {
+            line.contains("receive") && line.contains(&rcv2) && line.contains("--no-prune")
+        }),
+        "ssh log:\n{log_after_tok}"
+    );
+
+    src_daemon.shutdown().await;
+    dst_daemon.shutdown().await;
+    Ok(())
 }

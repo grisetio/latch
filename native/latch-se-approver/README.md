@@ -4,15 +4,47 @@ Standalone macOS Secure Enclave local approver helper for Latch (`latch-approval
 
 It stores a CryptoKit `SecureEnclave.P256.Signing.PrivateKey` as an opaque `dataRepresentation` blob inside a `0600` key file rather than the macOS Keychain, so it requires no Apple Team ID, provisioning profile, or signing entitlements and works from unsigned CLI or Nix builds.
 
-## Build
+## Enroll Touch ID
+
+Run this **as your login user**, with Touch ID set up and available. Do not prefix it with `sudo`.
+
+```sh
+latch-se-approver enroll
+```
+
+This creates a Secure Enclave P-256 key and installs only its public key. If `latch init` already created your key, use the command it printed instead. For example, for the default profile:
+
+```sh
+latch-se-approver enroll \
+  --key-file "${XDG_DATA_HOME:-$HOME/.local/share}/latch/se-approver.key" \
+  --label latch-personal-touch-id --reuse-existing
+```
+
+| Option | Behavior |
+| --- | --- |
+| `--key-file PATH` | Defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/latch/se-approver.key`. If neither variable is set, the home fallback is `/tmp/latch-home-<uid>`. New keys require a private `0700` parent directory. |
+| `--label LABEL` | Defaults to `<short-hostname> Touch ID`. Use 1 to 128 printable characters. |
+| `--reuse-existing` | Requires a local JSON key owned by you and inaccessible to group and others. Never generates or overwrites a key. |
+| `--json` | On success, prints `keyFile`, `keyId`, `comparisonCode`, `label`, `enrolledAt`, and `target` as one JSON object on stdout. Diagnostics go to stderr. |
+
+The helper restores the local key, checks its public key and any recorded Touch ID state, and shows the comparison code before requesting administrator approval. Only the public JSON goes to the installer through `sudo`. The helper then verifies the root-owned `0644` file at `/etc/latch/keys/<user>/<keyId>.json`. A retry with the same public key preserves the original label and enrollment time. A different key, unsafe permissions, or a symlink fails closed.
+
+**If installation is refused:** Keep the local `.key` file private. The resolved helper must be root-owned and not group- or world-writable, and every directory up to `/` must be root-owned and not world-writable (group-writable directories are accepted only when protected by the sticky bit, such as `/nix/store`). A development build or a user-owned package prefix fails this check. Ask an administrator to install a verified copy in a protected location such as `/nix/store` or `/usr/local/bin`. Use that copy to run the printed `--reuse-existing` command. If you simply declined `sudo`, retry the printed command when ready. For a custom public key directory, follow the manual installation instructions from `latch init` instead.
+
+## Build and test
 
 ```sh
 swiftc -O main.swift -o latch-se-approver
 ```
 
-Requires macOS with a Secure Enclave and Touch ID enrolled.
+The enrollment tests run on macOS without root or Secure Enclave hardware. From this directory:
 
-## Subcommands
+```sh
+swiftc -O -D LATCH_SE_TEST main.swift EnrollmentTests.swift -o enrollment-tests
+./enrollment-tests --verbose
+```
+
+## Lower-level commands
 
 ### `keygen`
 
@@ -21,11 +53,7 @@ Generates a Secure Enclave P-256 signing key protected by `[.privateKeyUsage, .b
 ```sh
 latch-se-approver keygen \
   --key-file ~/.local/share/latch/se-approver.key \
-  --label "MacBook Touch ID" \
-  > /tmp/<keyId>.json
-
-sudo install -d -o root -m 0755 "/etc/latch/keys/$USER"
-sudo install -o root -m 0644 /tmp/<keyId>.json "/etc/latch/keys/$USER/<keyId>.json"
+  --label "MacBook Touch ID"
 ```
 
 ### `info`

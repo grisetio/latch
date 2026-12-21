@@ -31,11 +31,14 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use latch_crypto::secret::SecretString;
-use latch_policy::{HttpPolicyRule, HttpRequestTarget, InjectionSlot, match_http_request};
+use latch_policy::{
+    HttpPolicyRule, HttpRequestTarget, InjectionSlot, match_http_request, scoped_thread_id,
+    thread_in_listener_scope,
+};
 use latch_protocol::{CapId, CapVerb, DecisionCode};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock, Weak};
@@ -60,6 +63,7 @@ pub struct AuthContext {
     pub method: String,
     pub path: String,
     pub header_slot: Option<String>,
+    pub listener_scope: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +253,20 @@ pub struct ProxySharedState {
     pub session_ca: Arc<SessionCa>,
     pub authorizer: Arc<dyn ProxyAuthorizer>,
     pub oauth_capture_cb: Option<OAuthCaptureCallback>,
+    pub listener_scope: Option<String>,
+    pub allowed_caps: Option<Arc<RwLock<BTreeSet<CapId>>>>,
+}
+
+impl ProxySharedState {
+    pub fn grant_in_scope(&self, grant: &RunProxyGrant) -> bool {
+        thread_in_listener_scope(&grant.session_id, self.listener_scope.as_deref())
+    }
+
+    pub fn cap_in_scope(&self, cap_id: &CapId) -> bool {
+        self.allowed_caps
+            .as_ref()
+            .is_none_or(|caps| caps.read().is_ok_and(|allowed| allowed.contains(cap_id)))
+    }
 }
 
 type ProxyBody = BoxBody<Bytes, std::io::Error>;
@@ -304,20 +322,7 @@ impl ReverseProxyServer {
                         let Ok((stream, _peer)) = accept_res else {
                             continue;
                         };
-                        let st = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let st = Arc::clone(&st);
-                                async move {
-                                    Ok::<_, Infallible>(handle_reverse_request(st, req).await)
-                                }
-                            });
-                            let _ = server_http1::Builder::new()
-                                .preserve_header_case(false)
-                                .serve_connection(io, svc)
-                                .await;
-                        });
+                        tokio::spawn(serve_reverse_connection(Arc::clone(&state), stream));
                     }
                 }
             }
@@ -378,6 +383,21 @@ impl ForwardProxyServer {
     }
 }
 
+pub async fn serve_reverse_connection<IO>(state: Arc<ProxySharedState>, stream: IO)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(handle_reverse_request(st, req).await) }
+    });
+    let _ = server_http1::Builder::new()
+        .preserve_header_case(false)
+        .serve_connection(io, svc)
+        .await;
+}
+
 async fn handle_reverse_request(
     state: Arc<ProxySharedState>,
     req: Request<Incoming>,
@@ -410,7 +430,11 @@ async fn handle_reverse_request(
 
     let path = req.uri().path().to_owned();
     let (run, service_name, rest) = if path == "/_run" || path.starts_with("/_run/") {
-        let Some((grant, prefix, rest)) = state.run_registry.lookup_reverse(&path) else {
+        let Some((grant, prefix, rest)) = state
+            .run_registry
+            .lookup_reverse(&path)
+            .filter(|(grant, _, _)| state.grant_in_scope(grant))
+        else {
             return forbidden_run();
         };
         (Some(grant), prefix, rest)
@@ -473,6 +497,9 @@ async fn handle_reverse_request(
             format!("latch: unknown proxy service `{service_name}`"),
         );
     };
+    if !state.cap_in_scope(route.cap_id) {
+        return forbidden_scope();
+    }
 
     execute_guarded_proxy(
         state,
@@ -491,6 +518,13 @@ async fn handle_reverse_request(
 
 fn forbidden_run() -> Response<ProxyBody> {
     error_response(StatusCode::FORBIDDEN, "latch: invalid or revoked run grant")
+}
+
+fn forbidden_scope() -> Response<ProxyBody> {
+    error_response(
+        StatusCode::FORBIDDEN,
+        "latch: forbidden: capability outside this listener's scope",
+    )
 }
 
 fn covers(policy: &HttpPolicyRule, host: &str, port: u16) -> bool {
@@ -563,10 +597,19 @@ async fn dispatch_forward(
             let Ok(run) = state.run_registry.lookup_proxy_authorization(req.headers()) else {
                 return forbidden_run();
             };
+            if run
+                .as_ref()
+                .is_some_and(|grant| !state.grant_in_scope(grant))
+            {
+                return forbidden_run();
+            }
             (run, Some(scheme), None)
         }
         ForwardSource::Tunnel(TunnelAuth::Run(weak)) => {
-            let Some(grant) = weak.upgrade().filter(|g| state.run_registry.is_active(g)) else {
+            let Some(grant) = weak
+                .upgrade()
+                .filter(|g| state.run_registry.is_active(g) && state.grant_in_scope(g))
+            else {
                 return forbidden_run();
             };
             (Some(grant), None, None)
@@ -703,6 +746,12 @@ async fn handle_connect_tunnel(
     let Ok(run) = state.run_registry.lookup_proxy_authorization(req.headers()) else {
         return forbidden_run();
     };
+    if run
+        .as_ref()
+        .is_some_and(|grant| !state.grant_in_scope(grant))
+    {
+        return forbidden_run();
+    }
     let run_host = run.as_ref().is_some_and(|g| {
         g.forward_routes
             .iter()
@@ -923,6 +972,15 @@ async fn execute_guarded_proxy(
             "latch: missing, ambiguous or misplaced credential",
         );
     };
+    if dispatch
+        .run
+        .is_some_and(|grant| !state.grant_in_scope(grant))
+    {
+        return forbidden_run();
+    }
+    if !state.cap_in_scope(route.cap_id) {
+        return forbidden_scope();
+    }
     let limit = request_body_limit(route.max_request_body_bytes);
     if body.len() > limit {
         return error_response(
@@ -958,12 +1016,15 @@ async fn execute_guarded_proxy(
             (grant.session_id.clone(), lease, Some(grant.caller_uid))
         }
         None => {
-            let session_id = parts
+            let raw_session = parts
                 .headers
                 .get("x-latch-session")
                 .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
                 .unwrap_or_default();
+            let session_id = match state.listener_scope.as_deref() {
+                Some(scope) => scoped_thread_id(scope, raw_session),
+                None => raw_session.to_owned(),
+            };
             let lease = extract_lease_token(&parts.headers, kind)
                 .or_else(|| dispatch.connect_lease.map(str::to_owned))
                 .or_else(|| match kind {
@@ -1004,6 +1065,7 @@ async fn execute_guarded_proxy(
             .map_or(path_and_query, |(p, _)| p)
             .to_owned(),
         header_slot: slot_label,
+        listener_scope: state.listener_scope.clone(),
     };
 
     if let Ok(reg) = state.secret_registry.read()
@@ -2168,6 +2230,8 @@ mod tests {
             session_ca: Arc::new(SessionCa::generate()?),
             authorizer,
             oauth_capture_cb: None,
+            listener_scope: None,
+            allowed_caps: None,
         }))
     }
 
