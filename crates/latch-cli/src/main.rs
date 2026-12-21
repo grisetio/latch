@@ -20,12 +20,12 @@ use latch_policy::AuditLedger;
 use latch_protocol::{
     AdminRequest, AdminResponse, AdminResponsePayload, AgentRequest, AgentResponse,
     AgentResponsePayload, ApprovalTier, BackupMaterial, BitwardenSyncCredentials, BrowserFillState,
-    CapId, CapVerb, CaptureSummary, DEFAULT_SESSION_ENV_VARS, DecisionCode, HttpRunMode,
-    OriginItemSummary, UnlockMaterial, VaultDeleteOutcome, VaultDeletePlan, VaultDeleteResult,
-    VaultItemKind, VaultItemListEntry, format_latch_error,
+    CapId, CapVerb, CaptureMetadataField, CaptureSummary, DEFAULT_SESSION_ENV_VARS, DecisionCode,
+    HttpRunMode, OriginItemSummary, UnlockMaterial, VaultDeleteOutcome, VaultDeletePlan,
+    VaultDeleteResult, VaultItemKind, VaultItemListEntry, format_latch_error,
 };
 use profile::{DEFAULT_PROFILE, ProfileCreateArgs};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -966,6 +966,12 @@ enum CaptureCommands {
         name: String,
         #[arg(long, help = "Custom field holding the value (default `value`)")]
         field: Option<String>,
+        #[arg(
+            long,
+            value_name = "NAME=VALUE",
+            help = "Non-secret companion text field stored alongside the captured secret (for public metadata such as `client_id`, `app_id`, `installation_id`, `access_key_id`, or `username`; custom `username` is referenced as `field:username`; never pass secrets here; repeatable)"
+        )]
+        meta: Vec<String>,
         #[arg(long, help = "Drop the capture after a successful save")]
         drop: bool,
         #[arg(long, allow_hyphen_values = true)]
@@ -2786,6 +2792,77 @@ fn wait_for_approval(
     decision_to_exit_code(&resp)
 }
 
+fn is_forbidden_meta_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn parse_capture_meta(
+    raw: &[String],
+    secret_field: &str,
+) -> Result<Vec<CaptureMetadataField>, String> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    let mut seen = HashSet::with_capacity(raw.len());
+    let secret_lower = secret_field.trim().to_ascii_lowercase();
+    for pair in raw {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err("invalid `--meta`: expected `NAME=VALUE`".to_owned());
+        };
+        if name.chars().any(is_forbidden_meta_char) || value.chars().any(is_forbidden_meta_char) {
+            return Err("invalid `--meta`: must not contain control characters".to_owned());
+        }
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err("invalid `--meta`: field name must not be empty".to_owned());
+        }
+        let lower = trimmed_name.to_ascii_lowercase();
+        if lower == secret_lower {
+            return Err(format!(
+                "invalid `--meta`: field `{}` collides with `--field`",
+                terminal_safe(trimmed_name)
+            ));
+        }
+        if !seen.insert(lower) {
+            return Err(format!(
+                "duplicate `--meta` field `{}`",
+                terminal_safe(trimmed_name)
+            ));
+        }
+        if value.trim().is_empty() {
+            return Err(format!(
+                "invalid `--meta`: value for `{}` must not be empty",
+                terminal_safe(trimmed_name)
+            ));
+        }
+        parsed.push(CaptureMetadataField {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn capture_saved_meta_names<'a>(item_fields: &'a [String], field_name: &str) -> Vec<&'a str> {
+    item_fields
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            *name != field_name
+                && !name
+                    .trim()
+                    .get(.."latch.".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("latch."))
+        })
+        .collect()
+}
+
 fn capture_command(
     agent_sock: &Path,
     session_id: &str,
@@ -2799,19 +2876,45 @@ fn capture_command(
             capture_id,
             name,
             field,
+            meta,
             drop,
             lease,
             wait,
-        } => AgentRequest::CaptureSave {
-            capture_id,
-            name,
-            field_name: field,
-            drop_after: drop,
-            lease_token: lease,
-            wait_timeout_secs: wait.map(|s| s.clamp(1, MAX_WAIT_SECS)),
-        },
+        } => {
+            let parsed_meta = match parse_capture_meta(&meta, field.as_deref().unwrap_or("value")) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    eprintln!("latch: {msg}");
+                    return EXIT_ERROR;
+                }
+            };
+            let wait_timeout_secs = wait.map(|s| s.clamp(1, MAX_WAIT_SECS));
+            if parsed_meta.is_empty() {
+                AgentRequest::CaptureSave {
+                    capture_id,
+                    name,
+                    field_name: field,
+                    drop_after: drop,
+                    lease_token: lease,
+                    wait_timeout_secs,
+                }
+            } else {
+                AgentRequest::CaptureSaveWithMeta {
+                    capture_id,
+                    name,
+                    field_name: field,
+                    meta: parsed_meta,
+                    drop_after: drop,
+                    lease_token: lease,
+                    wait_timeout_secs,
+                }
+            }
+        }
     };
-    let is_save = matches!(request, AgentRequest::CaptureSave { .. });
+    let is_save = matches!(
+        request,
+        AgentRequest::CaptureSave { .. } | AgentRequest::CaptureSaveWithMeta { .. }
+    );
     let resp = match send_agent_request(agent_sock, session_id, request) {
         Ok(r) => r,
         Err(e) => return fail_broker_down(&e.to_string()),
@@ -2843,12 +2946,29 @@ fn capture_command(
                 field_name,
                 backend,
                 dropped,
-            }) => println!(
-                "saved item_id={} name={} field={} backend={backend} dropped={dropped}",
-                item.id,
-                terminal_safe(&item.name),
-                terminal_safe(field_name),
-            ),
+            }) => {
+                let meta_names = capture_saved_meta_names(&item.field_names, field_name);
+                if meta_names.is_empty() {
+                    println!(
+                        "saved item_id={} name={} field={} backend={backend} dropped={dropped}",
+                        item.id,
+                        terminal_safe(&item.name),
+                        terminal_safe(field_name),
+                    );
+                } else {
+                    let meta_list = meta_names
+                        .into_iter()
+                        .map(terminal_safe)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    println!(
+                        "saved item_id={} name={} field={} backend={backend} dropped={dropped} meta={meta_list}",
+                        item.id,
+                        terminal_safe(&item.name),
+                        terminal_safe(field_name),
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -4392,6 +4512,7 @@ keys_dirs = ["/acme-cfg/keys"]
             capture_id,
             name,
             field,
+            meta,
             drop,
             lease,
             wait,
@@ -4403,22 +4524,59 @@ keys_dirs = ["/acme-cfg/keys"]
             (capture_id.as_str(), name.as_str()),
             ("cap_1", "GitHub PAT")
         );
-        assert!(field.is_none() && !drop && lease.is_none() && wait.is_none());
+        assert!(field.is_none() && meta.is_empty() && !drop && lease.is_none() && wait.is_none());
 
         let CaptureCommands::Save {
             field,
+            meta,
             drop,
             lease,
             wait,
             ..
-        } = parse_save(&["--field", "token", "--drop", "--lease", "tok", "--wait"])?
+        } = parse_save(&[
+            "--field",
+            "client_secret",
+            "--meta",
+            "client_id=k12345CNTRL",
+            "--meta",
+            "env=prod",
+            "--drop",
+            "--lease",
+            "tok",
+            "--wait",
+        ])?
         else {
             return Err("expected `capture save`".into());
         };
-        assert_eq!(field.as_deref(), Some("token"));
+        assert_eq!(field.as_deref(), Some("client_secret"));
+        assert_eq!(meta, ["client_id=k12345CNTRL", "env=prod"]);
         assert!(drop);
         assert_eq!(lease.as_deref(), Some("tok"));
         assert_eq!(wait, Some(300));
+        let parsed_meta = parse_capture_meta(&meta, "client_secret")?;
+        assert_eq!(parsed_meta.len(), 2);
+        assert_eq!(parsed_meta[0].name, "client_id");
+        assert_eq!(parsed_meta[0].value, "k12345CNTRL");
+        assert_eq!(parsed_meta[1].name, "env");
+        assert_eq!(parsed_meta[1].value, "prod");
+        for bad in [
+            vec!["no_equals".to_owned()],
+            vec!["=value".to_owned()],
+            vec!["client_id=".to_owned()],
+            vec!["client_id=  ".to_owned()],
+            vec!["client_id=a\nb".to_owned()],
+            vec!["client_id=a\u{202e}b".to_owned()],
+            vec!["client_id=k1".to_owned(), "client_id=k2".to_owned()],
+            vec!["client_id=k1".to_owned(), " CLIENT_ID =k2".to_owned()],
+            vec!["client_secret=k1".to_owned()],
+            vec!["CLIENT_SECRET=k1".to_owned()],
+        ] {
+            let err = parse_capture_meta(&bad, "client_secret")
+                .err()
+                .ok_or("expected parse_capture_meta error")?;
+            assert!(!err.contains("a\nb") && !err.contains("a\u{202e}b"));
+        }
+        assert!(parse_capture_meta(&["value=1".to_owned()], "value").is_err());
         let CaptureCommands::Save { wait, .. } = parse_save(&["--wait=12"])? else {
             return Err("expected `capture save`".into());
         };

@@ -1485,6 +1485,101 @@ async fn cli_capture_list_run_save_drop_and_doctor() -> TestResult {
     assert!(saved.contains("\tBlind PAT\tsecure_note\t"), "{saved}");
     assert!(saved.contains("token"), "{saved}");
 
+    let meta_id = blind_capture(&browser, "ts-oauth")?;
+    let save_meta = |extra: &[&str]| {
+        latch(
+            &[
+                &[
+                    "capture",
+                    "save",
+                    &meta_id,
+                    "--name",
+                    "Tailscale OAuth",
+                    "--field",
+                    "client_secret",
+                ],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    let secret_meta_value = "tskey-client-never-echo-9999";
+    for bad_args in [
+        &["--meta", "latch.approval_tier=auto"][..],
+        &["--meta", "token_url=https://evil.example/tok"][..],
+        &["--meta", "client_secret=k12345CNTRL"][..],
+        &["--meta", "client_id=k1", "--meta", "CLIENT_ID=k2"][..],
+        &["--meta", &format!("client_id={secret_meta_value}")][..],
+        &[
+            "--meta",
+            "client_id=otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP",
+        ][..],
+    ] {
+        let rejected = save_meta(bad_args)?;
+        assert!(!rejected.status.success(), "{bad_args:?}: {rejected:?}");
+        assert_value_free(&rejected);
+        assert!(
+            !text(&rejected.stdout).contains(secret_meta_value)
+                && !text(&rejected.stderr).contains(secret_meta_value)
+        );
+    }
+    let meta_first = save_meta(&["--meta", "client_id=k12345CNTRL", "--meta", "env=prod"])?;
+    assert!(meta_first.status.success(), "{meta_first:?}");
+    assert_value_free(&meta_first);
+    let meta_line = text(&meta_first.stdout);
+    let meta_item_id = meta_line
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("item_id="))
+        .ok_or("missing meta item_id")?
+        .to_owned();
+    assert_eq!(
+        meta_line,
+        format!(
+            "saved item_id={meta_item_id} name=Tailscale OAuth field=client_secret backend=local dropped=false meta=client_id,env\n"
+        )
+    );
+    assert!(!meta_line.contains("k12345CNTRL"));
+    let meta_retry = save_meta(&["--meta", "env=prod", "--meta", "client_id=k12345CNTRL"])?;
+    assert!(meta_retry.status.success(), "{meta_retry:?}");
+    assert_eq!(text(&meta_retry.stdout), meta_line);
+    let meta_changed = save_meta(&["--meta", "client_id=k99999CNTRL", "--drop"])?;
+    assert!(!meta_changed.status.success(), "{meta_changed:?}");
+    assert!(listed(&meta_id)?.is_some());
+    let meta_dropped = save_meta(&[
+        "--meta",
+        "client_id=k12345CNTRL",
+        "--meta",
+        "env=prod",
+        "--drop",
+        "--json",
+    ])?;
+    assert!(meta_dropped.status.success(), "{meta_dropped:?}");
+    assert_value_free(&meta_dropped);
+    let meta_dropped: serde_json::Value = serde_json::from_slice(&meta_dropped.stdout)?;
+    assert_eq!(meta_dropped["payload"]["kind"], "capture_saved");
+    assert_eq!(meta_dropped["payload"]["item"]["id"], meta_item_id.as_str());
+    assert_eq!(meta_dropped["payload"]["dropped"], true);
+    assert_eq!(listed(&meta_id)?, None);
+    let secrets = Command::new(latch_bin)
+        .args(["--admin-socket", &admin_sock, "secret", "list"])
+        .output()?;
+    assert_value_free(&secrets);
+    let secrets = text(&secrets.stdout);
+    let saved_meta = secrets
+        .lines()
+        .find(|l| l.starts_with(&format!("{meta_item_id}\t")))
+        .ok_or("saved meta item missing from vault")?;
+    assert!(
+        saved_meta.contains("\tTailscale OAuth\tsecure_note\t"),
+        "{saved_meta}"
+    );
+    assert!(
+        saved_meta.contains("client_secret")
+            && saved_meta.contains("client_id")
+            && saved_meta.contains("env"),
+        "{saved_meta}"
+    );
+
     let drop_id = blind_capture(&browser, "drop")?;
     let drop_out = latch(&["capture", "drop", &drop_id])?;
     assert!(drop_out.status.success());

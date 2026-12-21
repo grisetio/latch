@@ -256,6 +256,7 @@ fn scoped_request_allowed(request: &AgentRequest) -> bool {
         | AgentRequest::CaptureList
         | AgentRequest::CaptureDrop { .. }
         | AgentRequest::CaptureSave { .. }
+        | AgentRequest::CaptureSaveWithMeta { .. }
         | AgentRequest::GenerateLogin { .. }
         | AgentRequest::GenerateSecret { .. }
         | AgentRequest::GenerateAlias { .. }
@@ -380,6 +381,7 @@ fn scoped_precheck(
         | AgentRequest::CaptureList
         | AgentRequest::CaptureDrop { .. }
         | AgentRequest::CaptureSave { .. }
+        | AgentRequest::CaptureSaveWithMeta { .. }
         | AgentRequest::GenerateLogin { .. }
         | AgentRequest::GenerateSecret { .. }
         | AgentRequest::GenerateAlias { .. }
@@ -970,6 +972,28 @@ async fn handle_agent_line(
                     &capture_id,
                     &name,
                     field_name.as_deref().unwrap_or("value"),
+                    &[],
+                    drop_after,
+                )
+                .await,
+        ),
+        AgentRequest::CaptureSaveWithMeta {
+            capture_id,
+            name,
+            field_name,
+            meta,
+            drop_after,
+            lease_token,
+            wait_timeout_secs,
+        } => action_response(
+            env.id,
+            state
+                .save_capture(
+                    caller(lease_token, wait_timeout_secs),
+                    &capture_id,
+                    &name,
+                    field_name.as_deref().unwrap_or("value"),
+                    &meta,
                     drop_after,
                 )
                 .await,

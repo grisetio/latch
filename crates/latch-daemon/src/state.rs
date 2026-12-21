@@ -46,11 +46,11 @@ use latch_policy::{
 use latch_protocol::{
     AgentResponsePayload, AliasProviderSummary, ApprovalResponse, ApprovalTier, AuthScheme,
     BackupMaterial, BitwardenSyncCredentials, ByteEncoding, CapId, CapVerb, CapabilityApprovalSpec,
-    CaptureCheckRequest, CaptureCheckResponse, CaptureCheckSuccess, CaptureSecretRequest,
-    CaptureSecretResponse, CaptureSecretSuccess, CaptureSummary, CatalogEntry, CookieReadRequest,
-    CookieReadResponse, DecisionCode, DestructiveAction, EmailSpec, FillFailureCode,
-    FillFailureResponse, HandoverBackupTargetSummary, HandoverManifest, ItemCandidate,
-    LeaseSummary, ListForOriginRequest, ListForOriginResponse, LoginIdentifierSlot,
+    CaptureCheckRequest, CaptureCheckResponse, CaptureCheckSuccess, CaptureMetadataField,
+    CaptureSecretRequest, CaptureSecretResponse, CaptureSecretSuccess, CaptureSummary,
+    CatalogEntry, CookieReadRequest, CookieReadResponse, DecisionCode, DestructiveAction,
+    EmailSpec, FillFailureCode, FillFailureResponse, HandoverBackupTargetSummary, HandoverManifest,
+    ItemCandidate, LeaseSummary, ListForOriginRequest, ListForOriginResponse, LoginIdentifierSlot,
     MAX_NDJSON_LINE_BYTES, MigratedCipherSummary, OriginItemSummary, OriginPasskeySummary,
     PassphraseCapitalize, PassphraseSpec, PasswordPreset, PasswordSpec, PendingState,
     RandomPasswordSpec, RedactedExecEnv, ResolveFillRequest, ResolveFillResponse,
@@ -104,6 +104,8 @@ const CAPTURE_MAX_PER_SESSION: usize = 8;
 const CAPTURE_MAX_TOTAL: usize = 64;
 const CAPTURE_MAX_USES: u32 = 32;
 const CAPTURE_MAX_SAVES_PER_SESSION: usize = 16;
+const CAPTURE_MAX_META_FIELDS: usize = 16;
+const CAPTURE_MAX_META_VALUE_CHARS: usize = 512;
 
 #[derive(ZeroizeOnDrop)]
 struct Capture {
@@ -140,7 +142,13 @@ impl Capture {
         }
     }
 
-    fn note(&self, name: &str, field_name: &str, folder_id: Option<String>) -> VaultItem {
+    fn note(
+        &self,
+        name: &str,
+        field_name: &str,
+        meta: &BTreeMap<String, String>,
+        folder_id: Option<String>,
+    ) -> VaultItem {
         let metadata = |name: &str, value: &str| DecryptedField {
             name: name.to_owned(),
             value: value.to_owned(),
@@ -153,6 +161,9 @@ impl Capture {
             folder_id,
             format!("captured_origin={}", self.origin),
         );
+        for (meta_name, meta_value) in meta {
+            item.fields.push(metadata(meta_name, meta_value));
+        }
         item.fields.extend([
             metadata("latch.capture_id", &self.capture_id),
             metadata("latch.captured_origin", &self.origin),
@@ -267,7 +278,7 @@ impl CaptureStore {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum CaptureAction<'a> {
     Exec {
         env_var: Option<&'a str>,
@@ -277,6 +288,8 @@ pub(crate) enum CaptureAction<'a> {
     Save {
         name: &'a str,
         field_name: &'a str,
+        raw_meta: &'a [CaptureMetadataField],
+        meta: BTreeMap<String, String>,
         drop_after: bool,
     },
 }
@@ -284,6 +297,308 @@ pub(crate) enum CaptureAction<'a> {
 pub(crate) enum ExecRelease {
     Ready(RedactedExecEnv, Option<CapId>),
     Pending { request_id: String, expires_at: i64 },
+}
+
+fn is_allowed_capture_meta_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    let normalized = name.to_ascii_lowercase().replace('-', "_");
+    if matches!(
+        normalized.as_str(),
+        "username"
+            | "email"
+            | "account"
+            | "service_account"
+            | "tailnet"
+            | "issuer"
+            | "subject"
+            | "scope"
+            | "audience"
+            | "region"
+            | "env"
+            | "environment"
+            | "label"
+            | "description"
+    ) {
+        return true;
+    }
+    normalized.ends_with("_id")
+        && normalized.len() > 3
+        && !matches!(
+            normalized.as_str(),
+            "session_id" | "token_id" | "secret_id" | "password_id" | "cookie_id" | "auth_id"
+        )
+}
+
+fn looks_like_secret_token(raw: &str) -> bool {
+    let token = raw.trim_matches('.');
+    if [
+        "tskey-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "glpat-",
+    ]
+    .iter()
+    .any(|prefix| token.starts_with(prefix))
+    {
+        return true;
+    }
+    if (token.starts_with("sk-") || token.starts_with("npm_")) && token.len() >= 24 {
+        return true;
+    }
+    if token.starts_with("eyJ") && token.len() >= 32 {
+        let mut parts = token.split('.');
+        let is_jwt = matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), Some(c), None) if !a.is_empty() && !b.is_empty() && !c.is_empty()
+        ) && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        if is_jwt {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_basic_credential(token: &str) -> bool {
+    token.len() >= 8
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        && (token.contains('=')
+            || token.contains('+')
+            || token.contains('/')
+            || token.bytes().any(|b| b.is_ascii_digit())
+            || (token.len() >= 12
+                && token.bytes().any(|b| b.is_ascii_uppercase())
+                && token.bytes().any(|b| b.is_ascii_lowercase())))
+}
+
+fn has_embedded_auth_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let lower = value.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    for (needle, require_basic_shape) in [("bearer", false), ("basic", true)] {
+        let mut offset = 0;
+        while let Some(pos) = lower.get(offset..).and_then(|s| s.find(needle)) {
+            let start = offset + pos;
+            let end = start + needle.len();
+            let before_ok = start == 0
+                || lower_bytes
+                    .get(start - 1)
+                    .is_some_and(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+            if before_ok
+                && bytes
+                    .get(end)
+                    .is_some_and(|b| matches!(b, b' ' | b'\t' | b':' | b'='))
+                && let Some(rest) = value.get(end + 1..)
+            {
+                let tok = rest
+                    .trim_start()
+                    .split(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']' | '}')
+                    })
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(['.', '!', '?', ':']);
+                if !tok.is_empty() && (!require_basic_shape || looks_like_basic_credential(tok)) {
+                    return true;
+                }
+            }
+            offset = end;
+        }
+    }
+    false
+}
+
+fn has_url_userinfo_secret(value: &str) -> bool {
+    value.split("://").skip(1).any(|rest| {
+        let authority = rest
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .next()
+            .unwrap_or("");
+        authority
+            .rsplit_once('@')
+            .filter(|(_, host)| !host.is_empty())
+            .and_then(|(userinfo, _)| userinfo.split_once(':'))
+            .is_some_and(|(_, pass)| !pass.is_empty())
+    })
+}
+
+fn looks_like_secret_meta_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("otpauth://")
+        || lower.contains("-----begin ")
+        || lower.contains("authorization:")
+        || lower.contains("proxy-authorization:")
+        || lower.starts_with("bearer ")
+        || lower.starts_with("basic ")
+        || has_embedded_auth_scheme(value)
+        || has_url_userinfo_secret(value)
+    {
+        return true;
+    }
+    value
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .any(looks_like_secret_token)
+}
+
+fn validate_capture_meta(
+    field_name: &str,
+    raw: &[CaptureMetadataField],
+) -> CaptureResult<BTreeMap<String, String>> {
+    if raw.len() > CAPTURE_MAX_META_FIELDS {
+        return Err(capture_denied("too many companion metadata fields"));
+    }
+    let field_lower = field_name.to_ascii_lowercase();
+    let mut seen_lower = HashSet::with_capacity(raw.len());
+    let mut validated = BTreeMap::new();
+    for entry in raw {
+        if entry.name.chars().any(is_forbidden_display_char)
+            || entry.value.chars().any(is_forbidden_display_char)
+        {
+            return Err(capture_denied(
+                "companion metadata must not contain control characters",
+            ));
+        }
+        let name = entry.name.trim();
+        let value = entry.value.trim();
+        if name.is_empty() || name.chars().count() > 128 {
+            return Err(capture_denied("invalid companion metadata field name"));
+        }
+        if is_internal_latch_field(name) {
+            return Err(capture_denied(
+                "latch.* fields are reserved for broker metadata",
+            ));
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == field_lower {
+            return Err(capture_denied(
+                "companion metadata field name collides with secret field name",
+            ));
+        }
+        if !seen_lower.insert(lower) {
+            return Err(capture_denied("duplicate companion metadata field name"));
+        }
+        if !is_allowed_capture_meta_name(name) {
+            return Err(capture_denied(
+                "companion metadata field name is not an allowed public metadata field",
+            ));
+        }
+        if value.is_empty() || value.chars().count() > CAPTURE_MAX_META_VALUE_CHARS {
+            return Err(capture_denied("invalid companion metadata value"));
+        }
+        if looks_like_secret_meta_value(value) {
+            return Err(capture_denied(
+                "companion metadata value rejected as potential secret",
+            ));
+        }
+        validated.insert(name.to_owned(), value.to_owned());
+    }
+    Ok(validated)
+}
+
+fn bound_display(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_owned();
+    }
+    if max_chars <= 3 {
+        return raw.chars().take(max_chars).collect();
+    }
+    let prefix: String = raw.chars().take(max_chars - 3).collect();
+    format!("{prefix}...")
+}
+
+fn bound_quoted_display(raw: &str, max_chars: usize) -> String {
+    let full = format!("{raw:?}");
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    let inner_budget = max_chars.saturating_sub(2);
+    let inner = full
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(&full);
+    format!("\"{}\"", bound_display(inner, inner_budget))
+}
+
+fn format_capture_meta_names(meta: &BTreeMap<String, String>, max_chars: usize) -> String {
+    let keys: Vec<&str> = meta.keys().map(String::as_str).collect();
+    let full = keys.join(", ");
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+    for take in (1..keys.len()).rev() {
+        let candidate = format!("{}, +{}", keys[..take].join(", "), keys.len() - take);
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+    }
+    if keys.len() > 1 {
+        let suffix = format!(", +{}", keys.len() - 1);
+        let first_budget = max_chars.saturating_sub(suffix.chars().count());
+        if first_budget >= 4 {
+            return format!("{}{suffix}", bound_display(keys[0], first_budget));
+        }
+    }
+    bound_display(&full, max_chars)
+}
+
+fn format_capture_meta_approval_target(
+    origin: &str,
+    name: &str,
+    field_name: &str,
+    meta: &BTreeMap<String, String>,
+) -> String {
+    let count_str = meta.len().to_string();
+    let fixed_len = " save ".len() + " (+".len() + count_str.len() + " meta: ".len() + ")".len();
+    let budget = 93usize.saturating_sub(fixed_len);
+    let origin_full = origin.chars().count();
+    let name_full = format!("{name:?}").chars().count();
+    let meta_full = meta
+        .keys()
+        .map(|k| k.chars().count())
+        .sum::<usize>()
+        .saturating_add(meta.len().saturating_sub(1) * 2);
+
+    let mut origin_cap = origin_full.min(30);
+    let mut name_cap = name_full.min(20);
+    let mut meta_cap = meta_full.min(budget.saturating_sub(50));
+    let mut surplus = budget.saturating_sub(origin_cap + name_cap + meta_cap);
+    for (cap, full) in [
+        (&mut meta_cap, meta_full),
+        (&mut origin_cap, origin_full),
+        (&mut name_cap, name_full),
+    ] {
+        let add = surplus.min(full.saturating_sub(*cap));
+        *cap += add;
+        surplus -= add;
+    }
+    let short_origin = bound_display(origin, origin_cap);
+    let short_name = bound_quoted_display(name, name_cap);
+    let names = format_capture_meta_names(meta, meta_cap);
+    format!("{short_origin} save {short_name} (+{count_str} meta: {names}) field {field_name:?}")
 }
 
 fn note_field_name(field_name: &str) -> CaptureResult<&str> {
@@ -345,7 +660,9 @@ impl CaptureAction<'_> {
             Self::Save {
                 name,
                 field_name,
+                raw_meta,
                 drop_after,
+                ..
             } => {
                 if name.trim().is_empty()
                     || name.trim().chars().count() > 256
@@ -353,9 +670,13 @@ impl CaptureAction<'_> {
                 {
                     return Err(capture_denied("invalid capture item name"));
                 }
+                let field_name = note_field_name(field_name)?;
+                let meta = validate_capture_meta(field_name, raw_meta)?;
                 return Ok(Self::Save {
                     name: name.trim(),
-                    field_name: note_field_name(field_name)?,
+                    field_name,
+                    raw_meta,
+                    meta,
                     drop_after,
                 });
             }
@@ -363,14 +684,14 @@ impl CaptureAction<'_> {
         Ok(self)
     }
 
-    fn tier(self, cfg: &DaemonConfig) -> ApprovalTier {
+    fn tier(&self, cfg: &DaemonConfig) -> ApprovalTier {
         match self {
             Self::Exec { .. } => cfg.daemon.capture_exec_approval_tier,
             Self::Save { .. } => cfg.daemon.capture_save_approval_tier,
         }
     }
 
-    fn approval(self, capture: &Capture) -> CaptureResult<(CatalogRule, CaptureBinding, String)> {
+    fn approval(&self, capture: &Capture) -> CaptureResult<(CatalogRule, CaptureBinding, String)> {
         let origin = &capture.origin;
         let (op, verb, action, target) = match self {
             Self::Exec {
@@ -386,15 +707,27 @@ impl CaptureAction<'_> {
                 )
             }
             Self::Save {
-                name, field_name, ..
+                name,
+                field_name,
+                meta,
+                ..
             } => {
-                let bound_field = field_name.replace('%', "%25").replace(':', "%3A");
-                (
-                    "save",
-                    CapVerb::BrowserCapture,
-                    format!("save:{name}:{bound_field}"),
-                    format!("{origin} save Secure Note {name:?}, field {field_name:?}"),
-                )
+                let (action, target) = if meta.is_empty() {
+                    let bound_field = field_name.replace('%', "%25").replace(':', "%3A");
+                    (
+                        format!("save:{name}:{bound_field}"),
+                        format!("{origin} save Secure Note {name:?}, field {field_name:?}"),
+                    )
+                } else {
+                    let encoded = serde_json::to_vec(&(name, field_name, meta))
+                        .map_err(|_| capture_error("cannot encode capture binding"))?;
+                    let digest = hex::encode(Sha256::digest(&encoded));
+                    (
+                        format!("save_meta:{digest}"),
+                        format_capture_meta_approval_target(origin, name, field_name, meta),
+                    )
+                };
+                ("save", CapVerb::BrowserCapture, action, target)
             }
         };
         let capture_id = capture.capture_id.clone();
@@ -439,22 +772,64 @@ fn revoke_capture(table: &mut CapTable<SystemMonotonicClock>, id: &str) -> usize
     count
 }
 
+fn matches_saved_capture(
+    item: &VaultItem,
+    id: &str,
+    field_name: &str,
+    expected_secret: &str,
+    meta: &BTreeMap<String, String>,
+) -> bool {
+    if item.cipher_type != 2 || item.login.is_some() || item.browser_fillable {
+        return false;
+    }
+    let mut capture_marker_count = 0usize;
+    let mut hidden_secret_matches = 0usize;
+    let mut seen_meta = HashSet::with_capacity(meta.len());
+    for field in &item.fields {
+        if is_internal_latch_field(&field.name) {
+            if field.name == "latch.capture_id" {
+                if field.field_type != 0 || field.value != id {
+                    return false;
+                }
+                capture_marker_count += 1;
+            }
+            continue;
+        }
+        match field.field_type {
+            1 => {
+                if field.name != field_name
+                    || field.value.is_empty()
+                    || !bool::from(field.value.as_bytes().ct_eq(expected_secret.as_bytes()))
+                {
+                    return false;
+                }
+                hidden_secret_matches += 1;
+            }
+            0 => {
+                if meta.get(&field.name).map(String::as_str) != Some(field.value.as_str())
+                    || !seen_meta.insert(field.name.as_str())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    capture_marker_count == 1 && hidden_secret_matches == 1 && seen_meta.len() == meta.len()
+}
+
 fn find_saved_capture(
     store: &VaultStore,
     id: &str,
     name: &str,
     field_name: &str,
+    expected_secret: &str,
+    meta: &BTreeMap<String, String>,
 ) -> CaptureResult<Option<VaultItem>> {
     let Some(item) = find_named_item(store, name)? else {
         return Ok(None);
     };
-    if item.cipher_type == 2
-        && item
-            .fields
-            .iter()
-            .any(|f| f.name == "latch.capture_id" && f.value == id)
-        && item.fields.iter().any(|f| f.name == field_name)
-    {
+    if matches_saved_capture(&item, id, field_name, expected_secret, meta) {
         return Ok(Some(item));
     }
     Err(capture_denied(
@@ -1547,7 +1922,7 @@ impl DaemonState {
             uid,
             session,
             id,
-            action,
+            ref action,
         } = *request;
         let mut store = self.live_captures()?;
         let capture = store.owned(uid, session, id)?;
@@ -1630,7 +2005,7 @@ impl DaemonState {
                 capture.remaining_uses -= 1;
                 self.audit_capture(uid, session, "latch.capture.exec", &capture.origin, lease);
                 Ok(CaptureStep::Exec(single_exec_value(
-                    env_var,
+                    *env_var,
                     capture.value.to_string(),
                     true,
                 )))
@@ -1741,11 +2116,14 @@ impl DaemonState {
         id: &str,
         name: &str,
         field_name: &str,
+        raw_meta: &[CaptureMetadataField],
         drop_after: bool,
     ) -> CaptureResult<AgentResponsePayload> {
         let action = CaptureAction::Save {
             name,
             field_name,
+            raw_meta,
+            meta: BTreeMap::new(),
             drop_after,
         };
         match self.authorize_capture(caller, id, action).await? {
@@ -1822,25 +2200,28 @@ impl DaemonState {
             uid,
             session,
             id,
-            action,
+            ref action,
         } = *request;
         let CaptureAction::Save {
             name,
             field_name,
+            meta,
             drop_after,
+            ..
         } = action
         else {
             return Err(capture_denied("invalid save request"));
         };
+        let (name, field_name, drop_after) = (*name, *field_name, *drop_after);
         let _write = self.vault_writes.lock().await;
-        self.live_captures()?.owned(uid, session, id)?;
+        let expected_secret = self.live_captures()?.owned(uid, session, id)?.value.clone();
         let destination = self.capture_destination(lease.is_some())?;
         let mut folder = match &destination {
             Some(bw) => Some(self.fetch_folder(bw, capture_folder(bw)?).await?),
             None => None,
         };
         let existing = if let Some(remote) = &folder {
-            find_saved_capture(&remote.store, id, name, field_name)?
+            find_saved_capture(&remote.store, id, name, field_name, &expected_secret, meta)?
         } else {
             let vault = self
                 .vault_store
@@ -1850,7 +2231,7 @@ impl DaemonState {
             let store = vault
                 .as_deref()
                 .ok_or_else(|| capture_error("vault is locked"))?;
-            find_saved_capture(store, id, name, field_name)?
+            find_saved_capture(store, id, name, field_name, &expected_secret, meta)?
         };
         let created = existing.is_none();
         let owner = (uid, session.to_owned());
@@ -1872,6 +2253,7 @@ impl DaemonState {
                 capture.note(
                     name,
                     field_name,
+                    meta,
                     folder.as_ref().map(|f| f.folder_id.clone()),
                 )
             });
