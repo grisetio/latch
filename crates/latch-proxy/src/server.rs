@@ -81,30 +81,6 @@ pub trait ProxyAuthorizer: Send + Sync {
     fn record_event(&self, ctx: &AuthContext, decision: DecisionCode, lease_id: Option<String>);
 }
 
-#[derive(Default)]
-pub struct AllowAllAuthorizer;
-
-impl ProxyAuthorizer for AllowAllAuthorizer {
-    fn authorize(&self, _ctx: &AuthContext) -> AuthDecision {
-        AuthDecision {
-            allowed: true,
-            decision: DecisionCode::Ok,
-            lease_id: None,
-            caller_uid: None,
-            session_id: None,
-            message: None,
-        }
-    }
-
-    fn record_event(&self, _ctx: &AuthContext, _decision: DecisionCode, _lease_id: Option<String>) {
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum OAuthCaptureAction {
-    Captured(CapturedOAuthTokens),
-}
-
 pub type OAuthCaptureCallback = Arc<dyn Fn(&CapId, &CapturedOAuthTokens) + Send + Sync>;
 
 #[derive(Clone)]
@@ -175,7 +151,6 @@ impl std::fmt::Debug for CredentialInjection {
 
 #[derive(Clone, Debug)]
 pub struct ReverseRoute {
-    pub service_prefix: String,
     pub cap_id: CapId,
     pub verb: CapVerb,
     pub policy: HttpPolicyRule,
@@ -2216,6 +2191,29 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     type Headers<'a> = &'a [(&'a str, &'a str)];
 
+    struct AllowAllAuthorizer;
+
+    impl ProxyAuthorizer for AllowAllAuthorizer {
+        fn authorize(&self, _ctx: &AuthContext) -> AuthDecision {
+            AuthDecision {
+                allowed: true,
+                decision: DecisionCode::Ok,
+                lease_id: None,
+                caller_uid: None,
+                session_id: None,
+                message: None,
+            }
+        }
+
+        fn record_event(
+            &self,
+            _ctx: &AuthContext,
+            _decision: DecisionCode,
+            _lease_id: Option<String>,
+        ) {
+        }
+    }
+
     struct TokenAuthorizer {
         grants: Vec<(&'static str, &'static str)>,
         seen: std::sync::Mutex<Vec<AuthContext>>,
@@ -2287,14 +2285,12 @@ mod tests {
     }
 
     fn reverse_route(
-        prefix: &str,
         cap: &str,
         policy: HttpPolicyRule,
         injection: CredentialInjection,
         allow_private_ip: bool,
     ) -> Result<ReverseRoute, Box<dyn std::error::Error>> {
         Ok(ReverseRoute {
-            service_prefix: prefix.to_owned(),
             cap_id: CapId::new(cap)?,
             verb: CapVerb::Http,
             policy,
@@ -2448,7 +2444,6 @@ mod tests {
             routing.reverse_routes.insert(
                 prefix.to_owned(),
                 reverse_route(
-                    prefix,
                     &format!("sparks.{prefix}"),
                     http_rule(host, 9, "Authorization"),
                     CredentialInjection::None,
@@ -2527,7 +2522,6 @@ mod tests {
         routing.reverse_routes.insert(
             "hf".to_owned(),
             reverse_route(
-                "hf",
                 "hf.api",
                 http_rule("127.0.0.1", upstream.port(), "Authorization"),
                 inject_header("Authorization", "Bearer "),
@@ -2537,7 +2531,6 @@ mod tests {
         routing.reverse_routes.insert(
             "key".to_owned(),
             reverse_route(
-                "key",
                 "key.api",
                 http_rule("127.0.0.1", upstream.port(), "x-api-key"),
                 inject_header("x-api-key", ""),
@@ -2772,7 +2765,6 @@ mod tests {
             ("plain", None),
         ] {
             let mut route = reverse_route(
-                prefix,
                 &format!("body.{prefix}"),
                 policy(),
                 CredentialInjection::None,

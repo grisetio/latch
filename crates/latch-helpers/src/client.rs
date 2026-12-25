@@ -348,19 +348,10 @@ impl<R: Read> ZeroizingLineReader<R> {
                 break scanned.saturating_add(pos).saturating_add(1);
             }
             scanned = self.buf.len();
-            if scanned > max_with_lf {
-                self.buf.zeroize();
-                self.buf.clear();
-                return Err(ClientError::Protocol(ProtocolError::LineTooLarge {
-                    max: self.max_bytes,
-                    actual: scanned,
-                }));
-            }
             let remaining_cap = max_with_lf.saturating_add(1).saturating_sub(scanned);
             let to_read = remaining_cap.min(chunk.len());
             if to_read == 0 {
                 self.buf.zeroize();
-                self.buf.clear();
                 return Err(ClientError::Protocol(ProtocolError::LineTooLarge {
                     max: self.max_bytes,
                     actual: scanned,
@@ -395,7 +386,6 @@ impl<R: Read> ZeroizingLineReader<R> {
         };
         if payload_len > self.max_bytes {
             self.buf.zeroize();
-            self.buf.clear();
             return Err(ClientError::Protocol(ProtocolError::LineTooLarge {
                 max: self.max_bytes,
                 actual: payload_len,
@@ -443,14 +433,6 @@ pub fn roundtrip_ndjson<Req: serde::Serialize, Resp: DeserializeOwned>(
     let decoded = decode_ndjson_line_with_limit(&reply_line, max_response_bytes)?;
     drop(reply_line);
     Ok(decoded)
-}
-
-pub fn send_agent_request(
-    socket_path: &Path,
-    session_id: &str,
-    request: AgentRequest,
-) -> Result<AgentResponse, ClientError> {
-    send_agent_request_with_timeout(socket_path, session_id, request, DEFAULT_READ_TIMEOUT)
 }
 
 pub fn send_agent_request_with_timeout(
@@ -944,7 +926,7 @@ admin_socket = "/srv/work/admin.sock"
             Ok(env)
         });
 
-        let resp = send_agent_request(
+        let resp = send_agent_request_with_timeout(
             &sock_path,
             "sess-1",
             AgentRequest::CredentialHelper {
@@ -955,6 +937,7 @@ admin_socket = "/srv/work/admin.sock"
                 wait_timeout_secs: Some(120),
                 lease_token: None,
             },
+            DEFAULT_READ_TIMEOUT,
         )?;
 
         let got_env = server

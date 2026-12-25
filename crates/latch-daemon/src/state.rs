@@ -3631,7 +3631,6 @@ impl DaemonState {
                 routing.reverse_routes.insert(
                     prefix.clone(),
                     ReverseRoute {
-                        service_prefix: prefix.clone(),
                         cap_id: cap_id.clone(),
                         verb: cap.verb,
                         policy: http_policy.clone(),

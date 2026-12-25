@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn pbkdf2_test_policy_and_live_floor_work() -> TestResult {
+    fn pbkdf2_test_policy_works() -> TestResult {
         let mk = derive_master_key_with_policy(
             b"hunter2",
             "bob@example.com",

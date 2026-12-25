@@ -3311,25 +3311,17 @@ mod tests {
             action: "exec:stdin".to_owned(),
         };
 
-        let grant_a1 = table.mint_lease(LeaseRequest {
-            cap_id: cap.clone(),
-            verb: CapVerb::Exec,
-            caller_uid: 502,
-            thread_id: "sess-a".to_owned(),
-            session_id: "sess-a".to_owned(),
-            target_scope: None,
-            methods: Vec::new(),
-            fill_binding: None,
-            capture_binding: Some(cap_a_stdin.clone()),
-            generate_binding: None,
-            vault_exec_binding: None,
-            http_route_binding: None,
-            passkey_binding: None,
-            reveal_binding: None,
-            ttl_secs: 120,
-            max_uses: Some(3),
-            approved_by_key_id: None,
-        })?;
+        let exec_request =
+            |session_id: &str, capture_binding: Option<&CaptureBinding>, max_uses: u32| {
+                LeaseRequest {
+                    capture_binding: capture_binding.cloned(),
+                    ttl_secs: 120,
+                    max_uses: Some(max_uses),
+                    approved_by_key_id: None,
+                    ..bare_request(&cap, CapVerb::Exec, session_id)
+                }
+            };
+        let grant_a1 = table.mint_lease(exec_request("sess-a", Some(&cap_a_stdin), 3))?;
         let child_a1 = table.attenuate_lease(
             &grant_a1.token,
             60,
@@ -3337,63 +3329,9 @@ mod tests {
             None,
             Some("sess-a-child".to_owned()),
         )?;
-        let grant_a2 = table.mint_lease(LeaseRequest {
-            cap_id: cap.clone(),
-            verb: CapVerb::Exec,
-            caller_uid: 502,
-            thread_id: "sess-a".to_owned(),
-            session_id: "sess-a".to_owned(),
-            target_scope: None,
-            methods: Vec::new(),
-            fill_binding: None,
-            capture_binding: Some(cap_a_env.clone()),
-            generate_binding: None,
-            vault_exec_binding: None,
-            http_route_binding: None,
-            passkey_binding: None,
-            reveal_binding: None,
-            ttl_secs: 120,
-            max_uses: Some(2),
-            approved_by_key_id: None,
-        })?;
-        let grant_b = table.mint_lease(LeaseRequest {
-            cap_id: cap.clone(),
-            verb: CapVerb::Exec,
-            caller_uid: 502,
-            thread_id: "sess-b".to_owned(),
-            session_id: "sess-b".to_owned(),
-            target_scope: None,
-            methods: Vec::new(),
-            fill_binding: None,
-            capture_binding: Some(cap_b_stdin.clone()),
-            generate_binding: None,
-            vault_exec_binding: None,
-            http_route_binding: None,
-            passkey_binding: None,
-            reveal_binding: None,
-            ttl_secs: 120,
-            max_uses: Some(2),
-            approved_by_key_id: None,
-        })?;
-        let regular_grant = table.mint_lease(LeaseRequest {
-            cap_id: cap.clone(),
-            verb: CapVerb::Exec,
-            caller_uid: 502,
-            thread_id: "sess-reg".to_owned(),
-            session_id: "sess-reg".to_owned(),
-            target_scope: None,
-            methods: Vec::new(),
-            fill_binding: None,
-            capture_binding: None,
-            generate_binding: None,
-            vault_exec_binding: None,
-            http_route_binding: None,
-            passkey_binding: None,
-            reveal_binding: None,
-            ttl_secs: 120,
-            max_uses: Some(2),
-            approved_by_key_id: None,
-        })?;
+        let grant_a2 = table.mint_lease(exec_request("sess-a", Some(&cap_a_env), 2))?;
+        let grant_b = table.mint_lease(exec_request("sess-b", Some(&cap_b_stdin), 2))?;
+        let regular_grant = table.mint_lease(exec_request("sess-reg", None, 2))?;
 
         assert_eq!(table.revoke_leases_for_capture("cap-a"), 3);
         assert_eq!(table.revoke_leases_for_capture("cap-a"), 0);

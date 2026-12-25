@@ -268,13 +268,16 @@ impl VaultRegistry {
     }
 
     pub fn validate(&self) -> Result<(), VaultError> {
-        if self.get(&self.default_vault).is_none() {
-            return Err(VaultError::Config(format!(
+        self.default_provider().map(|_| ())
+    }
+
+    fn default_provider(&self) -> Result<&VaultProvider, VaultError> {
+        self.get(&self.default_vault).ok_or_else(|| {
+            VaultError::Config(format!(
                 "default vault `{}` is not registered",
                 self.default_vault
-            )));
-        }
-        Ok(())
+            ))
+        })
     }
 
     pub fn default_vault(&self) -> &str {
@@ -333,15 +336,7 @@ impl VaultRegistry {
             (UriScheme::Latch, Some(vault)) => {
                 Err(VaultError::NotFound(format!("vault `{vault}`")))
             }
-            (UriScheme::Latch, None) => self
-                .get(&self.default_vault)
-                .map(|p| (p, None))
-                .ok_or_else(|| {
-                    VaultError::Config(format!(
-                        "default vault `{}` is not registered",
-                        self.default_vault
-                    ))
-                }),
+            (UriScheme::Latch, None) => self.default_provider().map(|p| (p, None)),
             (UriScheme::Deadbolt, vault) => {
                 let deadbolt: Vec<&VaultProvider> = self
                     .providers
@@ -350,16 +345,7 @@ impl VaultRegistry {
                     .collect();
                 match (deadbolt.as_slice(), vault) {
                     ([one], vault) => Ok((one, vault)),
-                    ([], None) => {
-                        self.get(&self.default_vault)
-                            .map(|p| (p, None))
-                            .ok_or_else(|| {
-                                VaultError::Config(format!(
-                                    "default vault `{}` is not registered",
-                                    self.default_vault
-                                ))
-                            })
-                    }
+                    ([], None) => self.default_provider().map(|p| (p, None)),
                     ([], Some(vault)) => Err(VaultError::NotFound(format!("vault `{vault}`"))),
                     ([_, _, ..], _) => Err(VaultError::InvalidReference(
                         "several Deadbolt vaults are registered; name one by its Latch vault ID"

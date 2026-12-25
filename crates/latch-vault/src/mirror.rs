@@ -1,4 +1,4 @@
-use crate::bitwarden::{neutral_from_vault_item, parse_provider_meta};
+use crate::bitwarden::parse_provider_meta;
 use crate::error::VaultError;
 use crate::model::{
     NeutralField, NeutralItem, NeutralLogin, NeutralPasskey, PasskeySignRequest, PasskeySignature,
@@ -64,7 +64,7 @@ pub fn decode_row(
             meta.item_id
         )));
     }
-    let mut neutral = neutral_from_vault_item(item)?.with_vault(vault_id);
+    let mut neutral = NeutralItem::from(item).with_vault(vault_id);
     if legacy_local {
         neutral.provider_meta = LOCAL_PROVIDER_META.to_vec();
     }

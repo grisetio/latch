@@ -18,7 +18,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 struct ScopedListenerHandle {
-    name: String,
     scope: Arc<ListenerScope>,
     connection_drain: tokio::sync::mpsc::Receiver<()>,
     agent_sock: RunningSocket,
@@ -97,7 +96,7 @@ impl DaemonHandle {
     }
 
     fn scoped(&self, name: &str) -> Option<&ScopedListenerHandle> {
-        self.scoped.iter().find(|s| s.name == name)
+        self.scoped.iter().find(|s| s.scope.name == name)
     }
 
     pub fn scoped_agent_socket_path(&self, name: &str) -> Option<&PathBuf> {
@@ -370,7 +369,6 @@ async fn start_scoped_listener(
         connection_drain: Some(drain_tx),
     });
     let mut handle = ScopedListenerHandle {
-        name: cfg.name.clone(),
         scope: Arc::clone(&scope),
         connection_drain,
         agent_sock: start_socket(

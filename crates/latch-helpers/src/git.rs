@@ -6,7 +6,7 @@ use latch_protocol::{
     AgentRequest, AgentResponsePayload, DecisionCode, RedactedCredential, format_latch_error,
 };
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -345,12 +345,8 @@ pub fn run_cli_main() -> ExitCode {
         &session_id,
         allow_loopback,
     );
-    if code != 0
-        && std::io::stderr()
-            .flush()
-            .is_err_and(|e| e.kind() == ErrorKind::BrokenPipe)
-    {
-        return ExitCode::from(code);
+    if code != 0 {
+        let _ = std::io::stderr().flush();
     }
     ExitCode::from(code)
 }

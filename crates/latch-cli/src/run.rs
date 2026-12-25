@@ -205,12 +205,7 @@ pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>, String> {
         let value = value.trim_start();
         let value = ['"', '\'']
             .iter()
-            .find_map(|q| {
-                value
-                    .strip_prefix(*q)
-                    .and_then(|v| v.strip_suffix(*q))
-                    .filter(|_| value.len() >= 2)
-            })
+            .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)))
             .unwrap_or(value);
         out.push((key.to_owned(), value.to_owned()));
     }

@@ -1,4 +1,5 @@
 use crate::error::VaultError;
+pub use latch_bitwarden::BROWSER_FILLABLE_FIELD;
 use latch_crypto::PasskeyAssertionOutput;
 use latch_crypto::secret::SecretString;
 use latch_protocol::VaultItemKind;
@@ -7,8 +8,6 @@ use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const LATCH_METADATA_FIELD_PREFIX: &str = "latch.";
-
-pub const BROWSER_FILLABLE_FIELD: &str = "latch.browser_fillable";
 
 pub fn is_latch_metadata_field(name: &str) -> bool {
     name.trim()

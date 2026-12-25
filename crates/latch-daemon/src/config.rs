@@ -1393,7 +1393,7 @@ impl DaemonConfig {
             let mut seen_names = HashSet::new();
             for target in &backup.targets {
                 validate_target_name(target.name())?;
-                if !seen_names.insert(target.name().to_owned()) {
+                if !seen_names.insert(target.name()) {
                     return Err(DaemonError::Config(format!(
                         "duplicate backup target name `{}`",
                         target.name()

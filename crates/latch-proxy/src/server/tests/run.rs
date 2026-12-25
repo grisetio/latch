@@ -194,7 +194,7 @@ async fn static_swap_requires_placeholder_before_authorization() -> TestResult {
         }
         routing.reverse_routes.insert(
             prefix.into(),
-            reverse_route(prefix, "key.api", route.policy, route.injection, false)?,
+            reverse_route("key.api", route.policy, route.injection, false)?,
         );
     }
     let auth = TokenAuthorizer::new(vec![("key.api", LEASE_KEY)]);
@@ -830,7 +830,6 @@ async fn listener_scope_rejects_foreign_grants_and_caps_before_authorization() -
     routing.reverse_routes.insert(
         "plain".into(),
         reverse_route(
-            "plain",
             "key.api",
             route.policy.clone(),
             route.injection.clone(),
