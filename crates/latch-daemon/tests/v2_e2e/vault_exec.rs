@@ -5,6 +5,7 @@ use latch_protocol::VaultItemListEntry;
 const PASSWORD: &str = "synthetic-password";
 const USER: &str = "synthetic-user";
 const SEED: &str = "JBSWY3DPEHPK3PXP";
+const TOTP_URI: &str = "otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=5";
 const SECRET: &str = "synthetic-hidden";
 const INTERNAL: &str = "synthetic-internal";
 
@@ -14,7 +15,7 @@ fn login(id: &str) -> VaultItem {
         "https://Example.COM/PrivatePath",
         Some(USER),
         Some(PASSWORD),
-        Some(SEED),
+        Some(TOTP_URI),
         None,
         &[("Key", SECRET), ("LaTcH.private", INTERNAL), ("empty", "")],
         false,
@@ -425,7 +426,7 @@ async fn vault_fields_deliver_only_the_selected_value_and_reject_invalid_request
     let response = released_exec_env(rpc_agent(sock, execute("test", Some("totp"), None)).await?)?;
     let after = chrono::Utc::now().timestamp();
     let code = response.stdin_secret.as_deref().ok_or("missing TOTP")?;
-    let config = TotpConfig::parse(SEED)?;
+    let config = TotpConfig::parse(TOTP_URI)?;
     assert!(
         (before..=after).any(|time| config.generate_at(time as u64).as_deref().ok() == Some(code))
     );

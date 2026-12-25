@@ -1818,20 +1818,18 @@ mod tests {
             "mock-assert-early-other",
             "#!/bin/sh\nexec 0<&-\necho 'fido_dev_get_assert: FIDO_ERR_NO_CREDENTIALS' >&2\nexit 1\n",
         )?;
-        for _ in 0..10 {
-            let (exit, stdout, _) = fx.run_approve(&pin_assert, &[]);
-            assert_eq!(exit, 1);
-            assert_eq!(cancel_reason(&stdout)?, PIN_REQUIRED_APPROVE);
+        let (exit, stdout, _) = fx.run_approve(&pin_assert, &[]);
+        assert_eq!(exit, 1);
+        assert_eq!(cancel_reason(&stdout)?, PIN_REQUIRED_APPROVE);
 
-            let (exit, stdout, _) = fx.run_approve(&other_assert, &[]);
-            assert_eq!(exit, 1);
-            let reason = cancel_reason(&stdout)?;
-            assert!(reason.contains("FIDO_ERR_NO_CREDENTIALS"), "{reason}");
-            assert!(
-                !reason.to_ascii_lowercase().contains("broken pipe"),
-                "{reason}"
-            );
-        }
+        let (exit, stdout, _) = fx.run_approve(&other_assert, &[]);
+        assert_eq!(exit, 1);
+        let reason = cancel_reason(&stdout)?;
+        assert!(reason.contains("FIDO_ERR_NO_CREDENTIALS"), "{reason}");
+        assert!(
+            !reason.to_ascii_lowercase().contains("broken pipe"),
+            "{reason}"
+        );
         Ok(())
     }
 

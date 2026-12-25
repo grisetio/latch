@@ -1833,7 +1833,8 @@ capture_save_approval_tier = "deny""#,
 
     #[test]
     fn max_request_body_bytes_defaults_to_none_and_parses() -> TestResult {
-        assert_eq!(cap_with_max(None)?.max_request_body_bytes, None);
+        let default: CapabilityConfig = toml::from_str(CAP_TOML)?;
+        assert_eq!(default.max_request_body_bytes, None);
         let raised: CapabilityConfig =
             toml::from_str(&format!("{CAP_TOML}max_request_body_bytes = 268435456\n"))?;
         assert_eq!(raised.max_request_body_bytes, Some(256 * 1024 * 1024));

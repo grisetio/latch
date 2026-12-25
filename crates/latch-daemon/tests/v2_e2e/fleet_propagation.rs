@@ -1121,6 +1121,10 @@ async fn fleet_target_rejects_non_local_backend_and_locked_passphrase_unseal() -
     )
     .await?;
     assert!(!bw_begin.ok);
+    assert_eq!(
+        bw_begin.message.as_deref(),
+        Some("fleet slice receive requires a local vault backend")
+    );
     let bw_import = rpc_admin(
         bw_daemon.admin_socket_path(),
         AdminRequest::ImportSlice {
@@ -1132,6 +1136,10 @@ async fn fleet_target_rejects_non_local_backend_and_locked_passphrase_unseal() -
     )
     .await?;
     assert!(!bw_import.ok);
+    assert_eq!(
+        bw_import.message.as_deref(),
+        Some("fleet slice import requires a local vault backend")
+    );
     bw_daemon.shutdown().await;
 
     let pp_tmp = tempfile::tempdir()?;

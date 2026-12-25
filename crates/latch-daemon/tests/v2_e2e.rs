@@ -673,7 +673,7 @@ async fn dynamic_browser_fill_approval_covers_100_fills_on_one_binding() -> Test
             "https://example.com",
             Some("alice@example.com"),
             Some("alice-pw"),
-            Some("JBSWY3DPEHPK3PXP"),
+            Some("otpauth://totp/test?secret=JBSWY3DPEHPK3PXP&period=5"),
             None,
             &[],
             false,

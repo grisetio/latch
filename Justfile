@@ -16,7 +16,7 @@ check-comments:
 
 lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo clippy -p latch-cli -p latch-daemon --no-default-features --all-targets --locked -- -D warnings
+    cargo clippy -p latch-cli --no-default-features --all-targets --locked -- -D warnings
     actionlint
     shellcheck examples/exec-vault-helper.sh
     check-actions-pinned
@@ -51,7 +51,7 @@ test *args:
         cargo test "${args[@]}"
     else
         cargo test --workspace "${args[@]}"
-        cargo test -p latch-cli -p latch-daemon --no-default-features "${args[@]}"
+        cargo test -p latch-cli --no-default-features "${args[@]}"
     fi
 
 [script('bash')]

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
@@ -407,7 +407,13 @@ async fn admin(path: &Path, request: AdminRequest) -> TestResult<AdminResponse> 
 }
 
 fn client() -> TestResult<reqwest::Client> {
-    Ok(reqwest::Client::builder().no_proxy().build()?)
+    static CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+    });
+    CLIENT.as_ref().cloned().map_err(|e| e.to_string().into())
 }
 
 async fn get_with_lease(addr: SocketAddr, path: &str, lease: &str) -> TestResult<(u16, String)> {
@@ -1329,21 +1335,50 @@ async fn open_mitm_client(
     Ok(Ok(sender))
 }
 
-async fn mitm_get(
+async fn mitm_send(
     sender: &mut client_http1::SendRequest<Full<Bytes>>,
     target: SocketAddr,
     path: &str,
-) -> TestResult<(u16, String)> {
+) -> TestResult<hyper::Response<hyper::body::Incoming>> {
     let req = hyper::Request::builder()
         .method("GET")
         .uri(path)
         .header("Host", target.to_string())
         .header("Authorization", "Bearer latch-proxy-placeholder")
         .body(Full::new(Bytes::new()))?;
-    let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req)).await??;
+    Ok(tokio::time::timeout(Duration::from_secs(5), sender.send_request(req)).await??)
+}
+
+async fn mitm_get(
+    sender: &mut client_http1::SendRequest<Full<Bytes>>,
+    target: SocketAddr,
+    path: &str,
+) -> TestResult<(u16, String)> {
+    let resp = mitm_send(sender, target, path).await?;
     let status = resp.status().as_u16();
-    let body = resp.into_body().collect().await?.to_bytes();
+    let body = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await??
+        .to_bytes();
     Ok((status, String::from_utf8(body.to_vec())?))
+}
+
+async fn assert_mitm_revoked(
+    sender: &mut client_http1::SendRequest<Full<Bytes>>,
+    target: SocketAddr,
+    path: &str,
+    change: &str,
+) {
+    match mitm_send(sender, target, path).await {
+        Ok(resp) => assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "active MITM connection survived {change}"
+        ),
+        Err(e) => assert!(
+            !e.is::<tokio::time::error::Elapsed>(),
+            "active MITM connection hung after {change}"
+        ),
+    }
 }
 
 fn basic_run_auth(run_token: &str) -> String {
@@ -1856,16 +1891,20 @@ advertised_forward_proxy_addr = "{bridge_addr}"
     assert!(!active_ids.contains(&direct_lease));
     assert!(active_ids.contains(&primary_lease));
 
-    let after_run = mitm_get(&mut active_run_mitm, gh_upstream, "/repos/after-1").await;
-    assert!(
-        after_run.is_err() || after_run.is_ok_and(|(s, _)| s == 403),
-        "active run MITM connection survived policy reload"
-    );
-    let after_lease = mitm_get(&mut active_lease_mitm, gh_upstream, "/repos/after-2").await;
-    assert!(
-        after_lease.is_err() || after_lease.is_ok_and(|(s, _)| s == 403),
-        "active lease MITM connection survived policy reload"
-    );
+    assert_mitm_revoked(
+        &mut active_run_mitm,
+        gh_upstream,
+        "/repos/after-1",
+        "policy reload for a run",
+    )
+    .await;
+    assert_mitm_revoked(
+        &mut active_lease_mitm,
+        gh_upstream,
+        "/repos/after-2",
+        "policy reload for a lease",
+    )
+    .await;
     let (new_connect_run, _) = connect_raw(bridge_addr, gh_upstream, Some(&run_auth)).await?;
     assert_eq!(new_connect_run, 403);
     let (new_connect_direct, _) =
@@ -1934,11 +1973,13 @@ advertised_forward_proxy_addr = "{bridge_addr}"
             .into_iter()
             .all(|l| l.lease_id != tighten_lease)
     );
-    let after_tighten = mitm_get(&mut tighten_mitm, gh_upstream, "/repos/after-tighten").await;
-    assert!(
-        after_tighten.is_err() || after_tighten.is_ok_and(|(s, _)| s == 403),
-        "active MITM connection survived approval tier tightening"
-    );
+    assert_mitm_revoked(
+        &mut tighten_mitm,
+        gh_upstream,
+        "/repos/after-tighten",
+        "approval tier tightening",
+    )
+    .await;
     let mut reuse_tightened =
         open_mitm_client(bridge_addr, gh_upstream, &ca_pem, Some(&tighten_bearer))
             .await?
@@ -2005,11 +2046,13 @@ advertised_forward_proxy_addr = "{bridge_addr}"
             .0,
         200
     );
-    let after_disable = mitm_get(&mut disable_mitm_conn, gh_upstream, "/repos/after-disable").await;
-    assert!(
-        after_disable.is_err() || after_disable.is_ok_and(|(s, _)| s == 403),
-        "active MITM connection survived forward_mitm=false reload"
-    );
+    assert_mitm_revoked(
+        &mut disable_mitm_conn,
+        gh_upstream,
+        "/repos/after-disable",
+        "forward_mitm=false reload",
+    )
+    .await;
 
     std::fs::write(
         &config_path,
@@ -2054,11 +2097,13 @@ advertised_forward_proxy_addr = "{bridge_addr}"
         ),
     )?;
     assert!(admin(&admin_sock, AdminRequest::PolicyReload).await?.ok);
-    let after_uid = mitm_get(&mut uid_mitm, gh_upstream, "/repos/after-uid").await;
-    assert!(
-        after_uid.is_err() || after_uid.is_ok_and(|(s, _)| s == 403),
-        "active MITM connection survived allowed_uids removal"
-    );
+    assert_mitm_revoked(
+        &mut uid_mitm,
+        gh_upstream,
+        "/repos/after-uid",
+        "allowed_uids removal",
+    )
+    .await;
 
     std::fs::write(
         &config_path,
@@ -2087,11 +2132,17 @@ advertised_forward_proxy_addr = "{bridge_addr}"
     drop(readded_wire);
     drop(run_wire);
     daemon.shutdown().await;
-    let after_shutdown = mitm_get(&mut shutdown_mitm, gh_upstream, "/repos/after-shutdown").await;
+    let after_shutdown = mitm_send(&mut shutdown_mitm, gh_upstream, "/repos/after-shutdown").await;
     assert!(
         after_shutdown.is_err(),
         "direct MITM connection survived daemon shutdown: {after_shutdown:?}"
     );
+    if let Err(e) = after_shutdown {
+        assert!(
+            !e.is::<tokio::time::error::Elapsed>(),
+            "direct MITM connection hung after daemon shutdown"
+        );
+    }
     bridge.abort();
     Ok(())
 }

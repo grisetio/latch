@@ -2806,7 +2806,7 @@ mod tests {
         let fwd_uri = format!("http://127.0.0.1:{}/echo", upstream.port());
         let fwd_host_value = format!("127.0.0.1:{}", upstream.port());
         let fwd_host = [("Host", fwd_host_value.as_str())];
-        let payload = |len: usize| Bytes::from(vec![b'a'; len]);
+        let payload = Bytes::from(vec![b'a'; LARGE + 1]);
 
         let cases: [(SocketAddr, &str, Headers<'_>, usize, u16); 10] = [
             (rev.local_addr, "/small/echo", &rev_host, SMALL, 200),
@@ -2845,7 +2845,8 @@ mod tests {
             (fwd.local_addr, &fwd_uri, &fwd_host, SMALL + 1, 413),
         ];
         for (proxy, uri, headers, len, expected) in cases {
-            let (status, body) = send_body(proxy, "POST", uri, headers, payload(len)).await?;
+            let (status, body) =
+                send_body(proxy, "POST", uri, headers, payload.slice(..len)).await?;
             assert_eq!(status, expected, "{uri} len={len}: {body}");
             if expected == 200 {
                 let json: serde_json::Value = serde_json::from_str(&body)?;
