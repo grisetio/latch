@@ -1022,10 +1022,6 @@ mod tests {
                 .definition_path
                 .ends_with("systemd/user/latchd-acme.service")
         );
-        assert_eq!(
-            profile_service("acme", ServiceManager::native()),
-            profile_service("acme", ServiceManager::native())
-        );
     }
 
     #[test]

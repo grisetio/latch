@@ -1869,11 +1869,12 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
         }
         other => return Err(format!("expected LeaseGranted, got {other:?}").into()),
     };
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(
-        relay_outcomes.lock().map(|g| g.clone()).unwrap_or_default(),
-        vec!["approved".to_owned()]
-    );
+    let relayed = || relay_outcomes.lock().map(|g| g.clone()).unwrap_or_default();
+    let relay_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while relayed().is_empty() && tokio::time::Instant::now() < relay_deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(relayed(), ["approved"]);
 
     let allowed_after = http
         .post(format!("http://{rev_addr}/cf-write/echo"))
@@ -2138,6 +2139,7 @@ async fn full_wave2_adversarial_end_to_end() -> TestResult {
     assert!(!raw_audit.contains(TIER2_SECRET));
     assert!(!raw_audit.contains("console-secret-pass-42"));
     assert!(!raw_audit.contains(AWS_SECRET_KEY));
+    assert_eq!(relayed(), ["approved"]);
 
     daemon.shutdown().await;
     let _ = bw.shutdown.send(());
@@ -3297,7 +3299,7 @@ master_password = "leaked-in-nix-store"
     let cancel_listener = UnixListener::bind(&cancel_sock)?;
     let saw_result_after_cancel = Arc::new(AtomicUsize::new(0));
     let saw_res_clone = Arc::clone(&saw_result_after_cancel);
-    tokio::spawn(async move {
+    let cancel_relay = tokio::spawn(async move {
         if let Ok((stream, _)) = cancel_listener.accept().await {
             let (r, mut w) = stream.into_split();
             let mut reader = BufReader::new(r);
@@ -3324,7 +3326,7 @@ master_password = "leaked-in-nix-store"
         cancel_outcome,
         latch_daemon::elevation::ElevationRelayOutcome::Cancelled(_)
     ));
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), cancel_relay).await??;
     assert_eq!(
         saw_result_after_cancel.load(Ordering::SeqCst),
         0,
@@ -3563,7 +3565,8 @@ async fn reverse_proxy_slot_header_leases_and_private_ip_routes() -> TestResult 
     let agent_sock = daemon.agent_socket_path();
     let (_, tok_hf) = mint_auto_lease_with_id(agent_sock, "thread-slot", "hf.api").await?;
     let (_, tok_b3d) = mint_auto_lease_with_id(agent_sock, "thread-slot", "b3d.api").await?;
-    let (_, tok_short) = mint_auto_lease_with_id(agent_sock, "thread-slot", "paperget.api").await?;
+    let (short_id, tok_short) =
+        mint_auto_lease_with_id(agent_sock, "thread-slot", "paperget.api").await?;
     let (revoked_id, tok_revoked) =
         mint_auto_lease_with_id(agent_sock, "thread-slot", "hf.api").await?;
     let revoke = rpc_admin(
@@ -3614,7 +3617,19 @@ async fn reverse_proxy_slot_header_leases_and_private_ip_routes() -> TestResult 
     let hits_before_denials = echo_state.hits.load(Ordering::SeqCst);
 
     let paperget_url = format!("http://{rev_addr}/paperget/search");
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let expiry_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2100);
+    while daemon
+        .state()
+        .active_leases()
+        .iter()
+        .any(|lease| lease.lease_id == short_id)
+    {
+        assert!(
+            tokio::time::Instant::now() < expiry_deadline,
+            "1s lease never expired"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let bogus_256 = URL_SAFE_NO_PAD.encode([0x5au8; 32]);
     let denied: Vec<(&str, &str, String)> = vec![
         (&hf_url, "Authorization", "Bearer not-a-lease".to_owned()),

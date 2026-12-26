@@ -1107,9 +1107,9 @@ async fn deletion_cancels_outstanding_push_fill_and_competing_approval() -> Test
     assert!(matches!(
         f.daemon
             .state()
-            .wait_for_admin_approval(current_uid(), &competing, 1)
+            .wait_for_approval(ApprovalPlane::Admin, current_uid(), None, &competing, 1)
             .await,
-        Err((DecisionCode::Expired, _))
+        latch_daemon::state::PendingResolution::Expired
     ));
     f.daemon.shutdown().await;
     Ok(())

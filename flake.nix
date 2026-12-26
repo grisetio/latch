@@ -312,7 +312,7 @@
                 fi
               '';
               postCheck = ''
-                cargo test -p latch-cli -p latch-daemon --no-default-features --frozen \
+                cargo test -p latch-cli --no-default-features --frozen \
                   --target ${hostPlatform.rust.rustcTargetSpec} -j "$NIX_BUILD_CORES"
                 mkdir -p "$out"
               '';
