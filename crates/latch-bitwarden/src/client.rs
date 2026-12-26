@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use zeroize::Zeroize as _;
 
-const BROWSER_FILLABLE_FIELD: &str = "latch.browser_fillable";
+pub const BROWSER_FILLABLE_FIELD: &str = "latch.browser_fillable";
 use crate::kind::{CIPHER_TYPE_LOGIN, CIPHER_TYPE_SECURE_NOTE};
 const SECURE_NOTE_TYPE_GENERIC: u8 = 0;
 const PASSKEY_KEY_TYPE: &str = "public-key";

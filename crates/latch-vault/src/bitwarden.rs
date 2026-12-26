@@ -25,10 +25,6 @@ pub(crate) fn parse_provider_meta(bytes: &[u8]) -> Result<BitwardenItemMeta, Vau
     BitwardenItemMeta::from_bytes(bytes).map_err(|e| VaultError::InvalidItem(e.to_string()))
 }
 
-pub(crate) fn neutral_from_vault_item(item: VaultItem) -> Result<NeutralItem, VaultError> {
-    Ok(NeutralItem::from(item))
-}
-
 impl From<VaultItem> for NeutralItem {
     fn from(mut item: VaultItem) -> Self {
         let uri_match_types: Vec<Option<u8>> = item

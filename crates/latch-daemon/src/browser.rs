@@ -498,6 +498,7 @@ impl DaemonState {
             && items.iter().any(|i| {
                 req.item.as_ref() == Some(&i.item_id) && i.vault_id.as_ref() == Some(&default_vault)
             });
+        let query = req.query.as_ref().map(|q| q.to_lowercase());
         let mut candidates = items.into_iter().filter(|i| {
             if default_match && i.vault_id.as_ref() != Some(&default_vault) {
                 return false;
@@ -505,10 +506,9 @@ impl DaemonState {
             req.item
                 .as_ref()
                 .is_none_or(|v| v == &i.item_id || v == &i.name)
-                && req
-                    .query
+                && query
                     .as_ref()
-                    .is_none_or(|q| i.name.to_lowercase().contains(&q.to_lowercase()))
+                    .is_none_or(|q| i.name.to_lowercase().contains(q))
         });
         let Some(item) = candidates.next() else {
             return refused("no_login");

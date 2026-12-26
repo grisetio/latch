@@ -445,13 +445,6 @@ struct MappedItemRef {
     synthetic_credential_id: Option<String>,
 }
 
-struct ResolvedItemRef {
-    item_id: String,
-    vault_id: Option<String>,
-    real_credential_id: Option<String>,
-    synthetic_credential_id: Option<String>,
-}
-
 struct EphemeralFillEntry {
     request_id: String,
     origin: String,
@@ -524,22 +517,16 @@ impl BrowserHostSession {
         ref_id
     }
 
-    fn resolve_item_ref(&self, raw_ref: &str) -> ResolvedItemRef {
-        if let Some(mapped) = self.item_refs.get(raw_ref) {
-            ResolvedItemRef {
-                item_id: mapped.item_id.clone(),
-                vault_id: mapped.vault_id.clone(),
-                real_credential_id: mapped.real_credential_id.clone(),
-                synthetic_credential_id: mapped.synthetic_credential_id.clone(),
-            }
-        } else {
-            ResolvedItemRef {
+    fn resolve_item_ref(&self, raw_ref: &str) -> MappedItemRef {
+        self.item_refs
+            .get(raw_ref)
+            .cloned()
+            .unwrap_or_else(|| MappedItemRef {
                 item_id: raw_ref.to_owned(),
                 vault_id: None,
                 real_credential_id: None,
                 synthetic_credential_id: None,
-            }
-        }
+            })
     }
 
     fn map_daemon_request(&mut self, daemon_request_id: &str) -> String {
@@ -575,6 +562,34 @@ impl BrowserHostSession {
             (daemon_request_id.to_owned(), tab.to_string()),
             (tab, document),
         );
+    }
+
+    fn map_tab_candidates(
+        &mut self,
+        daemon_request_id: &str,
+        candidates: Vec<InboundCandidate>,
+    ) -> Vec<BrowserTabCandidate> {
+        candidates
+            .into_iter()
+            .map(|candidate| match candidate {
+                InboundCandidate::V6(v6) => {
+                    self.record_tab_candidate(daemon_request_id, v6.tab, v6.document);
+                    BrowserTabCandidate {
+                        tab_id: v6.tab.to_string(),
+                        status: v6.state,
+                        origin: v6
+                            .origin
+                            .or_else(|| self.req_origin.get(daemon_request_id).cloned())
+                            .unwrap_or_default(),
+                    }
+                }
+                InboundCandidate::Legacy(leg) => BrowserTabCandidate {
+                    tab_id: leg.tab_id,
+                    status: leg.status,
+                    origin: leg.origin,
+                },
+            })
+            .collect()
     }
 
     fn resolve_tab_and_document(&self, daemon_request_id: &str, tab_id: &str) -> (i64, String) {
@@ -646,9 +661,7 @@ impl BrowserHostSession {
                 true
             }
         });
-        if let Some(ext_hex) = self.daemon_to_ext_req.remove(daemon_request_id) {
-            self.ext_to_daemon_req.remove(&ext_hex);
-        }
+        self.daemon_to_ext_req.remove(daemon_request_id);
         self.ext_to_daemon_req
             .retain(|_, d_id| d_id != daemon_request_id);
         self.req_origin.remove(daemon_request_id);
@@ -839,8 +852,6 @@ struct DeadboltAccountSummary {
     item_ref: String,
     vault: String,
     title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    username: Option<String>,
     #[serde(rename = "hasPassword")]
     has_password: bool,
     #[serde(rename = "hasTotp")]
@@ -1484,7 +1495,6 @@ impl<W: Write + Send + 'static> BrowserBridge<W> {
                     item_ref,
                     vault,
                     title: item.name,
-                    username: None,
                     has_password,
                     has_totp,
                     urls,
@@ -1589,6 +1599,33 @@ impl<W: Write + Send + 'static> BrowserBridge<W> {
                 item.name.clone()
             };
 
+            let mut push_passkey = |credential_id: String, synthetic: bool| {
+                let (real_id, synthetic_id) = if synthetic {
+                    (None, Some(credential_id.clone()))
+                } else {
+                    (Some(credential_id.clone()), None)
+                };
+                let item_ref = match session.as_deref_mut() {
+                    Some(s) => s.register_item_ref(
+                        &vault,
+                        vault_id.clone(),
+                        &item.item_id,
+                        real_id,
+                        synthetic_id,
+                    ),
+                    None if synthetic => format_deadbolt_ref(&vault, &item.item_id),
+                    None => {
+                        format_deadbolt_ref(&vault, &format!("{}:{credential_id}", item.item_id))
+                    }
+                };
+                out.push(DeadboltPasskeySummary {
+                    item_ref,
+                    vault: vault.clone(),
+                    credential_id,
+                    username: username.clone(),
+                });
+            };
+
             if !item.passkeys.is_empty() {
                 for pk in item.passkeys {
                     if pk.credential_id.is_empty()
@@ -1596,26 +1633,7 @@ impl<W: Write + Send + 'static> BrowserBridge<W> {
                     {
                         continue;
                     }
-                    let credential_id = pk.credential_id;
-                    let item_ref = match session.as_deref_mut() {
-                        Some(s) => s.register_item_ref(
-                            &vault,
-                            vault_id.clone(),
-                            &item.item_id,
-                            Some(credential_id.clone()),
-                            None,
-                        ),
-                        None => format_deadbolt_ref(
-                            &vault,
-                            &format!("{}:{credential_id}", item.item_id),
-                        ),
-                    };
-                    out.push(DeadboltPasskeySummary {
-                        item_ref,
-                        vault: vault.clone(),
-                        credential_id,
-                        username: username.clone(),
-                    });
+                    push_passkey(pk.credential_id, false);
                 }
                 continue;
             }
@@ -1626,44 +1644,10 @@ impl<W: Write + Send + 'static> BrowserBridge<W> {
                 .filter(|cid| !cid.is_empty())
                 .collect();
             if real_ids.is_empty() {
-                let credential_id = derive_synthetic_credential_id(&vault, &item.item_id);
-                let item_ref = match session.as_deref_mut() {
-                    Some(s) => s.register_item_ref(
-                        &vault,
-                        vault_id.clone(),
-                        &item.item_id,
-                        None,
-                        Some(credential_id.clone()),
-                    ),
-                    None => format_deadbolt_ref(&vault, &item.item_id),
-                };
-                out.push(DeadboltPasskeySummary {
-                    item_ref,
-                    vault,
-                    credential_id,
-                    username,
-                });
+                push_passkey(derive_synthetic_credential_id(&vault, &item.item_id), true);
             } else {
                 for credential_id in real_ids {
-                    let item_ref = match session.as_deref_mut() {
-                        Some(s) => s.register_item_ref(
-                            &vault,
-                            vault_id.clone(),
-                            &item.item_id,
-                            Some(credential_id.clone()),
-                            None,
-                        ),
-                        None => format_deadbolt_ref(
-                            &vault,
-                            &format!("{}:{credential_id}", item.item_id),
-                        ),
-                    };
-                    out.push(DeadboltPasskeySummary {
-                        item_ref,
-                        vault: vault.clone(),
-                        credential_id,
-                        username: username.clone(),
-                    });
+                    push_passkey(credential_id, false);
                 }
             }
         }
@@ -2131,13 +2115,12 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
                 );
             }
 
-            let (daemon_request_id, saved_origin, candidates, state, reason) = {
+            let (daemon_request_id, candidates, state, reason) = {
                 let mut sess = bridge
                     .session
                     .lock()
                     .map_err(|_| BrowserHostError::Framing("session mutex poisoned".to_owned()))?;
                 let daemon_req_id = sess.resolve_daemon_request(&req_in.request);
-                let saved_origin = sess.req_origin.get(&daemon_req_id).cloned();
 
                 let result = match req_in.report.kind.as_deref() {
                     Some("candidates") => {
@@ -2149,33 +2132,10 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
                                 None,
                             );
                         }
-                        let mut mapped = Vec::with_capacity(req_in.report.candidates.len());
-                        for c in req_in.report.candidates {
-                            match c {
-                                InboundCandidate::V6(v6) => {
-                                    sess.record_tab_candidate(&daemon_req_id, v6.tab, v6.document);
-                                    let origin = v6
-                                        .origin
-                                        .or_else(|| saved_origin.clone())
-                                        .unwrap_or_default();
-                                    mapped.push(BrowserTabCandidate {
-                                        tab_id: v6.tab.to_string(),
-                                        status: v6.state,
-                                        origin,
-                                    });
-                                }
-                                InboundCandidate::Legacy(leg) => {
-                                    mapped.push(BrowserTabCandidate {
-                                        tab_id: leg.tab_id,
-                                        status: leg.status,
-                                        origin: leg.origin,
-                                    });
-                                }
-                            }
-                        }
+                        let mapped =
+                            sess.map_tab_candidates(&daemon_req_id, req_in.report.candidates);
                         (
                             daemon_req_id,
-                            saved_origin,
                             mapped,
                             BrowserFillState::Pending,
                             req_in.report.reason,
@@ -2196,13 +2156,7 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
                                 return bridge.send_error(id.as_ref(), "bad_request", msg, None);
                             }
                         };
-                        (
-                            daemon_req_id,
-                            saved_origin,
-                            Vec::new(),
-                            state,
-                            req_in.report.reason,
-                        )
+                        (daemon_req_id, Vec::new(), state, req_in.report.reason)
                     }
                     Some(other) => {
                         return bridge.send_error(
@@ -2227,45 +2181,16 @@ fn dispatch_inbound_message<W: Write + Send + 'static>(
                                 return bridge.send_error(id.as_ref(), "bad_request", msg, None);
                             }
                         };
-                        let mut mapped = Vec::with_capacity(req_in.report.candidates.len());
-                        for c in req_in.report.candidates {
-                            match c {
-                                InboundCandidate::V6(v6) => {
-                                    sess.record_tab_candidate(&daemon_req_id, v6.tab, v6.document);
-                                    let origin = v6
-                                        .origin
-                                        .or_else(|| saved_origin.clone())
-                                        .unwrap_or_default();
-                                    mapped.push(BrowserTabCandidate {
-                                        tab_id: v6.tab.to_string(),
-                                        status: v6.state,
-                                        origin,
-                                    });
-                                }
-                                InboundCandidate::Legacy(leg) => {
-                                    mapped.push(BrowserTabCandidate {
-                                        tab_id: leg.tab_id,
-                                        status: leg.status,
-                                        origin: leg.origin,
-                                    });
-                                }
-                            }
-                        }
-                        (
-                            daemon_req_id,
-                            saved_origin,
-                            mapped,
-                            state,
-                            req_in.report.reason,
-                        )
+                        let mapped =
+                            sess.map_tab_candidates(&daemon_req_id, req_in.report.candidates);
+                        (daemon_req_id, mapped, state, req_in.report.reason)
                     }
                 };
-                if result.3.is_terminal() {
+                if result.2.is_terminal() {
                     sess.clear_ceremony(&result.0);
                 }
                 result
             };
-            let _ = saved_origin;
 
             spawn_worker(bridge, workers, id, move |b, id| {
                 let _ = b.execute_login_report(

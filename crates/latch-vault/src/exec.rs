@@ -4,7 +4,6 @@ use crate::model::{NeutralItemMeta, ResolvedField, VaultCapabilities, VaultStora
 use crate::uri::FieldSelector;
 use latch_crypto::secret::SecretString;
 use latch_platform::current_uid;
-pub use latch_protocol::vault_exec::VAULT_EXEC_PROTOCOL_VERSION as EXEC_PROTOCOL_VERSION;
 use latch_protocol::vault_exec::{VaultExecRequest, VaultExecResponse, VaultExecValueKind};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt as _;
@@ -254,10 +253,6 @@ fn map_error(code: &str, message: String) -> VaultError {
         "locked" => VaultError::Locked,
         "not_found" | "not-found" => VaultError::NotFound(message),
         "forbidden" | "denied" => VaultError::Forbidden(message),
-        "ambiguous" => VaultError::Provider {
-            code: code.to_owned(),
-            message,
-        },
         "unsupported" => VaultError::Unsupported(message),
         other => VaultError::Provider {
             code: other.to_owned(),

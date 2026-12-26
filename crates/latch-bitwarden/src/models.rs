@@ -10,24 +10,6 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KdfType {
-    Pbkdf2Sha256 = 0,
-    Argon2id = 1,
-}
-
-impl TryFrom<u8> for KdfType {
-    type Error = u8;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(Self::Pbkdf2Sha256),
-            1 => Ok(Self::Argon2id),
-            other => Err(other),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreloginRequest {

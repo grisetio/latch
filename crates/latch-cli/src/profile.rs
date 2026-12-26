@@ -98,7 +98,7 @@ pub fn request_and_consume_hardware_approval(
     action: DestructiveAction,
     target: &str,
     timeout_secs: u64,
-) -> Result<(PathBuf, String), String> {
+) -> Result<String, String> {
     let mut last_connect_err: Option<String> = None;
 
     for sock in admin_sockets {
@@ -162,7 +162,7 @@ pub fn request_and_consume_hardware_approval(
         return match consume_resp.payload {
             Some(AdminResponsePayload::AdminApprovalConsumed {
                 approving_key_id, ..
-            }) => Ok((sock.clone(), approving_key_id)),
+            }) => Ok(approving_key_id),
             _ => Err(format!(
                 "hardware approval verification failed ({}): {}",
                 consume_resp.code,
@@ -841,7 +841,7 @@ pub fn profile_destroy(
         target_parts.push(format!("backups=[{}]", backups.join(", ")));
     }
     let approval_target = target_parts.join(" ");
-    let (_approved_sock, approving_key_id) = request_and_consume_hardware_approval(
+    let approving_key_id = request_and_consume_hardware_approval(
         &candidate_socks,
         DestructiveAction::DestroyProfile,
         &approval_target,
@@ -1036,12 +1036,12 @@ fn generate_pq_age_keypair() -> Result<(String, Zeroizing<String>), String> {
 fn parse_ssh_target(spec: &str) -> Result<BackupTargetConfig, String> {
     let Some((name, dest)) = spec.split_once('=') else {
         return Err(format!(
-            "invalid `--ssh-target `{spec}``: expected `name=host:remote_dir`"
+            "invalid `--ssh-target {spec}`: expected `name=host:remote_dir`"
         ));
     };
     let Some((host, remote_dir)) = dest.split_once(':') else {
         return Err(format!(
-            "invalid `--ssh-target `{spec}``: expected `name=host:remote_dir`"
+            "invalid `--ssh-target {spec}`: expected `name=host:remote_dir`"
         ));
     };
     Ok(BackupTargetConfig::Ssh {
@@ -1054,7 +1054,7 @@ fn parse_ssh_target(spec: &str) -> Result<BackupTargetConfig, String> {
 fn parse_rclone_target(spec: &str) -> Result<BackupTargetConfig, String> {
     let Some((name, remote)) = spec.split_once('=') else {
         return Err(format!(
-            "invalid `--rclone-target `{spec}``: expected `name=remote`"
+            "invalid `--rclone-target {spec}`: expected `name=remote`"
         ));
     };
     Ok(BackupTargetConfig::Rclone {
@@ -1066,7 +1066,7 @@ fn parse_rclone_target(spec: &str) -> Result<BackupTargetConfig, String> {
 fn parse_local_target(spec: &str) -> Result<BackupTargetConfig, String> {
     let Some((name, path)) = spec.split_once('=') else {
         return Err(format!(
-            "invalid `--local-target `{spec}``: expected `name=path`"
+            "invalid `--local-target {spec}`: expected `name=path`"
         ));
     };
     Ok(BackupTargetConfig::Local {

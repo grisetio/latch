@@ -462,7 +462,7 @@ pub(crate) fn provision_secure_enclave_files(
     written?;
     partial.0.push(identity_path.clone());
 
-    let recipient = match listed.filter(|r| validate_pq_age_recipient(r).is_ok()) {
+    let recipient = match listed {
         Some(r) => r,
         None => {
             let id_str = identity_path.display().to_string();

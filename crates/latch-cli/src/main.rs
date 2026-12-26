@@ -1085,6 +1085,7 @@ impl SocketArg {
         }
     }
 
+    #[cfg(any(feature = "backup", test))]
     pub(crate) fn for_profile(&self, target_profile: &str) -> Option<&Path> {
         if self.from_command_line || target_profile == DEFAULT_PROFILE {
             self.value.as_deref()
@@ -1114,7 +1115,6 @@ impl SocketArg {
 struct SocketSelection {
     agent_sock: PathBuf,
     admin_sock: PathBuf,
-    explicit_admin_sock: Option<PathBuf>,
 }
 
 fn select_sockets(
@@ -1138,11 +1138,9 @@ fn select_sockets(
         profile_config.map(|cfg| cfg.daemon.admin_socket.as_path()),
         &profile_paths.admin_socket,
     );
-    let explicit_admin_sock = admin.for_profile(profile_name).map(Path::to_path_buf);
     SocketSelection {
         agent_sock,
         admin_sock,
-        explicit_admin_sock,
     }
 }
 
@@ -2662,7 +2660,6 @@ impl latch_backup::AdminTransport for CliAdminTransport {
         target: &str,
     ) -> Result<String, String> {
         profile::request_and_consume_hardware_approval(&[socket.to_path_buf()], action, target, 120)
-            .map(|(_, key_id)| key_id)
     }
 }
 
@@ -3580,7 +3577,6 @@ keys_dirs = ["/acme-cfg/keys"]
             SocketSelection {
                 agent_sock: PathBuf::from("/run/profiles/acme/agent.sock"),
                 admin_sock: PathBuf::from("/run/profiles/acme/admin.sock"),
-                explicit_admin_sock: None,
             }
         );
     }
@@ -3597,7 +3593,6 @@ keys_dirs = ["/acme-cfg/keys"]
         );
         assert_eq!(sel.agent_sock, PathBuf::from("/acme-cfg/agent.sock"));
         assert_eq!(sel.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
-        assert_eq!(sel.explicit_admin_sock, None);
         Ok(())
     }
 
@@ -3616,7 +3611,6 @@ keys_dirs = ["/acme-cfg/keys"]
             SocketSelection {
                 agent_sock: PathBuf::from("/custom/agent.sock"),
                 admin_sock: PathBuf::from("/custom/admin.sock"),
-                explicit_admin_sock: Some(PathBuf::from("/custom/admin.sock")),
             }
         );
         let mixed = select_sockets(
@@ -3628,7 +3622,6 @@ keys_dirs = ["/acme-cfg/keys"]
         );
         assert_eq!(mixed.agent_sock, PathBuf::from("/custom/agent.sock"));
         assert_eq!(mixed.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
-        assert_eq!(mixed.explicit_admin_sock, None);
         Ok(())
     }
 
@@ -3647,7 +3640,6 @@ keys_dirs = ["/acme-cfg/keys"]
             SocketSelection {
                 agent_sock: PathBuf::from("/personal/agent.sock"),
                 admin_sock: PathBuf::from("/personal/admin.sock"),
-                explicit_admin_sock: Some(PathBuf::from("/personal/admin.sock")),
             }
         );
         let from_cfg = select_sockets(
@@ -3659,11 +3651,9 @@ keys_dirs = ["/acme-cfg/keys"]
         );
         assert_eq!(from_cfg.agent_sock, PathBuf::from("/acme-cfg/agent.sock"));
         assert_eq!(from_cfg.admin_sock, PathBuf::from("/acme-cfg/admin.sock"));
-        assert_eq!(from_cfg.explicit_admin_sock, None);
         let fallback = select_sockets(DEFAULT_PROFILE, unset(), unset(), &paths("/run"), None);
         assert_eq!(fallback.agent_sock, PathBuf::from("/run/agent.sock"));
         assert_eq!(fallback.admin_sock, PathBuf::from("/run/admin.sock"));
-        assert_eq!(fallback.explicit_admin_sock, None);
         Ok(())
     }
 

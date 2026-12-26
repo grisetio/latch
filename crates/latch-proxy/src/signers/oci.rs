@@ -217,7 +217,7 @@ mod tests {
     use rand::rngs::OsRng;
 
     #[test]
-    fn signs_and_verifies_oci_get_and_post() -> Result<(), Box<dyn std::error::Error>> {
+    fn signs_and_verifies_oci_post() -> Result<(), Box<dyn std::error::Error>> {
         let mut rng = OsRng;
         let key = RsaPrivateKey::new(&mut rng, 2048)?;
         let cfg = OciSignerConfig {

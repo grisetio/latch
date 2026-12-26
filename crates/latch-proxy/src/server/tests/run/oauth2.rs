@@ -286,7 +286,6 @@ async fn client_credentials_share_one_exchange_across_reverse_and_run_mitm() -> 
     routing.reverse_routes.insert(
         "api".into(),
         reverse_route(
-            "api",
             "oauth.api",
             route.policy.clone(),
             route.injection.clone(),
